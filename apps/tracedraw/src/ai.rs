@@ -82,7 +82,7 @@ impl Provider {
 
 /// Ready-made connections: the i18n key of the name, the kind of service
 /// and its address. The address stays editable after one is picked.
-pub const PRESETS: [(&str, Provider, &str); 8] = [
+pub const PRESETS: [(&str, Provider, &str); 9] = [
     ("aipreset.anthropic", Provider::Anthropic, ""),
     ("aipreset.openai", Provider::OpenAiCompatible, ""),
     (
@@ -114,6 +114,13 @@ pub const PRESETS: [(&str, Provider, &str); 8] = [
         "aipreset.opencode",
         Provider::OpenAiCompatible,
         "https://opencode.ai/inference/openai/v1/chat/completions",
+    ),
+    // One key for the models of many makers, through their
+    // OpenAI-compatible chat address (#4296).
+    (
+        "aipreset.openrouter",
+        Provider::OpenAiCompatible,
+        "https://openrouter.ai/api/v1/chat/completions",
     ),
 ];
 
@@ -155,6 +162,7 @@ pub fn preset_of(prefs: &AiPrefs) -> Option<usize> {
 
 /// The presets that only write text (no pictures): the model servers on
 /// this computer (Ollama, LM Studio, llama.cpp and vLLM) and OpenCode.
+/// (OpenRouter makes pictures through its chat address, #4296.)
 const CHAT_ONLY_PRESETS: [&str; 5] = [
     "aipreset.ollama",
     "aipreset.lm_studio",
@@ -178,6 +186,8 @@ pub enum ImageSupport {
     OpenAi,
     /// Gemini's image API with the same key.
     Gemini,
+    /// OpenRouter's image models, through its chat address (#4296).
+    OpenRouter,
     /// An OpenAI-compatible address of the user's: images at the same
     /// base, when an image model is given.
     Custom { base: String },
@@ -307,6 +317,8 @@ impl AiPrefs {
             ImageSupport::OpenAi
         } else if base.starts_with(GEMINI_HOST) {
             ImageSupport::Gemini
+        } else if base == crate::ai_image::OPENROUTER_BASE {
+            ImageSupport::OpenRouter
         } else if is_chat_only_preset(self) {
             ImageSupport::None
         } else {
@@ -330,6 +342,7 @@ impl AiPrefs {
             ImageSupport::None => return None,
             ImageSupport::OpenAi => (ImageProvider::OpenAi, String::new()),
             ImageSupport::Gemini => (ImageProvider::Gemini, String::new()),
+            ImageSupport::OpenRouter => (ImageProvider::OpenRouter, String::new()),
             ImageSupport::Custom { base } => {
                 if model.is_empty() {
                     return None;
@@ -1347,6 +1360,59 @@ mod tests {
             &messages,
         );
         assert_eq!(header(&again, "x-opencode-session"), ids.first().cloned());
+    }
+
+    /// #4296: an OpenRouter preset, its chat address with the key as a
+    /// bearer token; its image models make pictures through it too.
+    #[test]
+    fn the_openrouter_preset_talks_to_its_chat_address() {
+        let prefs = AiPrefs {
+            provider: Provider::OpenAiCompatible,
+            endpoint: "https://openrouter.ai/api/v1/chat/completions/".into(),
+            ..AiPrefs::default()
+        };
+        assert_eq!(
+            preset_of(&prefs).map(|i| PRESETS[i].0),
+            Some("aipreset.openrouter")
+        );
+        let r = build_request(&prefs, "k", &[(Role::User, "hi".to_string())]);
+        assert!(r.url.starts_with("https://openrouter.ai/api/v1/chat/completions"));
+        assert_eq!(prefs.image_support(), ImageSupport::OpenRouter);
+        let image = prefs.image_prefs().expect("pictures");
+        assert_eq!(image.provider, crate::ai_image::ImageProvider::OpenRouter);
+        assert_eq!(image.model(), "google/gemini-2.5-flash-image");
+        let gen = crate::ai_image::build_generate(&image, "k", "a red fox", crate::ai_image::Aspect::default(), 1);
+        assert_eq!(gen.url, "https://openrouter.ai/api/v1/chat/completions");
+        assert!(gen.body.contains("\"modalities\":[\"image\",\"text\"]"), "{}", gen.body);
+        assert!(gen.headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer k"));
+        // The pictures of the reply, and the image models of the list.
+        let png = b"picture bytes".to_vec();
+        let reply = crate::net::HttpResponse {
+            retry_after: None,
+            status: 200,
+            body: serde_json::json!({"choices": [{"message": {"content": "Here", "images": [
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}",
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png))}}
+            ]}}]})
+            .to_string(),
+        };
+        assert_eq!(
+            crate::ai_image::parse_images(crate::ai_image::ImageProvider::OpenRouter, &reply).expect("read"),
+            vec![png]
+        );
+        let models = crate::net::HttpResponse {
+            retry_after: None,
+            status: 200,
+            body: serde_json::json!({"data": [
+                {"id": "openai/gpt-5-image", "architecture": {"output_modalities": ["image", "text"]}},
+                {"id": "openai/gpt-5", "architecture": {"output_modalities": ["text"]}},
+            ]})
+            .to_string(),
+        };
+        assert_eq!(
+            crate::ai_image::parse_models(crate::ai_image::ImageProvider::OpenRouter, &models).expect("models"),
+            vec!["openai/gpt-5-image".to_string()]
+        );
     }
 
     #[test]

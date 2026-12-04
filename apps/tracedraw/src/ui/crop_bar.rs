@@ -4,6 +4,7 @@
 //! On the page: the drawing outside the area dimmed, the area's dashed
 //! edge and its eight handles.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::crop_tool::{handles, moved};
 use crate::i18n::tr;
@@ -52,7 +53,7 @@ pub fn crop_bar(app: &mut App, ui: &mut Ui) {
     .rich_tip(tr("crop.picture_pixels_tip"));
     sep(ui);
     let Some(r) = app.crop_area else {
-        dim(ui, tr("crop.draw_hint"));
+        crate::ui::propbar::bar_hint(ui, tr("crop.draw_hint"));
         return;
     };
     let o = app.ruler_origin();
@@ -92,14 +93,14 @@ pub fn crop_bar(app: &mut App, ui: &mut Ui) {
         }
     }
     sep(ui);
-    if ui.button(tr("crop.apply")).clicked() {
+    if ui.ibutton("crop.apply").clicked() {
         app.apply_crop();
     }
-    if ui.button(tr("crop.clear")).clicked() {
+    if ui.ibutton("crop.clear").clicked() {
         app.crop_area = None;
     }
     sep(ui);
-    dim(ui, tr("crop.apply_hint"));
+    crate::ui::propbar::bar_hint(ui, tr("crop.apply_hint"));
 }
 
 /// Where the Crop and Clear buttons sit on the canvas: just below the

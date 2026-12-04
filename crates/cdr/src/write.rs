@@ -22,9 +22,9 @@
 //! document's `LIST clpt` that holds the contents (#1222). Before 11 a
 //! clip frame holding one bitmap becomes that bitmap with the frame as
 //! its crop path, other clip frames a group of the frame outline and
-//! the contents. Rectangles of versions 15 and later
-//! are written as the curve they draw (their corner records are not
-//! understood well enough to write).
+//! the contents. Rectangles of versions 15 to 20
+//! are written as the curve they draw; from version 21 as rectangles
+//! with their corners (#1238).
 
 use crate::parse::{
     ARG_CLIP_CONTENTS, ARG_COORDS, ARG_FILL, ARG_GUIDE_LINE, ARG_NAME, ARG_OPACITY, ARG_OUTLINE,
@@ -95,6 +95,8 @@ pub struct Previews {
     /// at [`SHADOW_DPI`] ([`crate::shadow_image`]), so a drawing written
     /// without previews keeps its shadows too.
     pub shadows: Vec<ShadowPicture>,
+    /// The final pixels of bitmaps painted with an editable fill.
+    pub painted_bitmaps: HashMap<tracedraw_core::ShapeId, SharedBytes>,
     /// Write paragraph text as paragraph text, its frame and the text
     /// flowing in it (#1226), where the files can hold it as TraceDraw
     /// draws it. Off by default: the other program's 27.2 release hangs
@@ -148,6 +150,7 @@ pub fn document_to_cdr_version_with(doc: &Document, version: u16, previews: &Pre
     let doc = on_pages.as_ref().unwrap_or(doc);
     let mut w = Writer::new(v, &doc.symbols, &doc.title);
     w.shadow_pictures = previews.shadows.iter().map(|p| (p.shape, p)).collect();
+    w.painted_bitmaps = Some(&previews.painted_bitmaps);
     w.faces = &previews.fonts;
     w.tech = fonts::face_tech(&previews.fonts);
     w.embed_fonts = previews.embed_fonts;
@@ -228,6 +231,7 @@ pub fn document_to_cdr_version_with(doc: &Document, version: u16, previews: &Pre
 /// every page on that layer.
 fn on_master_desktop(l: &tracedraw_core::document::Layer) -> bool {
     l.scope == tracedraw_core::MasterScope::All
+        && l.page_range.is_none()
         && !l.in_front
         && !l.shapes.iter().any(Shape::holds_page_number)
 }
@@ -243,6 +247,10 @@ fn on_master_desktop(l: &tracedraw_core::document::Layer) -> bool {
 /// new ones. The master layers behind every page stay (see
 /// [`on_master_desktop`]).
 fn master_objects_on_pages(doc: &Document) -> Option<Document> {
+    if doc.master.iter().any(|l| l.page_range.is_some()) {
+        let indexes: Vec<_> = (0..doc.pages.len()).collect();
+        return Some(doc.with_master_layers_on_pages(&indexes));
+    }
     use tracedraw_core::id::IdSource;
     fn reid(s: &Shape, ids: &mut IdSource) -> Shape {
         let mut c = s.clone();
@@ -291,6 +299,7 @@ fn master_objects_on_pages(doc: &Document) -> Option<Document> {
             copy.id = ids.layer();
             copy.in_front = false;
             copy.scope = tracedraw_core::MasterScope::All;
+            copy.page_range = None;
             if !first {
                 copy.shapes = copy.shapes.iter().map(|s| reid(s, &mut ids)).collect();
             }
@@ -556,6 +565,13 @@ impl Ver {
     fn native_rects(self) -> bool {
         self.0 < 15
     }
+    /// Rectangles keep their corners in the record of version 15 and
+    /// later (#1238), written for the versions whose files show its
+    /// layout (21, 22 and 26 agree); versions 15 to 20 keep writing the
+    /// curve the corners draw.
+    fn corner_rects(self) -> bool {
+        self.0 >= 21
+    }
     /// The style table's set11 table, and each text style's reference to
     /// it: from version 9, as the public format notes give it to the
     /// bidirectional version 8 (801) and later. The program that reads
@@ -616,6 +632,97 @@ impl Buf {
     fn done(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.0)
     }
+}
+
+/// A rectangle as version 21 and later files keep it (#1238): the
+/// rectangle on the page without the transform's scale (`rect`), the
+/// size of each corner there in millimetres (top left, top right, bottom
+/// right, bottom left, as [`Corners`] keeps them), the corners' kind
+/// (0 round, 1 scalloped, 2 chamfered) and the transform left (turns,
+/// mirrors and moves). `None` for what the record cannot hold: bowed
+/// edges, a skew, or a stretch of a rectangle with corners.
+fn rect_v15(s: &Shape) -> Option<(Rect, [f64; 4], u32, Affine)> {
+    let ShapeKind::Rect {
+        rect,
+        radius,
+        corners,
+    } = &s.kind
+    else {
+        return None;
+    };
+    let t = s.transform;
+    let [a, b, c, d, _, _] = t.as_coeffs();
+    let (sx, sy) = (a.hypot(b), c.hypot(d));
+    if !(sx > 1e-9 && sy > 1e-9 && sx.is_finite() && sy.is_finite()) {
+        return None;
+    }
+    if (a * c + b * d).abs() > 1e-9 * sx * sy {
+        return None;
+    }
+    let (local, kind, fixed) = match corners {
+        None => ([*radius; 4], tracedraw_core::CornerKind::Round, false),
+        Some(k) if k.has_bulge() => return None,
+        Some(k) => (k.radii, k.kind, k.fixed),
+    };
+    let local = local.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
+    let any = local.iter().any(|r| *r > 1e-9);
+    // Corners keep their shape only under an even scale.
+    if any && (sx - sy).abs() > 1e-9 * sx.max(sy) {
+        return None;
+    }
+    let page = Rect::new(rect.x0 * sx, rect.y0 * sy, rect.x1 * sx, rect.y1 * sy);
+    let half = page.width().abs().min(page.height().abs()) / 2.0;
+    let radii = local.map(|r| if fixed { r } else { r * sx });
+    // Equal corners stop at half the shorter side, as drawn; a corner
+    // past it beside smaller ones (#1757) is drawn with its neighbours'
+    // room, which the record cannot say.
+    let uniform = radii.iter().all(|r| (r - radii[0]).abs() <= 1e-9 * half.max(1.0));
+    if !uniform && radii.iter().any(|r| *r > half * (1.0 + 1e-9)) {
+        return None;
+    }
+    let radii = radii.map(|r| r.min(half));
+    let kind = match kind {
+        tracedraw_core::CornerKind::Round => 0,
+        tracedraw_core::CornerKind::Scallop => 1,
+        tracedraw_core::CornerKind::Chamfer => 2,
+    };
+    Some((page, radii, kind, t * Affine::scale_non_uniform(1.0 / sx, 1.0 / sy)))
+}
+
+/// The coordinates record of a version 21 and later rectangle drawn from
+/// its top left corner down, 128 bytes as the files of versions 21, 22
+/// and 26 hold it (#1238): the width and the (negative) height as
+/// doubles in coordinate units, two scales of 1, four bytes of flags and
+/// a 32-bit field (both 0 here, as a version 22 file of a plain
+/// rectangle has them), then for each corner its size as a share of half
+/// the shorter side, its kind and three 32-bit fields (0), the last
+/// corner without the last two. The corners run from the right end of
+/// the top edge round to the left end, the rectangle's first corner
+/// last (as the reader's `file_corners` takes them).
+fn rect_v15_record(rect: Rect, radii: [f64; 4], kind: u32) -> Vec<u8> {
+    use tracedraw_core::document::Corners;
+    let w = rect.width();
+    let h = rect.height();
+    let half = w.abs().min(h.abs()) / 2.0;
+    // Drawn down from the top left corner: the file's first corner (its
+    // right and bottom with a positive size) is the top right one.
+    let order = [
+        Corners::TOP_RIGHT,
+        Corners::BOTTOM_RIGHT,
+        Corners::BOTTOM_LEFT,
+        Corners::TOP_LEFT,
+    ];
+    let mut c = Buf::default();
+    c.f64(w * UNITS_PER_MM).f64(-h * UNITS_PER_MM).f64(1.0).f64(1.0);
+    c.zeros(4).u32(0);
+    for (i, at) in order.into_iter().enumerate() {
+        let share = if half > 1e-12 { (radii[at] / half).clamp(0.0, 1.0) } else { 0.0 };
+        c.f64(share).u32(kind).u32(0);
+        if i < 3 {
+            c.u32(0).u32(0);
+        }
+    }
+    c.done()
 }
 
 fn units(mm: f64) -> i32 {
@@ -3355,10 +3462,25 @@ fn curve_coords_typed(
             types.pop();
         }
     };
+    // A subpath left open that ends back at its start (a PDF's filled
+    // path, which its fill closes) closes on its last node: left open,
+    // the program that opens the file drew it without its fill (#5076).
+    let close_back_at_start = |pts: &[(i32, i32)], types: &mut Vec<u8>, start: usize| {
+        if pts.len() > start + 2
+            && pts.last() == pts.get(start)
+            && types.get(start).is_some_and(|t| t & 0xc0 == 0)
+            && types.last().is_some_and(|t| t & 0xc0 != 0xc0 && t & 0x08 == 0)
+        {
+            if let Some(t) = types.last_mut() {
+                *t |= 0x08;
+            }
+        }
+    };
     for (i, el) in path.elements().iter().enumerate() {
         match el {
             PathEl::MoveTo(p) => {
                 drop_lone_move(&mut pts, &mut types, last_start);
+                close_back_at_start(&pts, &mut types, last_start);
                 pts.push((units(p.x), units(p.y)));
                 types.push(node_bits(i));
                 last_start = pts.len() - 1;
@@ -3428,6 +3550,7 @@ fn curve_coords_typed(
         }
     }
     drop_lone_move(&mut pts, &mut types, last_start);
+    close_back_at_start(&pts, &mut types, last_start);
     if pts.is_empty() {
         return None;
     }
@@ -3715,6 +3838,8 @@ fn character_outline_json(v: Ver, outline: Option<&Stroke>) -> String {
     };
     let own = outline.filter(|s| s.width.is_finite() && s.width > 0.0);
     let flag = |on: bool| if on { "1" } else { "0" };
+    // Where the outline lies on the letters (#4356).
+    let place = own.map_or(0, |s| crate::text::outline_position_code(s.position));
     let (color, width, behind, scale, caps, join, mitre) = match own {
         Some(s) => (
             colour_spec(s.color),
@@ -3736,7 +3861,7 @@ fn character_outline_json(v: Ver, outline: Option<&Stroke>) -> String {
         None => (BLACK_SPEC.to_string(), 0, "0", "0", 0, 0, "5".to_string()),
     };
     format!(
-        r#"{{"overprint":"0","angle":"0","aspect":"100","dashDotSpec":"0","behindFill":"{behind}","miterLimit":"{mitre}","justification":"0","dashAdjust":"0","rightArrow":"|0","screenSpec":"{screen}","overlapArrow":"0","shareArrow":"0","dotLength":"0","scaleWithObject":"{scale}","matrix":"1,0,0,0,1,0","color":"{color}","leftArrow":"|0","projectMatrix":"1,0,0,0,1,0","leftArrowAttributes":"0|0|0|0|0|0|0","endCaps":"{caps}","rightArrowAttributes":"0|0|0|0|0|0|0","joinType":"{join}",{variable}"width":"{width}"}}"#
+        r#"{{"overprint":"0","angle":"0","aspect":"100","dashDotSpec":"0","behindFill":"{behind}","miterLimit":"{mitre}","justification":"{place}","dashAdjust":"0","rightArrow":"|0","screenSpec":"{screen}","overlapArrow":"0","shareArrow":"0","dotLength":"0","scaleWithObject":"{scale}","matrix":"1,0,0,0,1,0","color":"{color}","leftArrow":"|0","projectMatrix":"1,0,0,0,1,0","leftArrowAttributes":"0|0|0|0|0|0|0","endCaps":"{caps}","rightArrowAttributes":"0|0|0|0|0|0|0","joinType":"{join}",{variable}"width":"{width}"}}"#
     )
 }
 
@@ -4141,6 +4266,7 @@ struct Writer<'a> {
     native_envelope: Option<NativeEnvelope>,
     envelopes: u32,
     shadow_pictures: HashMap<tracedraw_core::ShapeId, &'a ShadowPicture>,
+    painted_bitmaps: Option<&'a HashMap<tracedraw_core::ShapeId, SharedBytes>>,
     /// Clip containers (#1222): the groups of the document's `LIST clpt`
     /// holding the contents of the clip frames written; the number the
     /// container being written names (taken by [`Self::place`]); how
@@ -4197,7 +4323,7 @@ struct Writer<'a> {
 /// a real version 9 file, two version 13 files of other releases and the
 /// version 7 to 13 saves of the program that reads them all list the same
 /// layers in the same order on both).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LayerSlot {
     name: String,
     nth: usize,
@@ -4221,9 +4347,11 @@ fn slots_of(page: &tracedraw_core::document::Page) -> Vec<LayerSlot> {
         .collect()
 }
 
-/// The slots of every page of the document in one order: the first page's
-/// front to back, then those later pages add.
+/// The slots of every page in a shared front-to-back order. The order
+/// respects each page's own layers, including layers present on only
+/// some pages. Unconstrained slots retain their first-seen order.
 fn layer_slots(doc: &Document) -> Vec<LayerSlot> {
+    use std::collections::HashSet;
     let mut slots: Vec<LayerSlot> = Vec::new();
     for page in &doc.pages {
         for slot in slots_of(page) {
@@ -4232,7 +4360,35 @@ fn layer_slots(doc: &Document) -> Vec<LayerSlot> {
             }
         }
     }
-    slots
+    let mut pending: Vec<(LayerSlot, HashSet<LayerSlot>)> = slots
+        .iter()
+        .cloned()
+        .map(|slot| (slot, HashSet::new()))
+        .collect();
+    for page in &doc.pages {
+        let page_slots = slots_of(page);
+        for pair in page_slots.windows(2) {
+            let [before, after] = pair else {
+                continue;
+            };
+            if let Some((_, earlier)) = pending.iter_mut().find(|(slot, _)| slot == after) {
+                earlier.insert(before.clone());
+            }
+        }
+    }
+    let mut ordered = Vec::with_capacity(slots.len());
+    while !pending.is_empty() {
+        let Some(next) = pending.iter().position(|(_, earlier)| earlier.is_empty()) else {
+            log::warn!("legacy layer orders conflict. Keeping the first-page order");
+            return slots;
+        };
+        let (slot, _) = pending.remove(next);
+        for (_, earlier) in &mut pending {
+            earlier.remove(&slot);
+        }
+        ordered.push(slot);
+    }
+    ordered
 }
 
 /// The master page's layers, in the order of `Writer::master_guids`.
@@ -4294,6 +4450,7 @@ impl<'a> Writer<'a> {
             static_ids: HashMap::new(),
             effects: Vec::new(),
             shadow_pictures: HashMap::new(),
+            painted_bitmaps: None,
             blends: Vec::new(),
             clip_groups: Vec::new(),
             clip_container: None,
@@ -4543,7 +4700,11 @@ impl<'a> Writer<'a> {
             .find(|l| on_master_desktop(l) && !l.shapes.is_empty())
             .map(|l| l.name.clone());
         // Pages first: they fill the tables.
-        self.layer_slots = layer_slots(doc);
+        self.layer_slots = if self.v.zip() {
+            Vec::new()
+        } else {
+            layer_slots(doc)
+        };
         let mut pages = Vec::new();
         let mut content: Option<Rect> = None;
         for (index, page) in doc.pages.iter().enumerate() {
@@ -5611,6 +5772,8 @@ impl<'a> Writer<'a> {
                 bounds: None,
             };
         };
+        let painted = self.painted_bitmaps.filter(|_| s.bitmap_alpha_fill);
+        let png = painted.and_then(|fills| fills.get(&s.id)).unwrap_or(png);
         // The image's resolution gives it the size of the object's box,
         // which the object's transform places and scales, as every bitmap
         // of the files seen holds it; the picture's pixel size is the
@@ -5986,6 +6149,39 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Name paragraph text `s` written as its lines (not as the files'
+    /// paragraph frame, see [`Self::writes_frame`]) in the package's own
+    /// member by the static id they took, so it opens here as the frame
+    /// it was, linked to the frames before and after it (#4716, #3324).
+    /// An entry upright text written for a slant made for it (#1733)
+    /// gives way: the frame holds the slant too.
+    fn keep_frame(&mut self, s: &Shape, usdn_before: u32) {
+        if !self.v.zip()
+            || self.drawing_effects > 0
+            || self.clip_depth > 0
+            || self.clip_container.is_some()
+            || self.next_usdn <= usdn_before
+            || !matches!(&s.kind, ShapeKind::Text { frame: Some(_), on_path: None, .. })
+            || self.writes_frame(s)
+        {
+            return;
+        }
+        let usdn = self.next_usdn - 1;
+        if self
+            .effects
+            .last()
+            .is_some_and(|e| e.objects == [usdn] && e.source.id == s.id)
+        {
+            self.effects.pop();
+        }
+        self.effects.push(crate::kept_effects::Written {
+            objects: vec![usdn],
+            main: 0,
+            bounds: drawn_bounds(s),
+            source: s.clone(),
+        });
+    }
+
     /// The envelope artistic text `s` keeps as the files' own (#2432):
     /// from version 16, for text under one envelope and nothing else,
     /// mapped as putty without keeping lines straight (as files' envelopes
@@ -6244,7 +6440,16 @@ impl<'a> Writer<'a> {
                     ..s.clone()
                 },
             };
-            return self.object(&group, centre, depth);
+            let usdn_before = self.next_usdn;
+            let kept_before = self.effects.len();
+            let placed = self.object(&group, centre, depth);
+            if placed.nodes.len() == 1 {
+                // An entry its lines made (upright text written for a
+                // slant, #1733) gives way to the frame's.
+                self.effects.truncate(kept_before);
+                self.keep_frame(s, usdn_before);
+            }
+            return placed;
         }
         let v = self.v;
         match &s.kind {
@@ -6338,6 +6543,16 @@ impl<'a> Writer<'a> {
             _ => {}
         }
         let page_box = s.bounds();
+        // From version 21 a rectangle keeps its corners, each with its
+        // own size, round, scalloped or chamfered (#1238), so the program
+        // that reads the file can still edit them.
+        if v.corner_rects() {
+            if let Some((rect, radii, kind, place)) = rect_v15(s) {
+                let t = place * Affine::translate((rect.x0, rect.y1));
+                let c = rect_v15_record(rect, radii, kind);
+                return self.place(s, OBJ_RECT, c, &s.fill, t, page_box, None, centre);
+            }
+        }
         // Rectangles one round radius describes stay rectangles (before
         // version 15); other corners go out as the curve they draw.
         let plain = s.plain_rect().filter(|_| v.native_rects());

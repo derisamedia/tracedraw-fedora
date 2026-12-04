@@ -143,12 +143,36 @@ fn system_budget() -> Option<(usize, usize, usize)> {
     if unsafe { GlobalMemoryStatusEx(&mut st) } == 0 {
         return None;
     }
-    let bytes = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-    Some((
-        bytes(st.avail_phys),
-        bytes(st.avail_page),
-        bytes(st.total_phys),
+    Some(windows_amounts(
+        st.avail_phys,
+        st.avail_page,
+        st.total_phys,
+        st.avail_virt,
+        st.total_virt,
     ))
+}
+
+/// The three amounts of [`system_budget`] from Windows's memory status,
+/// each capped by the address space of this process: a 32-bit program
+/// has at most 4 GB of it however much memory the machine has, and a
+/// cache sized by the machine's memory (up to 1 GB of pictures there)
+/// left too little room for the drawing, so a large one with big
+/// pictures closed the program (#4524). For a 64-bit program the
+/// address space is far larger than any memory and changes nothing.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_amounts(
+    avail_phys: u64,
+    avail_page: u64,
+    total_phys: u64,
+    avail_virt: u64,
+    total_virt: u64,
+) -> (usize, usize, usize) {
+    let bytes = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    (
+        bytes(avail_phys.min(avail_virt)),
+        bytes(avail_page.min(avail_virt)),
+        bytes(total_phys.min(total_virt)),
+    )
 }
 
 /// The free memory of Linux from `/proc/meminfo`: `MemAvailable` (what
@@ -197,11 +221,33 @@ struct Cache {
     map: HashMap<u64, Entry>,
     bytes: usize,
     tick: u64,
+    /// One picture larger than the whole budget, kept a moment after its
+    /// last use while the machine has the memory for it (#4447): the
+    /// bands of a render, and the next render a pan or zoom makes soon
+    /// after, take it instead of decoding all of it again, which on a
+    /// picture of 20,000 pixels square took seconds each time.
+    #[cfg(not(target_arch = "wasm32"))]
+    oversized: Option<(u64, Slot, std::time::Instant)>,
 }
+
+/// How long the picture larger than the budget is kept after its last
+/// use ([`Cache::oversized`]).
+#[cfg(not(target_arch = "wasm32"))]
+const OVERSIZED_KEPT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl Cache {
     /// The slot of `key`, a new empty one when it has none.
     fn slot(&mut self, key: u64) -> Slot {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((k, slot, at)) = &mut self.oversized {
+            let now = std::time::Instant::now();
+            if now.duration_since(*at) >= OVERSIZED_KEPT {
+                self.oversized = None;
+            } else if *k == key {
+                *at = now;
+                return slot.clone();
+            }
+        }
         self.tick += 1;
         let tick = self.tick;
         let e = self.map.entry(key).or_insert_with(|| Entry {
@@ -216,20 +262,43 @@ impl Cache {
     /// Count the decoded picture of `slot` under `key`, dropping the least
     /// recently used pictures until the cache fits `budget`; a picture
     /// larger than the whole budget is not kept.
+    #[cfg(test)]
     fn decoded(&mut self, key: u64, slot: &Slot, budget: usize) {
+        self.decoded_with(key, slot, budget, None);
+    }
+
+    /// [`Self::decoded`]; a picture larger than the budget is kept a
+    /// moment as [`Cache::oversized`] when `headroom` (the free physical
+    /// and commit memory, read before the lock) has twice its size.
+    fn decoded_with(
+        &mut self,
+        key: u64,
+        slot: &Slot,
+        budget: usize,
+        headroom: Option<(usize, usize)>,
+    ) -> bool {
         let Some(e) = self.map.get_mut(&key) else {
-            return;
+            return false;
         };
         if !Arc::ptr_eq(&e.slot, slot) || e.size != 0 {
-            return;
+            return false;
         }
         let size = match slot.get() {
             Some(Some(img)) => img.data().len(),
-            _ => return,
+            _ => return false,
         };
         if size > budget {
             self.map.remove(&key);
-            return;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((phys, commit)) = headroom {
+                if size <= phys / 2 && size <= commit / 2 {
+                    self.oversized = Some((key, slot.clone(), std::time::Instant::now()));
+                    return true;
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = headroom;
+            return false;
         }
         e.size = size;
         self.bytes += size;
@@ -245,7 +314,29 @@ impl Cache {
             };
             self.bytes -= gone.size;
         }
+        false
     }
+}
+
+/// Lets go of [`Cache::oversized`] once it has gone unused for
+/// [`OVERSIZED_KEPT`], also when nothing asks the cache for a picture
+/// meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+fn forget_oversized_later() {
+    let _ = std::thread::Builder::new()
+        .name("picture-keep".into())
+        .spawn(|| loop {
+            std::thread::sleep(OVERSIZED_KEPT);
+            let mut c = cache();
+            match &c.oversized {
+                Some((_, _, at)) if at.elapsed() < OVERSIZED_KEPT => continue,
+                Some(_) => {
+                    c.oversized = None;
+                    return;
+                }
+                None => return,
+            }
+        });
 }
 
 fn cache() -> std::sync::MutexGuard<'static, Cache> {
@@ -284,8 +375,28 @@ fn decode_in(png: &[u8], budget: usize) -> Option<Arc<Pixmap>> {
     made_once(key, budget, || {
         #[cfg(test)]
         count_decode(key);
+        if let Some(img) = handed_over(png) {
+            return Some(Arc::new(img));
+        }
         Pixmap::decode_png(png).ok().map(Arc::new)
     })
+}
+
+/// The picture of `png` from the pixels its importer offered (#4292),
+/// premultiplied as [`Pixmap::decode_png`] does, so it is the same
+/// picture without inflating the PNG again.
+fn handed_over(png: &[u8]) -> Option<Pixmap> {
+    let (w, h, mut rgba) = tracedraw_core::bytes::take_pixels(png)?;
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3];
+        if a != 255 {
+            for c in &mut px[..3] {
+                let prod = u16::from(*c) * u16::from(a) + 128;
+                *c = ((prod + (prod >> 8)) >> 8) as u8;
+            }
+        }
+    }
+    Pixmap::from_vec(rgba, tiny_skia::IntSize::from_wh(w, h)?)
 }
 
 /// The picture under `key`, made by `make` once and then kept (other
@@ -301,7 +412,15 @@ fn made_once(
     }
     // Made outside the lock; a thread that asks meanwhile waits here.
     let img = slot.get_or_init(make).clone();
-    cache().decoded(key, &slot, budget);
+    // The machine's free memory, read before the lock (it can block).
+    let headroom = match &img {
+        Some(i) if i.data().len() > budget => system_budget_recent().map(|(p, c, _)| (p, c)),
+        _ => None,
+    };
+    if cache().decoded_with(key, &slot, budget, headroom) {
+        #[cfg(not(target_arch = "wasm32"))]
+        forget_oversized_later();
+    }
     img
 }
 
@@ -338,6 +457,98 @@ fn decode_level_in(png: &[u8], level: u32, budget: usize) -> Option<Arc<Pixmap>>
         }
         halve(&above).map(Arc::new)
     })
+}
+
+/// Options > Display > Sharpen pictures shown smaller (#4923): off at
+/// first. On, a picture drawn from a reduced level on screen is lightly
+/// sharpened, so small print and fine lines in it stay legible.
+static SHARPEN_REDUCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn the light sharpening of reduced pictures on screen on or off.
+pub fn set_sharpen_reduced(on: bool) {
+    SHARPEN_REDUCED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether reduced pictures are sharpened on screen.
+pub fn sharpen_reduced() -> bool {
+    SHARPEN_REDUCED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`decode_level`] for the screen: a reduced level lightly sharpened
+/// while [`sharpen_reduced`] is on (kept apart from the plain levels,
+/// which the next levels are made from and exports draw).
+pub(crate) fn decode_level_shown(png: &[u8], level: u32, screen: bool) -> Option<Arc<Pixmap>> {
+    decode_level_sharpened(png, level, screen && sharpen_reduced())
+}
+
+/// [`decode_level_shown`] with the choice made.
+fn decode_level_sharpened(png: &[u8], level: u32, sharpened: bool) -> Option<Arc<Pixmap>> {
+    let level = level.min(MAX_LEVEL);
+    if level == 0 || !sharpened {
+        return decode_level(png, level);
+    }
+    let budget = budget();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (fingerprint(png), level, "sharpened").hash(&mut h);
+    made_once(h.finish(), budget, || {
+        let plain = decode_level_in(png, level, budget)?;
+        Some(Arc::new(sharpen(&plain)))
+    })
+}
+
+/// How much [`sharpen`] adds of a pixel's difference from its
+/// neighbours.
+const SHARPEN_AMOUNT: i32 = 3; // of 8
+
+/// `src` lightly sharpened: each colour moved away from the mean of its
+/// four neighbours by 3/8 of the difference (edge pixels use the
+/// neighbours they have), colours kept within their alpha so the
+/// premultiplied picture stays valid and no halo shows on a clear ground.
+pub(crate) fn sharpen(src: &Pixmap) -> Pixmap {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let mut out = src.clone();
+    let from = src.data();
+    let to = out.data_mut();
+    let at = |x: usize, y: usize, c: usize| from[(y * w + x) * 4 + c] as i32;
+    for y in 0..h {
+        for x in 0..w {
+            let mut near = [(x, y); 4];
+            let mut n = 0;
+            if x > 0 {
+                near[n] = (x - 1, y);
+                n += 1;
+            }
+            if x + 1 < w {
+                near[n] = (x + 1, y);
+                n += 1;
+            }
+            if y > 0 {
+                near[n] = (x, y - 1);
+                n += 1;
+            }
+            if y + 1 < h {
+                near[n] = (x, y + 1);
+                n += 1;
+            }
+            if n == 0 {
+                continue;
+            }
+            let o = (y * w + x) * 4;
+            let mut px = [0i32; 4];
+            for c in [3, 0, 1, 2] {
+                let own = at(x, y, c);
+                let sum: i32 = near[..n].iter().map(|&(a, b)| at(a, b, c)).sum();
+                let d = own * n as i32 - sum;
+                let v = own + (d * SHARPEN_AMOUNT) / (8 * n as i32);
+                let top = if c == 3 { 255 } else { px[3] };
+                px[c] = v.clamp(0, top);
+            }
+            for c in 0..4 {
+                to[o + c] = px[c] as u8;
+            }
+        }
+    }
+    out
 }
 
 /// `src` at half its width and height (rounded up), each pixel the
@@ -405,6 +616,61 @@ mod tests {
         p.encode_png().expect("png")
     }
 
+    /// #4524: a 32-bit program on a machine with plenty of memory
+    /// sized its picture cache by the machine, not by its 4 GB of
+    /// address space, and ran out of room; the address space caps every
+    /// amount, and a 64-bit one changes nothing.
+    #[test]
+    fn the_budget_fits_the_address_space_of_the_program() {
+        const GB: u64 = 1 << 30;
+        // 32-bit on 32 GB of memory: 1.5 GB of address space left of 4.
+        let (phys, commit, total) =
+            windows_amounts(20 * GB, 40 * GB, 32 * GB, 3 * GB / 2, 4 * GB - 1);
+        assert_eq!(phys as u64, 3 * GB / 2);
+        assert_eq!(commit as u64, 3 * GB / 2);
+        assert_eq!(total as u64, (4 * GB - 1).min(usize::MAX as u64));
+        let cap = max_budget(total);
+        assert!(budget_from(phys, commit, 0, cap) as u64 <= GB);
+        // 64-bit: the machine's own amounts.
+        let big = 128 << 40;
+        let (phys, commit, total) = windows_amounts(20 * GB, 40 * GB, 32 * GB, big, big);
+        assert_eq!(
+            (phys as u64, commit as u64, total as u64),
+            (
+                (20 * GB).min(usize::MAX as u64),
+                (40 * GB).min(usize::MAX as u64),
+                (32 * GB).min(usize::MAX as u64)
+            )
+        );
+    }
+
+    /// #4292: pixels an importer offers with the PNG it wrote are the
+    /// first decode, the very picture inflating the PNG gives.
+    #[test]
+    fn offered_pixels_are_the_decoded_picture() {
+        let (w, h) = (7u32, 5u32);
+        let mut p = Pixmap::new(w, h).expect("pixmap");
+        for (i, px) in p.data_mut().chunks_exact_mut(4).enumerate() {
+            let a = [0u8, 1, 37, 128, 200, 254, 255][i % 7];
+            let c = |k: usize| ((i * 53 + k * 91) % 256) as u8;
+            px.copy_from_slice(&[c(0).min(a), c(1).min(a), c(2).min(a), a]);
+        }
+        let png = tracedraw_core::SharedBytes::from(p.encode_png().expect("png"));
+        let straight: Vec<u8> = p
+            .pixels()
+            .iter()
+            .flat_map(|c| {
+                let c = c.demultiply();
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            })
+            .collect();
+        tracedraw_core::bytes::offer_pixels(&png, w, h, straight);
+        let img = decode(&png).expect("decoded");
+        assert_eq!(tracedraw_core::bytes::take_pixels(&png), None, "taken");
+        let inflated = Pixmap::decode_png(&png).expect("png");
+        assert_eq!(img.data(), inflated.data());
+    }
+
     #[test]
     fn a_picture_is_decoded_once() {
         let a = png(4, 4, 10);
@@ -434,6 +700,43 @@ mod tests {
         assert_eq!(all.len(), 8);
         assert_eq!(decodes_of(&a), 1);
         assert!(all.iter().all(|p| Arc::ptr_eq(p, &all[0])));
+    }
+
+    /// #4923: sharpening is off at first and on screen only; on, a
+    /// reduced picture's edges get steeper, flat areas and the colours'
+    /// alpha stay valid.
+    #[test]
+    fn reduced_pictures_sharpen_only_when_asked() {
+        // A grey bar on white, 64 wide, made of a 1-pixel stripe pattern
+        // that reduces to an edge.
+        let mut pm = Pixmap::new(16, 4).expect("pixmap");
+        for (i, px) in pm.data_mut().chunks_mut(4).enumerate() {
+            let x = i % 16;
+            let v = if x < 8 { 255 } else { 60 };
+            px.copy_from_slice(&[v, v, v, 255]);
+        }
+        let sharp = sharpen(&pm);
+        let row = |p: &Pixmap, x: usize| p.data()[(16 + x) * 4];
+        assert_eq!(row(&sharp, 2), 255, "flat stays");
+        assert_eq!(row(&sharp, 12), 60, "flat stays");
+        assert!(row(&sharp, 8) < 60 && row(&sharp, 7) == 255, "the edge steeper");
+        // Premultiplied: no colour above its alpha.
+        let mut half = Pixmap::new(4, 4).expect("pixmap");
+        for (i, px) in half.data_mut().chunks_mut(4).enumerate() {
+            let a = if i % 4 < 2 { 128 } else { 0 };
+            px.copy_from_slice(&[a, a, a, a]);
+        }
+        for px in sharpen(&half).data().chunks(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "{px:?}");
+        }
+        let png = png(64, 64, 200);
+        assert!(!sharpen_reduced(), "off at first");
+        let plain = decode_level_sharpened(&png, 1, false).expect("level");
+        assert!(Arc::ptr_eq(&plain, &decode_level(&png, 1).expect("level")));
+        let shown = decode_level_sharpened(&png, 1, true).expect("level");
+        assert!(!Arc::ptr_eq(&shown, &plain), "sharpened apart");
+        assert!(Arc::ptr_eq(&shown, &decode_level_sharpened(&png, 1, true).expect("level")), "kept");
+        assert!(Arc::ptr_eq(&decode_level_shown(&png, 1, false).expect("level"), &plain), "exports draw the plain level");
     }
 
     /// Each level halves the sides (rounded up) and averages the pixels:
@@ -561,5 +864,25 @@ mod tests {
         assert!(has(&mut c, 3));
         assert!(!has(&mut c, 1) && !has(&mut c, 2));
         assert_eq!(c.bytes, 512);
+    }
+
+    /// #4447: a picture larger than the whole budget is kept a moment
+    /// after its use, so the next band or render takes it without
+    /// decoding it again; unused for longer, it is let go.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picture_past_the_budget_is_kept_a_moment() {
+        if system_budget_recent().is_none() {
+            return; // the free memory cannot be read here
+        }
+        let a = png(48, 40, 123);
+        let first = decode_in(&a, 16).expect("decoded");
+        let again = decode_in(&a, 16).expect("decoded");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(decodes_of(&a), 1);
+        std::thread::sleep(OVERSIZED_KEPT + std::time::Duration::from_millis(300));
+        let later = decode_in(&a, 16).expect("decoded");
+        assert_eq!(decodes_of(&a), 2, "let go after a moment unused");
+        drop(later);
     }
 }

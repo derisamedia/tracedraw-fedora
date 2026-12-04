@@ -75,12 +75,17 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::EditFill(_) => "color/fills#edit-fill",
         Dialog::TableCount(_) => "objects/tables",
         Dialog::OldCdrVersion { .. } => "get-started/open-and-save#save-as",
+        Dialog::DamagedFile { .. } => "get-started/open-and-save",
+        Dialog::NewRangeLayer(_) => "objects/objects-and-layers#range-pages",
+        Dialog::LayerProperties(st) if st.use_page_range => "objects/objects-and-layers#range-pages",
         Dialog::RenameLayer { .. }
         | Dialog::LayerProperties(_)
         | Dialog::RenameObject { .. }
         | Dialog::RenameGuide { .. } => {
             "objects/objects-and-layers#rename"
         }
+        Dialog::NameSymbol { .. } => "objects/symbols",
+        Dialog::NudgeDistance { .. } => "pages-layout/document-options#rulers",
         Dialog::DocumentProperties(_) => "pages-layout/document-properties",
         Dialog::ConfirmClose => "get-started/open-and-save#closing",
         Dialog::ConfirmResetSettings => "customize/reset-settings",
@@ -91,6 +96,7 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::UpdatePolicy => "welcome/about-and-updates#automatic-check",
         Dialog::OpenNotes(_) | Dialog::MissingFonts(_) => "get-started/open-and-save#open-notes",
         Dialog::ConfirmShelfRemove { .. } => "objects/shelf#remove",
+        Dialog::ConfirmPixelFlatten { .. } => "bitmaps/index",
         Dialog::HardwareAccelerationHint { .. } => "customize/options-app#general",
         Dialog::Benchmark => "customize/options-app#benchmark",
         Dialog::Plugins => "customize/plugins#manager",
@@ -107,9 +113,18 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::Formula(_) => "objects/formulas",
         Dialog::TransformEach(_) => "objects/transforming#transform-each",
         Dialog::Flare(_) => "objects/light-flare",
+        Dialog::Calendar(_) => "objects/tables",
+        Dialog::Impact(_) => "objects/shape-generator",
+        Dialog::ContactSheet(_) => "file-formats/import",
+        Dialog::Collage(_) => "objects/clip-frames",
+        Dialog::Serials(_) => "objects/serial-numbers",
+        Dialog::Chart(_) => "objects/charts",
+        Dialog::Pins(_) => "effects/bend-with-pins",
         Dialog::ConvertToBitmap(_) => "bitmaps/convert-to-bitmap",
         Dialog::PictureCaptions(_) => "bitmaps/picture-captions",
-        Dialog::AiTurn(_) | Dialog::AiSketch(_) | Dialog::AiRemove(_) => "bitmaps/ai-photo",
+        Dialog::ScaleKnown(_) => "bitmaps/resample-and-straighten#other",
+        Dialog::TableShapes(_) => "lines-shapes/rectangles-and-ellipses#drawing",
+        Dialog::AiTurn(_) | Dialog::AiSketch(_) | Dialog::AiRemove(_) | Dialog::AiEditArea(_) => "bitmaps/ai-photo",
         Dialog::StraightenImage(_) => "bitmaps/resample-and-straighten#straighten",
         Dialog::Resample(_) => "bitmaps/resample-and-straighten#resample",
         Dialog::InflateBitmap(_) => "bitmaps/resample-and-straighten#inflate",
@@ -124,6 +139,7 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::TextDropCap => "text/paragraphs#drop-cap",
         Dialog::TextStatistics => "text/writing-tools#statistics",
         Dialog::ChangeCase(_) => "text/writing-tools#change-case",
+        Dialog::TextHeight { .. } => "text/writing-tools#text-height",
         Dialog::WritingTools(_) => "text/writing-tools",
         Dialog::CustomHyphens(_) => "text/writing-tools#custom-hyphens",
         Dialog::Encode(_) => "text/writing-tools#encode",
@@ -173,6 +189,7 @@ pub fn options_topic(p: OptionsPage) -> &'static str {
         Appearance => "customize/customization#appearance",
         Commands => "customize/customization#commands",
         CommandBars => "customize/customization#command-bars",
+        ContextMenus => "customize/customization#context-menus",
         ColorPalette => "customize/customization#color-palette",
         Pick => "customize/tool-options#pick",
         ZoomPan => "customize/tool-options#zoom-pan",
@@ -226,7 +243,8 @@ pub fn docker_topic(t: DockerTab) -> &'static str {
         DockerTab::ColorStyles => "color/color-styles",
         DockerTab::ObjectStyles => "templates-styles/object-styles",
         DockerTab::FindReplace => "objects/find-replace",
-        DockerTab::Scripts => "customize/scripts",
+        DockerTab::SelectSame => "objects/selecting#select-same",
+        DockerTab::Scripts | DockerTab::External => "customize/scripts",
         DockerTab::Macros => "customize/scripts#macros",
         DockerTab::PrintMerge => "printing/print-merge#docker",
         DockerTab::PixelLayers
@@ -238,6 +256,7 @@ pub fn docker_topic(t: DockerTab) -> &'static str {
         | DockerTab::PixelHistogram
         | DockerTab::PixelHints => "bitmaps/resample-and-straighten#other",
         DockerTab::Palettes => "color/palettes",
+        DockerTab::FillGallery => "color/palettes#palettes-docker",
         DockerTab::Lens => "effects/lens",
         DockerTab::Blend => "effects/blend",
         DockerTab::Contour => "effects/contour",
@@ -251,6 +270,7 @@ pub fn docker_topic(t: DockerTab) -> &'static str {
         DockerTab::Symbols => "objects/symbols",
         DockerTab::Pages => "pages-layout/pages#pages-docker",
         DockerTab::Guidelines => "pages-layout/guidelines-and-grid#guidelines-docker",
+        DockerTab::Grid => "pages-layout/guidelines-and-grid#grid-panel",
         DockerTab::Fonts => "text/fonts",
         DockerTab::FontSampler => "text/fonts#font-sampler",
         DockerTab::Corners => "lines-shapes/rectangles-and-ellipses#corners",
@@ -260,11 +280,16 @@ pub fn docker_topic(t: DockerTab) -> &'static str {
         DockerTab::VectorMosaic => "effects/mosaics#vector-mosaic",
         DockerTab::PictureMosaic => "effects/mosaics#picture-mosaic",
         DockerTab::ShapeGenerator => "objects/shape-generator",
+        DockerTab::PathPattern => "effects/pattern-along-path",
+        DockerTab::PaletteGenerator => "color/palette-generator",
+        DockerTab::MathShapes => "objects/math-shapes",
         DockerTab::SymbolScatter => "effects/symbol-scatter",
         DockerTab::FrameGenerator => "effects/frame-generator",
+        DockerTab::Mockup => "effects/mockup",
         DockerTab::Shape3d => "effects/revolve-inflate",
         DockerTab::Shelf => "objects/shelf",
         DockerTab::Export => "web-graphics/export-docker",
+        DockerTab::QuickExport => "web-graphics/export-docker",
         DockerTab::Comments => "objects/comments",
         DockerTab::AiGenerate => "customize/ai#generate",
         DockerTab::Effects => "effects/effects-docker",
@@ -336,7 +361,7 @@ pub fn tool_topic(t: Tool) -> &'static str {
         Tool::Extrude => "effects/extrude",
         Tool::BlockShadow => "effects/block-shadow",
         Tool::InnerShadow => "effects/drop-shadow",
-        Tool::Transparency => "color/transparency",
+        Tool::Transparency | Tool::UniformTransparency => "color/transparency",
         Tool::ColorEyedropper => "color/eyedroppers#color-eyedropper",
         Tool::AttributesEyedropper => "color/eyedroppers#attributes-eyedropper",
         Tool::InteractiveFill => "color/fills#interactive-fill",
@@ -479,6 +504,10 @@ mod tests {
             Dialog::Options,
             Dialog::PageNumberSettings,
             Dialog::ConfirmClose,
+            Dialog::DamagedFile {
+                path: "/nowhere/art.cdr".into(),
+                reason: "content/riffData.cdr: Invalid checksum".into(),
+            },
             Dialog::ConfirmResetSettings,
             Dialog::Updates,
             Dialog::Benchmark,
@@ -501,7 +530,8 @@ mod tests {
     fn dialog_topics_in_source() -> Vec<String> {
         let src =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/help.rs"))
-                .unwrap();
+                .unwrap()
+                .replace("\r\n", "\n");
         let start = src.find("pub fn dialog_topic").unwrap();
         let end = src[start..].find("\n}\n").unwrap() + start;
         let body = &src[start..end];

@@ -35,6 +35,8 @@ struct HistoryEntry {
 #[derive(Debug)]
 pub struct Engine {
     doc: Arc<Document>,
+    /// Result of the latest read-only selection command, consumed by its view.
+    selection_result: Option<Vec<ShapeId>>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     /// Counts applied commands, so views can cache per revision.
@@ -156,6 +158,33 @@ fn isolated_text_shape(doc: &Document, cmd: &Command) -> Option<ShapeId> {
         .then_some(*shape)
 }
 
+/// When `cmd` only replaces the outline of an existing curve with another
+/// curve, and nothing follows that outline (no content link, no text
+/// wrapped around it or around a group holding it, no text fitted to it),
+/// return that shape's id (#4904). Dragging a node of one curve on a page
+/// of hundreds of long ones copied the whole drawing, every curve's
+/// nodes, at every move of the pointer; such a change needs none of the
+/// passes over the whole drawing either.
+fn isolated_path_shape(doc: &Document, cmd: &Command) -> Option<ShapeId> {
+    let Command::SetShapeKind {
+        shape,
+        kind: crate::document::ShapeKind::Path { .. },
+    } = cmd
+    else {
+        return None;
+    };
+    let s = doc.find_shape(*shape)?;
+    if !matches!(s.kind, crate::document::ShapeKind::Path { .. })
+        || s.content_link.is_some()
+        || s.wrap_text
+        || doc.shape_or_ancestor_wraps_text(*shape)
+        || doc.text_follows_path(*shape)
+    {
+        return None;
+    }
+    Some(*shape)
+}
+
 /// When `cmd` only alters the paint, opacity or hyperlink of a single
 /// existing shape, return that shape's id (#3904).
 fn single_shape_paint_or_link(doc: &Document, cmd: &Command) -> Option<ShapeId> {
@@ -182,6 +211,7 @@ impl Engine {
     pub fn new(doc: Document) -> Self {
         let mut e = Engine {
             doc: Arc::new(doc),
+            selection_result: None,
             undo: Vec::new(),
             redo: Vec::new(),
             revision: 0,
@@ -208,6 +238,12 @@ impl Engine {
 
     pub fn document(&self) -> &Document {
         &self.doc
+    }
+
+    /// Consume the latest Select Same result. An empty vector is a successful
+    /// query with no matches; `None` means no unconsumed successful query.
+    pub fn take_selection_result(&mut self) -> Option<Vec<ShapeId>> {
+        self.selection_result.take()
     }
 
     /// The drawing as it stands, shared: for a render on another thread,
@@ -295,6 +331,7 @@ impl Engine {
 
     /// Replace the document (open file, new document). Clears history.
     pub fn replace(&mut self, doc: Document) {
+        self.selection_result = None;
         self.doc = Arc::new(doc);
         self.ids_ahead = None;
         let uid_state = &mut self.uid_state;
@@ -320,6 +357,23 @@ impl Engine {
 
     /// Like [`run`](Self::run) with a custom history label.
     pub fn run_with_label(&mut self, cmd: &Command, label: &'static str) -> Result<()> {
+        self.selection_result = None;
+        if let Command::SelectSame {
+            page,
+            references,
+            active_layer,
+            options,
+        } = cmd
+        {
+            self.selection_result = Some(crate::select_same::matching_ids(
+                &self.doc,
+                *page,
+                references,
+                *active_layer,
+                options,
+            )?);
+            return Ok(());
+        }
         if cmd.outside_history() {
             // No step, no redo loss, no revision: views and the unsaved
             // marker do not change for it.
@@ -381,6 +435,13 @@ impl Engine {
 
     /// Apply several commands as one undo step.
     pub fn run_batch(&mut self, label: &'static str, cmds: &[Command]) -> Result<()> {
+        self.selection_result = None;
+        if cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Command::SelectSame { .. }))
+        {
+            return Err(Error::SelectionQueryInBatch);
+        }
         let before = Arc::clone(&self.doc);
         for c in cmds {
             if let Err(e) = c.apply(self.doc_mut()) {
@@ -409,6 +470,10 @@ impl Engine {
     /// applied), so one Undo takes both back. Recorded as a step of its own
     /// when anything else happened since.
     pub fn amend(&mut self, cmd: &Command) -> Result<()> {
+        if matches!(cmd, Command::SelectSame { .. }) {
+            return self.run(cmd);
+        }
+        self.selection_result = None;
         if cmd.outside_history() {
             return cmd.apply(self.doc_mut());
         }
@@ -424,6 +489,14 @@ impl Engine {
         // found and need none of the full-document passes: mutate in place
         // through Arc::make_mut so unshared drawings never clone (#3902).
         if let Some(id) = isolated_text_shape(&self.doc, cmd) {
+            cmd.apply(self.doc_mut())?;
+            self.revision += 1;
+            self.step_revision = self.revision;
+            self.note_single_shape_edit(id, before_rev);
+            return Ok(());
+        }
+        // The same for a curve's outline replaced (a node dragged, #4904).
+        if let Some(id) = isolated_path_shape(&self.doc, cmd) {
             cmd.apply(self.doc_mut())?;
             self.revision += 1;
             self.step_revision = self.revision;
@@ -481,11 +554,31 @@ impl Engine {
     /// recorded, or make a step of their own named `label` when anything
     /// else happened since. A failing command leaves the drawing as it was.
     pub fn amend_batch(&mut self, label: &'static str, cmds: &[Command]) -> Result<()> {
+        self.selection_result = None;
+        if cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Command::SelectSame { .. }))
+        {
+            return Err(Error::SelectionQueryInBatch);
+        }
         if cmds.is_empty() {
             return Ok(());
         }
         if self.revision != self.step_revision || self.undo.is_empty() {
             return self.run_batch(label, cmds);
+        }
+        // One curve's outline replaced: changed in place, as in
+        // [`Self::amend`] (#4904).
+        if let [cmd] = cmds {
+            if let Some(id) = isolated_path_shape(&self.doc, cmd) {
+                let before_rev = self.revision;
+                cmd.apply(self.doc_mut())?;
+                self.clear_redo();
+                self.revision += 1;
+                self.step_revision = self.revision;
+                self.note_single_shape_edit(id, before_rev);
+                return Ok(());
+            }
         }
         let mut doc = Document::clone(&self.doc);
         if let Some(ids) = self.ids_ahead.clone() {
@@ -569,6 +662,7 @@ impl Engine {
     /// [`Self::swap_in`] with the copy in `slot`, which then holds the
     /// drawing it replaced.
     fn swap_slot(&mut self, slot: &mut Arc<Document>) {
+        self.selection_result = None;
         let ids = self.ids_ahead.take().unwrap_or_else(|| self.doc.ids().clone());
         let tracker = self.doc.time_tracker.clone();
         let saved_view = self.doc.saved_view;
@@ -592,6 +686,7 @@ impl Engine {
     /// outside the history, which should still be saved).
     pub fn mark_changed(&mut self) {
         self.single_shape_run = None;
+        self.selection_result = None;
         self.revision += 1;
     }
 
@@ -821,6 +916,12 @@ impl Engine {
 
     pub fn undo_label(&self) -> Option<&'static str> {
         self.undo.last().map(|e| e.label)
+    }
+
+    /// The label of step `id`, while it is in effect (Edit > Repeat names
+    /// what it repeats).
+    pub fn step_label(&self, id: u64) -> Option<&'static str> {
+        self.undo.iter().find(|e| e.id == id).map(|e| e.label)
     }
 
     pub fn redo_label(&self) -> Option<&'static str> {
@@ -1884,6 +1985,89 @@ mod tests {
         e.redo().unwrap();
         e.redo().unwrap();
         assert!(e.redo().is_err());
+    }
+
+    /// A node dragged on one curve: the amends change that curve in place
+    /// once the drawing is not shared, the other curves keep their nodes
+    /// where they are, a picture still holding the drawing keeps it as it
+    /// was, and one Undo takes the whole drag back (#4904). A curve that
+    /// text follows takes the full path.
+    #[test]
+    fn isolated_curve_amends_change_the_curve_in_place() {
+        use crate::document::{Shape, ShapeKind};
+        use crate::geometry::BezPath;
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let curve = |n: usize, y: f64| {
+            let mut p = BezPath::new();
+            p.move_to((0.0, y));
+            for i in 1..n {
+                p.line_to((i as f64 * 0.1, y + (i % 2) as f64));
+            }
+            ShapeKind::Path { path: p, closed: false }
+        };
+        let mut ids = Vec::new();
+        for k in 0..3 {
+            let id = e.new_shape_id();
+            e.run(&Command::AddShape {
+                layer,
+                shape: Shape::new(id, curve(10_000, k as f64 * 5.0)),
+            })
+            .unwrap();
+            ids.push(id);
+        }
+        let ptr = |doc: &Document, id: ShapeId| match &doc.find_shape(id).unwrap().kind {
+            ShapeKind::Path { path, .. } => path.elements().as_ptr() as usize,
+            _ => panic!("a curve"),
+        };
+        let original = e.shared_document();
+        let moved = |y: f64| Command::SetShapeKind { shape: ids[0], kind: curve(10_000, y) };
+        e.run(&moved(1.0)).unwrap();
+        let rev = e.revision();
+        // A picture holds the drawing as the step left it.
+        let held = e.shared_document();
+        e.amend(&moved(2.0)).unwrap();
+        let bystander = ptr(e.document(), ids[1]);
+        for y in [3.0, 4.0, 5.0] {
+            e.amend(&moved(y)).unwrap();
+            assert_eq!(ptr(e.document(), ids[1]), bystander, "the other curves are not copied");
+            assert!(e.unchanged_except(ids[0], rev));
+        }
+        let b = e.document().find_shape(ids[0]).unwrap().bounds();
+        assert!((b.y0 - 5.0).abs() < 1e-9, "the last outline stands");
+        let hb = held.find_shape(ids[0]).unwrap().bounds();
+        assert!((hb.y0 - 1.0).abs() < 1e-9, "the held drawing is as it was");
+        e.undo().unwrap();
+        let ob = original.find_shape(ids[0]).unwrap().bounds();
+        let ub = e.document().find_shape(ids[0]).unwrap().bounds();
+        assert_eq!(ub, ob, "one Undo takes the drag back");
+        e.redo().unwrap();
+        let rb = e.document().find_shape(ids[0]).unwrap().bounds();
+        assert!((rb.y0 - 5.0).abs() < 1e-9, "Redo brings the last outline");
+        // Text fitted to the curve follows it: not the isolated path.
+        let mut doc = e.document().clone();
+        let text = Shape::new(
+            ShapeId(9_999),
+            ShapeKind::Text {
+                spans: Vec::new(),
+                origin: crate::geometry::Point::ZERO,
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: Some(crate::document::TextOnPath {
+                    path: BezPath::new(),
+                    source: Some(crate::text_path::PathSource {
+                        shape: ids[2],
+                        uid: crate::document::Uid(1),
+                    }),
+                    ..Default::default()
+                }),
+            },
+        );
+        doc.layer_mut(layer).unwrap().shapes.push(text);
+        assert!(doc.text_follows_path(ids[2]));
+        assert!(isolated_path_shape(&doc, &Command::SetShapeKind { shape: ids[2], kind: curve(10, 0.0) }).is_none());
+        assert!(isolated_path_shape(&doc, &Command::SetShapeKind { shape: ids[1], kind: curve(10, 0.0) }).is_some());
     }
 
     /// A preview moves the redo stack aside instead of copying it, and

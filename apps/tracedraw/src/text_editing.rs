@@ -34,6 +34,11 @@ pub struct TextEdit {
     /// it, so one Undo takes the whole new text back; a text left with
     /// no characters goes with that step (#1481).
     pub created: Option<NewText>,
+    /// A font, size or style chosen on the bar with the caret alone (no
+    /// characters selected), for the characters typed next at that place
+    /// (#4822): the caret's place and the characters' style. Moving the
+    /// caret drops it.
+    pub typing: Option<(usize, TextSpan)>,
 }
 
 /// The step that created a text started here, and the step before it.
@@ -54,6 +59,7 @@ impl TextEdit {
             goal_x: None,
             step: None,
             created: None,
+            typing: None,
         }
     }
 
@@ -206,7 +212,7 @@ impl App {
 
     /// Layout of a text object and the transform from layout space to the
     /// page (the shape's transform after the origin or frame shift).
-    pub fn text_layout_of(&self, id: ShapeId) -> Option<(TextLayout, Affine)> {
+    pub fn text_layout_of(&self, id: ShapeId) -> Option<(std::sync::Arc<TextLayout>, Affine)> {
         let s = self.doc().find_shape(id)?;
         // A text in a group or a clip frame is laid out where the groups
         // around it show it: with the identity, the caret, the click and
@@ -867,6 +873,7 @@ impl App {
     fn set_caret(&mut self, caret: usize, extend: bool) {
         let len = spans_char_count(&self.edit_spans().unwrap_or_default());
         if let Some(te) = self.text_edit.as_mut() {
+            te.typing = None;
             te.caret = caret.min(len);
             if !extend {
                 te.anchor = te.caret;
@@ -883,10 +890,31 @@ impl App {
         let Some(mut spans) = self.edit_spans() else {
             return;
         };
+        // A text with no run at all (a linked frame left empty) takes the
+        // new text's style: there was nothing to type into (#4889).
+        if spans.is_empty() {
+            spans.push(TextSpan {
+                bold: self.text_bold,
+                italic: self.text_italic,
+                ..TextSpan::new("", self.text_font.clone(), self.text_size_pt)
+            });
+        }
         let (a, b) = te.selection();
         spans_delete(&mut spans, a, b);
         spans_insert(&mut spans, a, s);
         let mut caret = a + s.chars().count();
+        // A style chosen for the caret's place goes to what is typed there.
+        if let Some((at, style)) = te.typing.as_ref().filter(|(at, _)| *at == a && b == a) {
+            let typed: Vec<usize> = (*at..caret).collect();
+            spans = crate::text_nodes::apply_to_chars(&spans, &typed, |sp| {
+                sp.font_family = style.font_family.clone();
+                sp.size_pt = style.size_pt;
+                sp.bold = style.bold;
+                sp.italic = style.italic;
+                sp.underline = style.underline;
+                sp.strikethrough = style.strikethrough;
+            });
+        }
         let mut web_link = None;
         // Letters typed in a font with another script at the places of
         // Latin ones (older Tamil fonts) are that script's: capitals and
@@ -1410,11 +1438,14 @@ impl App {
 }
 
 /// Layout of a text shape (any `ShapeKind::Text`, placed under `parent`)
-/// and the transform from layout space to the page.
+/// and the transform from layout space to the page. The layout is the
+/// font system's shared one: the caret, the marks of non-printing
+/// characters and the outline the page draws of the same text in the
+/// same state are laid out once (#4172).
 pub fn layout_of_text_shape(
     s: &tracedraw_core::Shape,
     parent: Affine,
-) -> Option<(TextLayout, Affine)> {
+) -> Option<(std::sync::Arc<TextLayout>, Affine)> {
     let ShapeKind::Text {
         spans,
         origin,
@@ -1426,7 +1457,7 @@ pub fn layout_of_text_shape(
     else {
         return None;
     };
-    let layout = tracedraw_text::fonts().layout(&TextRequest {
+    let layout = tracedraw_text::fonts().layout_shared(&TextRequest {
         spans,
         frame: *frame,
         align: *align,
@@ -1593,6 +1624,51 @@ pub fn alt_code_char(code: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A font chosen on the bar with the caret alone in a text goes to
+    /// what is typed next there, not to the whole text: "S. " typed in
+    /// another font before a word (#4822). Moving the caret away drops it.
+    #[test]
+    fn a_font_chosen_at_the_caret_goes_to_what_is_typed_there() {
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new("name", "Latha", 24.0)],
+                origin: Point::new(10.0, 100.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        app.begin_text_edit(id);
+        app.text_set_caret_at(0, false);
+        app.apply_text_font("Arial");
+        let fonts = |app: &App| -> Vec<(String, String)> {
+            app.edit_spans()
+                .unwrap_or_default()
+                .iter()
+                .map(|s| (s.text.clone(), s.font_family.clone()))
+                .collect()
+        };
+        assert_eq!(fonts(&app), [("name".to_string(), "Latha".to_string())], "nothing typed yet");
+        assert_eq!(app.text_font, "Arial", "the bar shows the font chosen");
+        app.text_insert("S. ");
+        assert_eq!(
+            fonts(&app),
+            [
+                ("S. ".to_string(), "Arial".to_string()),
+                ("name".to_string(), "Latha".to_string())
+            ]
+        );
+        // Chosen, then the caret moved: nothing typed takes it.
+        app.text_set_caret_at(7, false);
+        app.apply_text_font("Courier New");
+        app.text_set_caret_at(3, false);
+        app.text_insert("x");
+        assert!(fonts(&app).iter().all(|(_, f)| f != "Courier New"), "{:?}", fonts(&app));
+    }
 
     /// #3271: with Show Non-Printing Characters on, the text being edited
     /// shows a mark for each space, tab, paragraph end and line break, in
@@ -2904,6 +2980,38 @@ mod tests {
         assert!(!fills.contains(&red), "{fills:?}");
     }
 
+    /// #4636: the clipboard's text read off the window's thread goes in at
+    /// the caret when it comes, and not into a text no longer edited.
+    #[test]
+    fn text_read_off_the_window_thread_goes_in_at_the_caret() {
+        let mut app = App::headless();
+        app.start_text(Point::new(0.0, 80.0), None);
+        app.text_insert("a");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        app.start_text_paste_read(move || {
+            let _ = wait.recv();
+            Some("bc".into())
+        });
+        assert!(app.clipboard_paste_busy());
+        assert!(app.poll_text_paste_read(), "still reading");
+        assert_eq!(app.edit_text(), "a");
+        go.send(()).expect("reader");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.poll_text_paste_read() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert_eq!(app.edit_text(), "abc");
+        assert!(!app.clipboard_paste_busy());
+        // The text left before the read comes: nothing goes anywhere.
+        app.start_text_paste_read(|| Some("zz".into()));
+        app.finish_text();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.poll_text_paste_read() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(app.text_edit.is_none());
+    }
+
     /// Characters copied from one text into another keep the colour they
     /// showed, also where it was their text's own.
     #[test]
@@ -3010,6 +3118,141 @@ mod tests {
             "covered text falls back to full-page rendering"
         );
     }
+
+    /// A window frame for the overlay tests.
+    fn overlay_frame(ctx: &egui::Context, app: &mut App) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+        out.textures_delta.clear();
+    }
+
+    /// A text typed on the page and finished, over a coloured backdrop.
+    fn finished_text_over_backdrop(app: &mut App, ctx: &egui::Context) -> (ShapeId, ShapeId) {
+        app.settings.autocorrect.enabled = false;
+        let bg = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(5.0, 5.0, 180.0, 180.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("backdrop shape");
+        app.run(Command::SetFill {
+            shapes: vec![bg],
+            fill: Fill::Solid(Color::rgb8(220, 230, 240)),
+        });
+        app.zoom_to_page();
+        overlay_frame(ctx, app);
+        app.start_text(Point::new(30.0, 100.0), None);
+        app.text_insert("Hello");
+        let text = app.text_edit.as_ref().expect("editing").shape;
+        app.finish_text();
+        overlay_frame(ctx, app);
+        (bg, text)
+    }
+
+    /// #4156: a text inside a group (a button, a card) is typed in with
+    /// the overlay too, placed where its group puts it; the page is not
+    /// drawn again for each letter.
+    #[test]
+    fn grouped_text_is_typed_with_the_overlay() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let (bg, text) = finished_text_over_backdrop(&mut app, &ctx);
+        app.select(vec![bg, text]);
+        app.group_selection();
+        let group = app.selection.first().copied().expect("group");
+        assert_ne!(group, text);
+        // The group moved: the text is drawn and padded where it shows.
+        app.run(Command::TransformShapes {
+            shapes: vec![group],
+            transform: Affine::translate((7.0, -4.0)),
+        });
+        overlay_frame(&ctx, &mut app);
+        app.begin_text_edit(text);
+        overlay_frame(&ctx, &mut app);
+        // The page without the text, once.
+        overlay_frame(&ctx, &mut app);
+        let renders = app.raster.borrow().render_count();
+        for ch in ["!", "?"] {
+            app.text_insert(ch);
+            overlay_frame(&ctx, &mut app);
+            assert!(
+                app.text_edit_overlay.borrow().session.is_some(),
+                "typing '{ch}' in a grouped text keeps the overlay"
+            );
+            assert_eq!(
+                app.raster.borrow().render_count(),
+                renders,
+                "typing '{ch}' must not re-render the full page"
+            );
+        }
+        assert!(app.text_edit_overlay.borrow().overlay_renders >= 1);
+        let ov = app.text_edit_overlay.borrow();
+        let region = ov
+            .session
+            .as_ref()
+            .and_then(|s| s.checked_rev)
+            .and_then(|(_, r)| r)
+            .expect("the text's box");
+        let placed = app.doc().shape_on_page(text).expect("text").bounds();
+        assert!(
+            region.contains(placed.center()),
+            "the box is where the group puts the text: {region:?} {placed:?}"
+        );
+        drop(ov);
+        // Inside a group that is see-through, the overlay steps aside.
+        app.finish_text();
+        app.run(Command::SetOpacity {
+            shapes: vec![group],
+            opacity: 0.5,
+        });
+        overlay_frame(&ctx, &mut app);
+        app.begin_text_edit(text);
+        app.text_insert("x");
+        overlay_frame(&ctx, &mut app);
+        assert!(app.text_edit_overlay.borrow().session.is_none());
+    }
+
+    /// #4156: typing in a text already on the page shows the letters at
+    /// once, while the page without the text is still being drawn: the
+    /// overlay is drawn with what lies in its box, over the old letters.
+    #[test]
+    fn existing_text_shows_typing_before_the_page_without_it_is_drawn() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let (_, text) = finished_text_over_backdrop(&mut app, &ctx);
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(()));
+        app.raster.borrow_mut().hold_renders(hold.clone());
+        let held = hold.lock().expect("hold");
+        app.begin_text_edit(text);
+        overlay_frame(&ctx, &mut app);
+        app.text_insert("!");
+        overlay_frame(&ctx, &mut app);
+        {
+            let ov = app.text_edit_overlay.borrow();
+            let sess = ov.session.as_ref().expect("an overlay session");
+            assert_ne!(
+                app.raster.borrow().shown_revision(),
+                Some(sess.bg_revision),
+                "the page without the text is still on its way"
+            );
+            let c = ov.cached.as_ref().expect("the typed text is drawn at once");
+            assert!(c.key.interim, "drawn with all in its box");
+        }
+        drop(held);
+    }
 }
 
 /// The first letter of `text` is of a script written from right to left
@@ -3050,6 +3293,10 @@ struct OverlaySession {
     above_boxes: Vec<Rect>,
     hidden_doc: Option<std::sync::Arc<tracedraw_core::Document>>,
     checked_rev: Option<(u64, Option<Rect>)>,
+    /// Where the text stood when the session began (`None` once known
+    /// to be empty or not known yet): the picture shown until the page
+    /// without the text is drawn still has its letters there (#4156).
+    first_region: Option<Option<Rect>>,
 }
 
 #[derive(PartialEq, Clone)]
@@ -3062,6 +3309,9 @@ struct OverlayKey {
     origin_bits: (u64, u64),
     size: (u32, u32),
     complex_effects: bool,
+    /// Drawn with everything else in its box, over the paper, while the
+    /// page without the text is not drawn yet (#4156).
+    interim: bool,
 }
 
 struct CachedOverlay {
@@ -3101,9 +3351,11 @@ fn shape_links_blend_to(s: &tracedraw_core::Shape, id: ShapeId) -> bool {
     }
 }
 
-/// Check that `id` is a top-level shape on a visible layer of `app.page` with
-/// no blend targeting it, returning the visual bounds of every visible shape
-/// drawn above `id` on the page.
+/// Check that `id` is a shape on a visible layer of `app.page`, at the
+/// top or inside plain groups (#4156), with no blend targeting it,
+/// returning the visual bounds on the page of every visible shape drawn
+/// above `id`: the later objects of each group holding it, then the later
+/// objects of the page.
 fn scan_page_for_text_overlay(app: &App, id: ShapeId) -> Option<Vec<Rect>> {
     let layers = app.doc().layers_for_page(app.page).ok()?;
     let mut seen = false;
@@ -3116,19 +3368,78 @@ fn scan_page_for_text_overlay(app: &App, id: ShapeId) -> Option<Vec<Rect>> {
             if shape_links_blend_to(s, id) {
                 return None;
             }
-            if s.id == id {
-                seen = true;
-                continue;
-            }
-            if seen && s.visible {
-                let b = s.visual_bounds();
-                if b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite() {
-                    above.push(b);
-                }
-            }
+            scan_shape_for_text_overlay(s, Affine::IDENTITY, id, &mut seen, &mut above)?;
         }
     }
     seen.then_some(above)
+}
+
+/// One object of [`scan_page_for_text_overlay`] inside `parent`: the
+/// edited text, an object above it, or a group holding it, whose objects
+/// are looked at in turn. `None` when the text is inside something the
+/// overlay cannot draw it in: a clip frame, or a group whose look (its
+/// transparency, effects, shadow, mask) goes over the text too.
+fn scan_shape_for_text_overlay(
+    s: &tracedraw_core::Shape,
+    parent: Affine,
+    id: ShapeId,
+    seen: &mut bool,
+    above: &mut Vec<Rect>,
+) -> Option<()> {
+    if s.id == id {
+        *seen = true;
+        return Some(());
+    }
+    if *seen {
+        if s.visible {
+            let b = s.visual_bounds();
+            let b = if parent == Affine::IDENTITY {
+                b
+            } else {
+                parent.transform_rect_bbox(b)
+            };
+            if b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite() {
+                above.push(b);
+            }
+        }
+        return Some(());
+    }
+    match &s.kind {
+        ShapeKind::Group { children } if holds_shape(s, id) => {
+            let plain = s.visible
+                && s.opacity >= 1.0
+                && s.effects.is_empty()
+                && s.shadow.is_none()
+                && s.raster_fx.is_none()
+                && s.opacity_mask.is_none()
+                && s.group_look.is_none()
+                && s.scale_grid.is_none()
+                && s.fill_looks.is_none();
+            if !plain {
+                return None;
+            }
+            let inner = parent * s.transform;
+            for c in children {
+                scan_shape_for_text_overlay(c, inner, id, seen, above)?;
+            }
+            Some(())
+        }
+        ShapeKind::ClipFrame { .. } if holds_shape(s, id) => None,
+        _ => Some(()),
+    }
+}
+
+/// `s` holds the object `id`, at any depth.
+fn holds_shape(s: &tracedraw_core::Shape, id: ShapeId) -> bool {
+    match &s.kind {
+        ShapeKind::Group { children } => children.iter().any(|c| c.id == id || holds_shape(c, id)),
+        ShapeKind::ClipFrame { frame, contents } => {
+            frame.id == id
+                || holds_shape(frame, id)
+                || contents.iter().any(|c| c.id == id || holds_shape(c, id))
+        }
+        _ => false,
+    }
 }
 
 fn text_overlay_bounds(s: &tracedraw_core::Shape) -> Option<Rect> {
@@ -3170,7 +3481,9 @@ fn shape_bounds_for_overlay(
     id: ShapeId,
     above_boxes: &[Rect],
 ) -> Option<Option<Rect>> {
-    let s = doc.find_shape(id)?;
+    // As placed on the page: a text in a group is padded and tested
+    // where the groups around it put it (#4156).
+    let s = &doc.shape_on_page(id)?;
     let ShapeKind::Text { spans, .. } = &s.kind else {
         return None;
     };
@@ -3218,6 +3531,7 @@ impl App {
             above_boxes,
             hidden_doc: None,
             checked_rev: Some((rev, None)),
+            first_region: Some(None),
         });
         ov.cached = None;
     }
@@ -3271,6 +3585,7 @@ impl App {
                 above_boxes,
                 hidden_doc: None,
                 checked_rev: None,
+                first_region: None,
             });
         }
         let bg_rev = {
@@ -3278,7 +3593,10 @@ impl App {
             let sess = ov.session.as_mut()?;
             if sess.checked_rev.map(|(r, _)| r) != Some(rev) {
                 match shape_bounds_for_overlay(self.doc(), te.shape, &sess.above_boxes) {
-                    Some(bounds) => sess.checked_rev = Some((rev, bounds)),
+                    Some(bounds) => {
+                        sess.checked_rev = Some((rev, bounds));
+                        sess.first_region.get_or_insert(bounds);
+                    }
                     None => {
                         ov.suspend();
                         return None;
@@ -3313,6 +3631,32 @@ impl App {
         Some((sess.hidden_doc.clone(), bg_rev))
     }
 
+    /// Paint an overlay picture where it belongs. One drawn with all in
+    /// its box goes over the window's background and the paper first,
+    /// covering the letters the page's picture still shows (#4156).
+    fn paint_overlay_texture(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+        c: &CachedOverlay,
+    ) {
+        let uv_full = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
+        let at = self.view.rect_to_screen(c.page_rect);
+        let p = painter.with_clip_rect(canvas_rect);
+        if c.key.interim {
+            if self.symbol_edit_index().is_some() {
+                p.rect_filled(at, 0.0, crate::theme::Tokens::PAGE);
+            } else {
+                p.rect_filled(at, 0.0, self.desktop_color());
+                let paper = at.intersect(self.view.rect_to_screen(self.page_rect()));
+                if paper.is_positive() {
+                    p.rect_filled(paper, 0.0, crate::theme::Tokens::PAGE);
+                }
+            }
+        }
+        p.image(c.texture.id(), at, uv_full, egui::Color32::WHITE);
+    }
+
     /// Paint the small transparent overlay of the edited text shape over the
     /// cached page picture, and keep it visible right after editing ends
     /// until the full-page background render catches up (#3904).
@@ -3322,7 +3666,6 @@ impl App {
         canvas_rect: egui::Rect,
     ) {
         let shown_rev = self.raster.borrow().shown_revision();
-        let uv_full = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
         let mut ov = self.text_edit_overlay.borrow_mut();
         let Some(sess) = ov.session.as_ref() else {
             let keep = !self.wireframe
@@ -3338,24 +3681,35 @@ impl App {
                 });
             if keep {
                 if let Some(c) = &ov.cached {
-                    painter.with_clip_rect(canvas_rect).image(
-                        c.texture.id(),
-                        self.view.rect_to_screen(c.page_rect),
-                        uv_full,
-                        egui::Color32::WHITE,
-                    );
+                    self.paint_overlay_texture(painter, canvas_rect, c);
                 }
             } else {
                 ov.cached = None;
             }
             return;
         };
-        if !sess.fresh && shown_rev != Some(sess.bg_revision) {
-            return;
-        }
-        let Some((_, Some(region))) = sess.checked_rev else {
+        // The page without the text is not drawn yet (it is started when
+        // the editing starts and takes a while on a full page): the text
+        // still shows at once, drawn with what lies under and over it in
+        // its box over the paper, its old letters covered, so typing never
+        // waits for the whole page (#4156).
+        let interim = !sess.fresh && shown_rev != Some(sess.bg_revision);
+        let Some((_, now)) = sess.checked_rev else {
             ov.cached = None;
             return;
+        };
+        let first = if interim {
+            sess.first_region.flatten()
+        } else {
+            None
+        };
+        let region = match (now, first) {
+            (Some(a), Some(b)) => a.union(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => {
+                ov.cached = None;
+                return;
+            }
         };
         let shape = sess.shape;
         let bg_revision = sess.bg_revision;
@@ -3405,16 +3759,13 @@ impl App {
             origin_bits: (sub_vt.origin_x.to_bits(), sub_vt.origin_y.to_bits()),
             size: (sub_w, sub_h),
             complex_effects: self.rasterize_complex_effects,
+            interim,
         };
         if let Some(c) = ov.cached.as_mut() {
             if c.key == okey {
                 c.bg_revision = bg_revision;
-                painter.with_clip_rect(canvas_rect).image(
-                    c.texture.id(),
-                    self.view.rect_to_screen(c.page_rect),
-                    uv_full,
-                    egui::Color32::WHITE,
-                );
+                let c = &*c;
+                self.paint_overlay_texture(painter, canvas_rect, c);
                 return;
             }
         }
@@ -3428,7 +3779,8 @@ impl App {
             complex_effects: self.rasterize_complex_effects,
             anti_alias: true,
             draft: true,
-            focus: Some((vec![shape], 0.0)),
+            focus: (!interim).then(|| (vec![shape], 0.0)),
+            paper: false,
         };
         let Some(pixmap) = tracedraw_render::render_page(self.doc(), self.page, &opts) else {
             return;
@@ -3471,12 +3823,7 @@ impl App {
             }
         }
         if let Some(c) = &ov.cached {
-            painter.with_clip_rect(canvas_rect).image(
-                c.texture.id(),
-                self.view.rect_to_screen(c.page_rect),
-                uv_full,
-                egui::Color32::WHITE,
-            );
+            self.paint_overlay_texture(painter, canvas_rect, c);
         }
     }
 }

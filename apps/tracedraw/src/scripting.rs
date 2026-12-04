@@ -17,6 +17,7 @@
 //! ([`run_untrusted`]): without file access, with limits, all or nothing.
 
 mod extra;
+pub mod vba_files;
 pub mod vba_run;
 mod vg;
 pub mod vg_catalog;
@@ -40,6 +41,9 @@ struct HostInner {
     layer: Option<LayerId>,
     selection: Vec<ShapeId>,
     commands: Vec<Command>,
+    /// The commands before this one are not changes of the drawing the
+    /// macro works on (`Document.Dirty` after `Duplicate`, #4512).
+    clean_at: usize,
     output: Vec<String>,
     next_id: u64,
     trust: Trust,
@@ -56,7 +60,7 @@ struct HostInner {
     simulate_overprints: Option<bool>,
     /// The view steps a script asked for (#4020), taken once its objects
     /// are in the drawing.
-    view_steps: Vec<crate::view_steps::ViewStep>,
+    view_steps: Vec<crate::view_steps::Taken>,
     /// What a macro's `Copy` or `Cut` took, for its `Paste`: the macro's
     /// own, not the system clipboard, which macros do not reach.
     clip: Vec<Shape>,
@@ -116,6 +120,44 @@ function __call(m, a) { return JSON.parse(__td(m, JSON.stringify(a || {}))); }
 function print(...a) { __call('log', {text: a.map(String).join(' ')}); }
 const console = { log: print, error: print, warn: print, info: print };
 function MsgBox(t) { print(t); }
+// Asking the user (#4139): where no one can answer (the AI's scripts,
+// file filters, tests) the default comes back; a script run from the
+// Scripts panel or a plugin gets the app's input box instead.
+globalThis.InputBox = function (p, t, d) { return d === undefined || d === null ? '' : String(d); };
+globalThis.prompt = function (m, d) { return d === undefined || d === null ? '' : String(d); };
+// The drawing's own name and value pairs (#4137), kept in its file.
+class __DocData {
+  get _d() { return __call('doc_data', {}).data; }
+  get Count() { return this._d.length; }
+  _put(name, value) {
+    const data = this._d, e = data.find(p => p[0] === name);
+    if (value === null || value === undefined) {
+      const i = data.indexOf(e);
+      if (i < 0) return;
+      data.splice(i, 1);
+    } else if (e) e[1] = String(value); else data.push([name, String(value)]);
+    __call('set_doc_data', { data: data });
+  }
+  Item(IndexOrName) {
+    const d = this._d, self = this;
+    const i = typeof IndexOrName === 'number' ? IndexOrName - 1 : d.findIndex(p => p[0] === String(IndexOrName));
+    const name = i >= 0 && i < d.length ? d[i][0] : String(IndexOrName);
+    return {
+      Name: name,
+      get Value() { const e = self._d.find(p => p[0] === name); return e ? e[1] : ''; },
+      set Value(v) { self._put(name, v); },
+    };
+  }
+  Get(Name) { const e = this._d.find(p => p[0] === String(Name)); return e ? e[1] : ''; }
+  Set(Name, Value) { this._put(String(Name), Value); }
+  Has(Name) { return this._d.some(p => p[0] === String(Name)); }
+  Remove(Name) { this._put(String(Name), null); }
+  Delete(Name) { this.Remove(Name); }
+  Clear() { __call('set_doc_data', { data: [] }); }
+  get Names() { return this._d.map(p => p[0]); }
+  [Symbol.iterator]() { const d = this._d; let i = 0; const self = this;
+    return { next: () => i < d.length ? { value: self.Item(d[i++][0]), done: false } : { value: undefined, done: true } }; }
+}
 "#;
 
 /// TraceDraw's own JavaScript object model (lengths in millimetres).
@@ -378,6 +420,8 @@ class Document {
   constructor() { this.Pages = new Pages(); }
   get Name() { return __call('doc_info', {}).title; }
   get ActivePage() { return new Page(__call('doc_info', {}).page); }
+  get Data() { return new __DocData(); }
+  get Properties() { return new __DocData(); }
   get ActiveLayer() { return this.ActivePage.ActiveLayer; }
   get Selection() { return new ShapeRange(__call('selection', {}).ids); }
   get SelectionRange() { return this.Selection; }
@@ -465,6 +509,7 @@ fn host_for(app: &App, trust: Trust) -> HostInner {
         layer: app.active_layer(),
         selection: app.selection.clone(),
         commands: Vec::new(),
+        clean_at: 0,
         output: Vec::new(),
         next_id: app.engine.ids().peek_next(),
         trust,
@@ -628,8 +673,8 @@ fn run_host(
     }
     let views = inner.view_steps;
     apply(app, inner.commands, inner.selection, inner.page, label);
-    for step in views {
-        app.run_view_step(step);
+    for (step, selection) in views {
+        app.run_view_step_with(step, &selection);
     }
     Ok((output, changes))
 }
@@ -734,11 +779,16 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
     })
 }
 
+/// The call that runs a plugin's command number `__input`.
+pub fn plugin_call() -> String {
+    format!("{PLUGIN_COMMANDS}[Number(__input)].run()")
+}
+
 /// Run command `index` of a plugin against the app, as a script of the
 /// user's own: its changes are one undo step named "Plugin", kept up to
 /// an error. Returns the printed lines.
 pub fn run_plugin(app: &mut App, plugin: &Plugin, index: usize) -> Result<Vec<String>, String> {
-    let call = format!("{PLUGIN_COMMANDS}[Number(__input)].run()");
+    let call = plugin_call();
     let index = index.to_string();
     let Evaluated { inner, result, .. } = evaluate(
         host_for(app, Trust::User),
@@ -810,6 +860,7 @@ fn blank_host(doc: Document, trust: Trust) -> HostInner {
         layer,
         selection: Vec::new(),
         commands: Vec::new(),
+        clean_at: 0,
         output: Vec::new(),
         next_id,
         trust,
@@ -1171,6 +1222,16 @@ fn dispatch(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
     Ok(JsValue::from(js_string!(out.to_string())))
 }
 
+/// A path a macro gives, as this system writes it: macros written for
+/// Windows join folders with `\`, which elsewhere becomes `/` when the
+/// path does not exist as given (#4512).
+pub(crate) fn macro_path(p: &str) -> String {
+    if cfg!(windows) || !p.contains('\\') || std::path::Path::new(p).exists() {
+        return p.to_string();
+    }
+    p.replace('\\', "/")
+}
+
 pub(super) fn id_arg(a: &Value, key: &str) -> Result<u64, String> {
     a.get(key)
         .and_then(|v| v.as_u64())
@@ -1359,7 +1420,10 @@ impl HostInner {
                 let name = a.get("step").and_then(|v| v.as_str()).unwrap_or("");
                 let step = crate::view_steps::ViewStep::from_name(name)
                     .ok_or_else(|| format!("no view step {name:?}"))?;
-                self.view_steps.push(step);
+                // With the selection of that moment: a Zoom To Selection
+                // followed by Clear Selection still fits what was
+                // selected (#4269).
+                self.view_steps.push((step, self.selection.clone()));
                 json!({})
             }
             "log" => {
@@ -1372,6 +1436,16 @@ impl HostInner {
                 json!({})
             }
             "doc_info" => json!({"title": self.doc.title, "page": self.page.raw()}),
+            "doc_data" => json!({"data": self.doc.data}),
+            "set_doc_data" => {
+                let data: Vec<(String, String)> =
+                    serde_json::from_value(a.get("data").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| e.to_string())?;
+                if data != self.doc.data {
+                    self.run(Command::SetDocumentData { data })?;
+                }
+                json!({})
+            }
             "pages" => {
                 json!({"ids": self.doc.pages.iter().map(|p| p.id.raw()).collect::<Vec<_>>()})
             }
@@ -1389,7 +1463,15 @@ impl HostInner {
             "set_page_size" => {
                 let page = PageId(id_arg(a, "page")?);
                 let size = tracedraw_core::Size::new(num(a, "w", 210.0), num(a, "h", 297.0));
-                self.run(Command::ResizePage { page, size })?;
+                // The master page (id 0) sizes every page (#4512).
+                let pages: Vec<PageId> = if page.raw() == 0 {
+                    self.doc.pages.iter().map(|p| p.id).collect()
+                } else {
+                    vec![page]
+                };
+                for page in pages {
+                    self.run(Command::ResizePage { page, size })?;
+                }
                 json!({})
             }
             "activate_page" => {
@@ -1503,6 +1585,11 @@ impl HostInner {
                 self.layer = Some(LayerId(id_arg(a, "layer")?));
                 json!({})
             }
+            "active_layer" if id_arg(a, "page")? == 0 => {
+                // The master page's layer: the top one (#4512).
+                let id = self.doc.master.last().map(|l| l.id).ok_or("no layer")?;
+                json!({"id": id.raw()})
+            }
             "active_layer" => {
                 let p = self
                     .doc
@@ -1513,6 +1600,20 @@ impl HostInner {
                     .filter(|l| p.layers.iter().any(|x| x.id == *l))
                     .or_else(|| p.layers.last().map(|l| l.id))
                     .ok_or("no layer")?;
+                json!({"id": id.raw()})
+            }
+            "create_layer" if id_arg(a, "page")? == 0 => {
+                // A layer on the master page: on every page (#4512).
+                let name = a
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("Layer")
+                    .to_string();
+                self.run(Command::AddMasterLayer {
+                    name,
+                    scope: tracedraw_core::document::MasterScope::All,
+                })?;
+                let id = self.doc.master.last().map(|l| l.id).ok_or("no layer")?;
                 json!({"id": id.raw()})
             }
             "create_layer" => {
@@ -1545,6 +1646,10 @@ impl HostInner {
                     .layer(LayerId(id_arg(a, "layer")?))
                     .map_err(|e| e.to_string())?;
                 json!({"ids": l.shapes.iter().map(|s| s.id.raw()).collect::<Vec<_>>()})
+            }
+            "page_shapes" if id_arg(a, "page")? == 0 => {
+                // The master page's objects (#4512).
+                json!({"ids": self.doc.master.iter().flat_map(|l| l.shapes.iter().map(|s| s.id.raw())).collect::<Vec<_>>()})
             }
             "page_shapes" => {
                 let p = self
@@ -2629,13 +2734,18 @@ impl HostInner {
                 let s = Shape::new(ShapeId(0), ShapeKind::Path { path, closed });
                 self.add(layer, s)?
             }
+            "vg_file_exists" => {
+                let path = macro_path(a.get("path").and_then(|p| p.as_str()).unwrap_or(""));
+                json!({"yes": !path.is_empty() && std::path::Path::new(&path).is_file()})
+            }
             "import_bitmap" => {
                 let layer = self.layer_for(a)?;
-                let path = a
-                    .get("path")
-                    .and_then(|p| p.as_str())
-                    .ok_or("missing path")?;
-                let img = crate::files::open_image(path)
+                let path = macro_path(
+                    a.get("path")
+                        .and_then(|p| p.as_str())
+                        .ok_or("missing path")?,
+                );
+                let img = crate::files::open_image(&path)
                     .map_err(|e| e.to_string())?
                     .to_rgba8();
                 let (w, h) = img.dimensions();
@@ -2980,6 +3090,7 @@ mod tests {
                 offset: kurbo::Vec2::new(1.0, -1.0),
                 color: Color::BLACK,
                 gap: 0.0,
+                expand: 0.0,
             };
             2
         ];

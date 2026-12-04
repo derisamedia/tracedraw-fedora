@@ -1,5 +1,26 @@
 # The Effects panel
 
+## Round corners and Slice {#outline-effects}
+
+Two entries of the layer effects at the top of the panel rebuild the
+outline as it is drawn while the object itself stays as it was, so a text
+can still be edited:
+
+- **[[effect.round_corners]]** rounds every corner of a curve, of the curves
+  in a group or of the letters of a text with one radius. **Up to** limits
+  it to corners sharper than an angle (180° takes every corner), and the
+  **Corners** buttons take all of them, only the outer ones or only the
+  inner ones.
+- **[[effect.slice]]** cuts the object into parallel strips. Set how many
+  strips, the angle of the cuts and the gap between them; **Shift** slides
+  each strip along its cut, one way and the other with **Alternate** or by a
+  random amount otherwise; **Turn** turns each strip a little, at random;
+  **Seed** picks another random variation; **Round** rounds the corners of
+  every strip.
+
+[[menu.object.convert_to_curves]] (or Break Apart) makes the result plain
+curves.
+
 An object can carry several live effects at once, applied one after the
 other. The [[docker.effects]] panel lists the effects of the selected object in
 the order they apply, from the top down. Open it with
@@ -11,15 +32,18 @@ the order they apply, from the top down. Open it with
 
 Each row of the list has:
 
-- a check box that turns the effect on or off. An effect turned off keeps its
+- an eye that turns the effect on or off. An effect turned off keeps its
   place and settings, but is not drawn, exported or printed;
 - the effect's name, dimmed while it is off;
 - up and down arrows that move the effect earlier or later, which changes the
   result (for example a contour of an envelope, or an envelope of a contour);
+- a pencil that opens the panel that sets the effect (its own panel, such as
+  Contour or Envelope, else this one);
 - a cross that removes the effect.
 
 Every change is one undo step. Each effect is still edited with its own tool
-or panel.
+or panel. The **FX** section of the Properties panel shows the same
+rows, above the object's bitmap effects.
 
 Above the list, the layer effects are switched on with their boxes and set on
 the right, live on the page. **Transform** draws copies of the object,
@@ -45,6 +69,18 @@ and the second row drag the gaps (near nothing, the cells touch), and the
 square past the last corner drags out more or fewer cells. Draw one tile,
 color its faces with the Shape Builder, then give it a grid: the tile stays
 editable and the whole pattern follows it.
+
+The **Mosaic** section under the grid settings turns a grid into a mosaic.
+**Random gap** loosens the spacing, and **Offset in %** gives the row
+shift as a share of a cell. **Mirror every other** flips every other
+column or row, across or up and down, so tiles meet edge to edge. **Size**
+and **Rotation** change the copies from the first one to the values beside
+them: the same for all, from top to bottom, from left to right, across the
+diagonal or at random (**New random** draws again). **Minimize gaps** packs
+rows or columns closer as their copies shrink, and **Link fills** spreads
+a gradient or pattern over the whole mosaic instead of repeating it in
+every copy. The diamond handle on the second row drags its shift. To edit
+the copies one by one, choose **Effects > Flatten Effects**.
 
 Under the list, the built-in looks give the selected objects a finished
 look with one click: chrome, liquid metal, gold, liquid glass (which blurs
@@ -86,10 +122,18 @@ deeper, rounder edge.
   an object of the group and the shapes flow together or apart. Set
   **Smooth** in the layer effects at the top of the panel; on any object,
   **Offset** grows the outline (or shrinks it, below zero) live.
+  To add objects to a merge, select the merged group and the objects and
+  choose Merge Shapes again: they join the same merge. A copy of an object
+  of the merge, made with **Duplicate** (Ctrl+D) or copied and pasted
+  while that object is selected, stays in the merge too. To take an
+  object out of the merge, drag its row in the **Objects** panel out of
+  the group; to remove it, Ctrl+click it and press Delete.
+  **Convert to Curves** (Ctrl+Q) bakes the merge into one curve in the
+  same paint.
 - [[menu.effects.picker]] shows a list of effects to apply to the selection.
-- [[menu.object > menu.object.clear_effect]] removes the effect of the
+- [[menu.object > menu.object.effect_group > menu.object.clear_effect]] removes the effect of the
   selection.
-- [[menu.object > menu.object.copy_effect]] copies an effect from another
+- [[menu.object > menu.object.effect_group > menu.object.copy_effect]] copies an effect from another
   object, and [[menu.object.clone_effect]] makes a clone that follows it; see
   [Copying and cloning effects](copy-and-clone.md).
 

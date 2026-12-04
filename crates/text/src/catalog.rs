@@ -435,7 +435,15 @@ pub fn sample_outline(data: &[u8], index: u32, text: &str) -> Option<(BezPath, f
             );
         }
         fn close(&mut self) {
-            self.path.close_path();
+            // Only an outline begun is closed (#4119).
+            if self
+                .path
+                .elements()
+                .last()
+                .is_some_and(|e| !matches!(e, kurbo::PathEl::ClosePath))
+            {
+                self.path.close_path();
+            }
         }
     }
     let k = 1.0 / upem;
@@ -715,7 +723,6 @@ impl FontSystem {
         families.sort();
         families.dedup();
         *self.families.write().unwrap_or_else(|e| e.into_inner()) = families;
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.faces.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.fonts_changed();
         files

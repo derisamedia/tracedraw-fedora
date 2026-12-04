@@ -6,6 +6,7 @@
 //! by itself (see `trace_preview.rs`): no Preview button. See
 //! docs/behavior/bitmap-tracing.md.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
@@ -298,6 +299,41 @@ fn combo<T: PartialEq + Copy>(
     changed
 }
 
+/// The image types of one trace type: each row with its picture and a
+/// tip saying what it is for (#5085).
+fn preset_combo(ui: &mut Ui, width: f32, value: &mut Preset, all: &[Preset]) -> bool {
+    use crate::ui::tips::RichTip;
+    let id = "image_type";
+    let mut changed = false;
+    let resp = crate::ui::keynav::ComboBox::from_id_salt(id)
+        .selected_text(preset_name(*value))
+        .width(width)
+        .show_ui(ui, |ui| {
+            for v in all {
+                let row = ui
+                    .add(
+                        crate::ui::btn_icons::Ib::selectable_text(
+                            *value == *v,
+                            v.key(),
+                            preset_name(*v),
+                        ),
+                    )
+                    .rich_tip(format!(
+                        "{}\n{}",
+                        preset_name(*v),
+                        tr(&format!("{}_desc", v.key()))
+                    ));
+                if row.clicked() && *value != *v {
+                    *value = *v;
+                    changed = true;
+                }
+            }
+        })
+        .response;
+    mark(ui, id, resp.rect);
+    changed
+}
+
 /// The Trace Bitmap dialog.
 pub fn trace_dialog(app: &mut App, ctx: &Context, st: &mut TraceState, close: &mut bool) {
     let before = st.settings.clone();
@@ -338,7 +374,7 @@ pub fn trace_dialog(app: &mut App, ctx: &Context, st: &mut TraceState, close: &m
                     .rich_tip(crate::ui::tips::keyed("dialog.help_button"))
                     .clicked();
                 let r = ui
-                    .add_sized([100.0, 27.0], egui::Button::new(tr("dialog.trace_options")))
+                    .add_sized([100.0, 27.0], crate::ui::btn_icons::Ib::new("dialog.trace_options"))
                     .rich_tip(crate::ui::tips::keyed("dialog.trace_options"));
                 mark(ui, "options", r.rect);
                 options = r.clicked();
@@ -350,7 +386,8 @@ pub fn trace_dialog(app: &mut App, ctx: &Context, st: &mut TraceState, close: &m
                 let r = ui
                     .add_enabled(
                         can_optimize && !optimizing,
-                        egui::Button::new(label).min_size(Vec2::new(140.0, 27.0)),
+                        crate::ui::btn_icons::Ib::with_text("dialog.trace_optimize", label)
+                            .min_size(Vec2::new(140.0, 27.0)),
                     )
                     .rich_tip(crate::ui::tips::keyed("dialog.trace_optimize"));
                 mark(ui, "optimize", r.rect);
@@ -364,7 +401,7 @@ pub fn trace_dialog(app: &mut App, ctx: &Context, st: &mut TraceState, close: &m
                 let r = ui
                     .add_enabled(
                         selected_bitmap(app).is_some() && !app.ai_vectorize.busy(),
-                        egui::Button::new(tr("dialog.trace_with_ai"))
+                        crate::ui::btn_icons::Ib::new("dialog.trace_with_ai")
                             .min_size(Vec2::new(120.0, 27.0)),
                     )
                     .rich_tip(crate::ui::tips::keyed("dialog.trace_with_ai"));
@@ -670,7 +707,7 @@ fn enlarge_section(app: &mut App, ui: &mut Ui) {
         } else {
             dim(ui, tr("dialog.trace_enlarge_sharpen"));
             let r = ui
-                .button(tr("dialog.trace_enlarge_download"))
+                .ibutton("dialog.trace_enlarge_download")
                 .rich_tip(crate::ui::tips::keyed("dialog.trace_enlarge_download"));
             mark(ui, "enlarge_download", r.rect);
             if r.clicked() {
@@ -718,14 +755,8 @@ fn settings_tab(app: &mut App, ui: &mut Ui, st: &mut TraceState) {
                 ui,
                 crate::ui::tips::keyed("dialog.trace_image_type"),
                 |ui| {
-                    if combo(
-                        ui,
-                        "image_type",
-                        w,
-                        &mut preset,
-                        Preset::of_type(st.settings.centerline),
-                        preset_name,
-                    ) && preset != st.preset
+                    if preset_combo(ui, w, &mut preset, Preset::of_type(st.settings.centerline))
+                        && preset != st.preset
                     {
                         st.choose_preset(preset, &prefs);
                     }
@@ -872,6 +903,14 @@ fn settings_tab(app: &mut App, ui: &mut Ui, st: &mut TraceState) {
         )
         .rich_tip(crate::ui::tips::keyed("dialog.trace_clean_sketch"));
     });
+    // Geometric shapes: straight lines, arcs, circles and rounded
+    // rectangles drawn as such, symmetry kept; off at first.
+    ui.add_enabled_ui(outline, |ui| {
+        let r = ui
+            .checkbox(&mut st.settings.geometric, tr("dialog.trace_geometric"))
+            .rich_tip(crate::ui::tips::keyed("dialog.trace_geometric"));
+        mark(ui, "geometric", r.rect);
+    });
     // With AI turned on and a service that makes pictures, the sketch can
     // be redrawn by the AI service from words instead, then traced (Sketch
     // to Curves); hidden while AI is off.
@@ -889,7 +928,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, st: &mut TraceState) {
             if ui
                 .add_enabled(
                     app.ai_photo_enabled(),
-                    egui::Button::new(tr("dialog.trace_clean_sketch_ai")),
+                    crate::ui::btn_icons::Ib::new("dialog.trace_clean_sketch_ai"),
                 )
                 .rich_tip(crate::ui::tips::keyed("dialog.trace_clean_sketch_ai"))
                 .clicked()
@@ -947,6 +986,24 @@ fn colors_tab(app: &mut App, ui: &mut Ui, st: &mut TraceState) {
                             crate::ui::field::NumField::new(&mut st.settings.colors).range(2..=256),
                         );
                         mark(ui, "number_of_colors", r.rect);
+                    },
+                );
+                ui.end_row();
+                // Near colours joined into one (#4661); 0: as before.
+                ui.label(tr("dialog.trace_color_tolerance"));
+                crate::ui::tips::tip_over(
+                    ui,
+                    crate::ui::tips::pair(
+                        "dialog.trace_color_tolerance",
+                        "dialog.trace_color_tolerance_desc",
+                    ),
+                    |ui| {
+                        let r = ui.add(
+                            crate::ui::field::NumField::new(&mut st.settings.color_tolerance)
+                                .range(0.0..=50.0)
+                                .suffix("%"),
+                        );
+                        mark(ui, "color_tolerance", r.rect);
                     },
                 );
                 ui.end_row();
@@ -1023,7 +1080,7 @@ fn colors_tab(app: &mut App, ui: &mut Ui, st: &mut TraceState) {
     let r = ui
         .add_enabled(
             can_merge,
-            egui::Button::new(tr("dialog.trace_merge_colors")),
+            crate::ui::btn_icons::Ib::new("dialog.trace_merge_colors"),
         )
         .rich_tip(crate::ui::tips::keyed("dialog.trace_merge_colors"));
     mark(ui, "merge_colors", r.rect);

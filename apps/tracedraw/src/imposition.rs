@@ -39,11 +39,63 @@ impl Layout {
         match self {
             Layout::AsIs => (1, 1),
             Layout::NUp { cols, rows } | Layout::Repeat { cols, rows } => {
-                (cols.clamp(1, 20), rows.clamp(1, 20))
+                (cols.clamp(1, MAX_GRID), rows.clamp(1, MAX_GRID))
             }
             Layout::Booklet => (2, 1),
         }
     }
+}
+
+/// The most columns or rows of an n-up or repeat sheet: 32 x 32, so
+/// small pages fill a large sheet (A8 on A0 is 16 x 16, #4735).
+pub const MAX_GRID: u32 = 32;
+
+/// The pages-per-sheet counts the Print dialog offers at once (#4735):
+/// 2 up to 128 up, each twice the one before (#5048: the last was 108).
+pub const UP_PRESETS: [u32; 7] = [2, 4, 8, 16, 32, 64, 128];
+
+/// The grid of `n` cells (columns, rows) that holds pages of `page` size
+/// largest on a sheet of `sheet` (a fitted sheet: the squarest whole),
+/// `gutter` mm between the cells; among grids as good, the one with fewer
+/// columns. `n` is clamped to what [`MAX_GRID`] allows.
+pub fn grid_for_count(n: u32, page: Size, sheet: Option<Size>, gutter: f64) -> (u32, u32) {
+    let n = n.clamp(1, MAX_GRID * MAX_GRID);
+    let gutter = if gutter.is_finite() { gutter.max(0.0) } else { 0.0 };
+    let (pw, ph) = (page.width.max(1e-6), page.height.max(1e-6));
+    let mut best: Option<((u32, u32), f64)> = None;
+    for cols in 1..=MAX_GRID.min(n) {
+        if n % cols != 0 || n / cols > MAX_GRID {
+            continue;
+        }
+        let rows = n / cols;
+        let gw = cols as f64 * pw + (cols - 1) as f64 * gutter;
+        let gh = rows as f64 * ph + (rows - 1) as f64 * gutter;
+        let score = match sheet {
+            // How large the pages come out once the grid fits the sheet.
+            Some(s) => (s.width / gw).min(s.height / gh),
+            // The squarest grid: the shorter side over the longer.
+            None => gw.min(gh) / gw.max(gh),
+        };
+        if best.is_none_or(|(_, b)| score > b + 1e-9) {
+            best = Some(((cols, rows), score));
+        }
+    }
+    best.map_or((n.min(MAX_GRID), n.div_ceil(MAX_GRID).max(1)), |(g, _)| g)
+}
+
+/// The most pages of `page` size that fit a sheet of `sheet` at their
+/// own size (columns, rows), `gutter` mm between them and `bleed` round
+/// each, inside `room` (the sheet less its margins and marks); at least
+/// one of each.
+pub fn most_that_fit(page: Size, room: Size, gutter: f64, bleed: f64) -> (u32, u32) {
+    let ok = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let (gutter, bleed) = (ok(gutter), ok(bleed));
+    let count = |avail: f64, len: f64| {
+        let step = len.max(1e-6) + 2.0 * bleed + gutter;
+        let n = ((ok(avail) + gutter) / step + 1e-9).floor();
+        (n.max(1.0) as u32).min(MAX_GRID)
+    };
+    (count(room.width, page.width), count(room.height, page.height))
 }
 
 /// The order of the pages in the cells of an n-up sheet (#1658).
@@ -137,9 +189,14 @@ pub struct Booklet {
     /// The space between the two pages of a spread, mm, centred on the
     /// fold.
     pub gap: f64,
-    /// Pages on each side of a sheet: 2 (one fold), 4 or 8 (a large
-    /// sheet folded into a signature of 8 or 16 pages, #3380).
+    /// Pages on each side of a sheet: 2 (one fold), 4, 8, 16, 32 or 64 (a
+    /// large sheet folded into a signature of 8 to 128 pages, #3380,
+    /// #4279, #4877).
     pub up: u32,
+    /// Bound at the top instead of the side (#4515): the pages of a
+    /// spread one above the other, the fold across the sheet, as a
+    /// landscape booklet or a wall calendar folds.
+    pub top_bound: bool,
 }
 
 impl Default for Booklet {
@@ -150,6 +207,7 @@ impl Default for Booklet {
             creep: 0.0,
             gap: 0.0,
             up: 2,
+            top_bound: false,
         }
     }
 }
@@ -178,12 +236,28 @@ impl Booklet {
         Self::safe(self.creep, 20.0)
     }
 
-    /// Pages on each side of a sheet: 2, 4 or 8.
+    /// Pages on each side of a sheet: 2, 4, 8, 16, 32 or 64.
     pub fn pages_per_side(&self) -> usize {
         match self.up {
             4 => 4,
             8 => 8,
+            16 => 16,
+            32 => 32,
+            64 => 64,
             _ => 2,
+        }
+    }
+
+    /// The folds that make a signature of a sheet printed
+    /// [`Self::pages_per_side`] pages a side ('v' across the columns, 'h'
+    /// across the rows), the last one the spine.
+    fn folds(&self) -> &'static [u8] {
+        match self.pages_per_side() {
+            64 => b"hvhvhv",
+            32 => b"vhvhv",
+            16 => b"hvhv",
+            8 => b"vhv",
+            _ => b"hv",
         }
     }
 
@@ -192,6 +266,9 @@ impl Booklet {
         match self.pages_per_side() {
             4 => (2, 2),
             8 => (4, 2),
+            16 => (4, 4),
+            32 => (8, 4),
+            64 => (8, 8),
             _ => (2, 1),
         }
     }
@@ -207,11 +284,27 @@ impl Booklet {
 /// the last fold the spine; read front to back, the leaves of the folded
 /// sheet are the pages in order.
 fn folded_places(cols: usize, rows: usize, folds: &[u8]) -> [Vec<(usize, bool)>; 2] {
+    folded_layout(cols, rows, folds).0
+}
+
+/// [`folded_places`], with the side the spine is on for each place of
+/// the front and of the back: -1 to its left, 1 to its right on the
+/// flat sheet. The last fold, across the columns, lays the left half
+/// behind the right one, so the spine is at the left of a page no fold
+/// across the columns has turned over, at its right after an odd number
+/// of them; the back, turned over side to side, has it the other way.
+#[allow(clippy::type_complexity)]
+fn folded_layout(
+    cols: usize,
+    rows: usize,
+    folds: &[u8],
+) -> ([Vec<(usize, bool)>; 2], [Vec<f64>; 2]) {
     // Each place of the folded sheet: its leaves front to back, each a
     // place of the flat sheet and whether its front faces the front.
     let (mut w, mut h) = (cols, rows);
     let mut stacks: Vec<Vec<(usize, bool)>> = (0..cols * rows).map(|i| vec![(i, true)]).collect();
     let mut turned = vec![false; cols * rows];
+    let mut mirrored = vec![false; cols * rows];
     for &f in folds {
         let across = f == b'v';
         let (nw, nh) = if across { (w / 2, h) } else { (w, h / 2) };
@@ -236,8 +329,10 @@ fn folded_places(cols: usize, rows: usize, folds: &[u8]) -> [Vec<(usize, bool)>;
                     (x, h - 1 - y - nh)
                 };
                 let st = &stacks[y * w + x];
-                if !across {
-                    for &(i, _) in st {
+                for &(i, _) in st {
+                    if across {
+                        mirrored[i] = !mirrored[i];
+                    } else {
                         turned[i] = !turned[i];
                     }
                 }
@@ -250,6 +345,8 @@ fn folded_places(cols: usize, rows: usize, folds: &[u8]) -> [Vec<(usize, bool)>;
     let leaves = stacks.into_iter().next().unwrap_or_default();
     let mut front = vec![(0, false); cols * rows];
     let mut back = vec![(0, false); cols * rows];
+    let mut spine_front = vec![-1.0; cols * rows];
+    let mut spine_back = vec![1.0; cols * rows];
     for (k, (i, faces_front)) in leaves.into_iter().enumerate() {
         let (a, b) = if faces_front {
             (2 * k, 2 * k + 1)
@@ -260,8 +357,11 @@ fn folded_places(cols: usize, rows: usize, folds: &[u8]) -> [Vec<(usize, bool)>;
         front[i] = (a, turned[i]);
         // The back, turned over side to side: the column mirrored.
         back[y * cols + (cols - 1 - x)] = (b, turned[i]);
+        let spine = if mirrored[i] { 1.0 } else { -1.0 };
+        spine_front[i] = spine;
+        spine_back[y * cols + (cols - 1 - x)] = -spine;
     }
-    [front, back]
+    ([front, back], [spine_front, spine_back])
 }
 
 /// The sides of the sheets of a booklet printed 4 or 8 pages a side
@@ -273,8 +373,7 @@ fn folded_places(cols: usize, rows: usize, folds: &[u8]) -> [Vec<(usize, bool)>;
 pub fn folded_sides(pages: usize, b: &Booklet) -> Vec<Vec<(Option<usize>, bool)>> {
     let up = b.pages_per_side();
     let (cols, rows) = b.grid();
-    let folds: &[u8] = if up == 8 { b"vhv" } else { b"hv" };
-    let places = folded_places(cols as usize, rows as usize, folds);
+    let places = folded_places(cols as usize, rows as usize, b.folds());
     let per = 2 * up;
     let sheets = pages.div_ceil(per).max(1);
     let padded = sheets * per;
@@ -291,6 +390,48 @@ pub fn folded_sides(pages: usize, b: &Booklet) -> Vec<Vec<(Option<usize>, bool)>
         };
         for side in &places {
             out.push(side.iter().map(|&(i, turned)| (page(i), turned)).collect());
+        }
+    }
+    out
+}
+
+/// How far creep moves the page in each place of each side of
+/// [`folded_sides`] across the sheet (mm, x right; #4280): toward the
+/// spine, nothing for the outermost leaf, [`Booklet::creep_mm`] for the
+/// innermost. In a signature the leaves nest round its middle;
+/// saddle-stitched, the signatures nest too (the first round all the
+/// others), so the creep grows from the outer leaf of the first
+/// signature to the middle of the last; perfect-bound, each signature
+/// is folded and trimmed on its own and takes the whole creep.
+pub fn folded_creep(pages: usize, b: &Booklet) -> Vec<Vec<f64>> {
+    let up = b.pages_per_side();
+    let (cols, rows) = b.grid();
+    let (places, spines) = folded_layout(cols as usize, rows as usize, b.folds());
+    let per = 2 * up;
+    let sheets = pages.div_ceil(per).max(1);
+    // Leaves nested in one signature.
+    let levels = per / 4;
+    let (total, saddle) = match b.binding {
+        Binding::SaddleStitch => (sheets * levels, true),
+        Binding::PerfectBound => (levels, false),
+    };
+    let creep = b.creep_mm();
+    let mut out = Vec::new();
+    for s in 0..sheets {
+        for (side, spine) in places.iter().zip(&spines) {
+            out.push(
+                side.iter()
+                    .zip(spine)
+                    .map(|(&(i, _), &dir)| {
+                        let depth = i.min(per - 1 - i) / 2 + if saddle { s * levels } else { 0 };
+                        if total < 2 || creep == 0.0 {
+                            0.0
+                        } else {
+                            dir * creep * depth as f64 / (total - 1) as f64
+                        }
+                    })
+                    .collect(),
+            );
         }
     }
     out
@@ -467,6 +608,10 @@ pub struct Options {
     pub gutter_y: Option<f64>,
     /// The order of the pages of an n-up layout (#1658).
     pub order: PageOrder,
+    /// Several pages per sheet: the pages run again from the first,
+    /// 1 2 3 1 2 3 ..., until every place of the sheet is filled, each
+    /// copy with its own crop marks (#4806).
+    pub repeat_sequence: bool,
     /// Bleed kept around every page, in mm (0 for none).
     pub bleed: f64,
     /// Scale of the pages on a fitted sheet (1 = 100 %).
@@ -528,6 +673,7 @@ impl Default for Options {
             gutter: 0.0,
             gutter_y: None,
             order: PageOrder::Across,
+            repeat_sequence: false,
             bleed: 0.0,
             scale: 1.0,
             back_side: false,
@@ -620,8 +766,68 @@ pub fn swap_places(order: &mut Vec<usize>, a: usize, b: usize) {
     *order = o;
 }
 
-/// Plan the sheets for pages of `sizes`.
+/// Plan the sheets for pages of `sizes`. A booklet bound at the top
+/// (#4515) is the side-bound booklet of its pages turned a quarter turn,
+/// the sheets then turned back: the pages stand upright, a spread's pages
+/// one above the other with the fold between them.
 pub fn plan(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
+    if o.layout != Layout::Booklet || !o.booklet.top_bound {
+        return plan_side_bound(sizes, o);
+    }
+    let mut turned = o.clone();
+    turned.booklet.top_bound = false;
+    turned.page_rotation = if o.page_rotation.is_finite() {
+        o.page_rotation + 90.0
+    } else {
+        90.0
+    };
+    turned.sheet = o.sheet.map(|s| Size::new(s.height, s.width));
+    // The paper margins (left, right, top, bottom) as they lie on the
+    // sheet before it is turned back clockwise.
+    let [l, r, t, b] = o.paper_margins;
+    turned.paper_margins = [b, t, l, r];
+    plan_side_bound(sizes, &turned)
+        .into_iter()
+        .map(|p| {
+            // A quarter turn clockwise, the sheet's box kept at the origin.
+            let w = p.size.width;
+            let back = Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, w]);
+            SheetPlan {
+                size: Size::new(p.size.height, p.size.width),
+                cells: p
+                    .cells
+                    .into_iter()
+                    .map(|c| Cell {
+                        page: c.page,
+                        transform: back * c.transform,
+                        trim: turned_rect(back, c.trim),
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// The box round `r` mapped by `m`.
+fn turned_rect(m: Affine, r: Rect) -> Rect {
+    let pts = [
+        m * Point::new(r.x0, r.y0),
+        m * Point::new(r.x1, r.y0),
+        m * Point::new(r.x1, r.y1),
+        m * Point::new(r.x0, r.y1),
+    ];
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for p in pts {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    Rect::new(x0, y0, x1, y1)
+}
+
+/// [`plan`] for every layout but a booklet bound at the top.
+fn plan_side_bound(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
     if sizes.is_empty() {
         return Vec::new();
     }
@@ -641,6 +847,12 @@ pub fn plan(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
         Layout::Booklet if folded.is_empty() => booklet_sides(sizes.len(), &o.booklet),
         _ => Vec::new(),
     };
+    // Folded signatures: each place moves on its own (#4280).
+    let folded_shift: Vec<Vec<f64>> = if folded.is_empty() {
+        Vec::new()
+    } else {
+        folded_creep(sizes.len(), &o.booklet)
+    };
     let creep: Vec<f64> = sides
         .iter()
         .map(|s| {
@@ -659,10 +871,17 @@ pub fn plan(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
             let per = c * r;
             let n = sizes.len();
             let count = n.div_ceil(per);
+            // Repeated: the places run on past the last page and take
+            // the pages again from the first (#4806).
+            let filled = if o.repeat_sequence { count * per } else { n };
             (0..count)
                 .map(|sheet| {
                     (0..per)
-                        .map(|cell| o.order.page_at(cell, sheet, c, r, count, n))
+                        .map(|cell| {
+                            o.order
+                                .page_at(cell, sheet, c, r, count, filled)
+                                .map(|i| i % n)
+                        })
                         .collect()
                 })
                 .collect()
@@ -692,6 +911,19 @@ pub fn plan(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
     };
     // The pages of a folded signature that stand upside down, moved with
     // their pages.
+    let folded_shift: Vec<Vec<f64>> = folded_shift
+        .into_iter()
+        .map(|shift| {
+            if o.cell_order.is_empty() {
+                shift
+            } else {
+                place_order(&o.cell_order, shift.len())
+                    .into_iter()
+                    .map(|i| shift.get(i).copied().unwrap_or(0.0))
+                    .collect()
+            }
+        })
+        .collect();
     let upside_down: Vec<Vec<bool>> = folded
         .iter()
         .map(|side| {
@@ -832,8 +1064,15 @@ pub fn plan(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
                     let col = if o.back_side { cols - 1 - col } else { col } as f64;
                     let row = (n as u32 / cols) as f64;
                     let ps = page.and_then(|i| sizes.get(i)).copied().unwrap_or(cell);
-                    // Creep: the left page moves right, the right page left.
-                    let toward_spine = if col == 0.0 { creep } else { -creep };
+                    // Creep: the left page moves right, the right page
+                    // left; in a folded signature each place toward its
+                    // own spine (#4280).
+                    let toward_spine = match folded_shift.get(side).and_then(|f| f.get(n)) {
+                        Some(&shift) if o.back_side => -shift,
+                        Some(&shift) => shift,
+                        None if col == 0.0 => creep,
+                        None => -creep,
+                    };
                     // The page centred in its cell (y up: row 0 at the top).
                     let cx = x0
                         + (col * step_x + inner_bleed + cell.width / 2.0 + toward_spine) * sx
@@ -915,6 +1154,10 @@ fn rect_shape(r: Rect, color: Color) -> Shape {
     )
 }
 
+/// The shortest crop mark drawn in a gap between pages, mm: a narrower
+/// gap keeps the marks outside the pages alone.
+const MIN_BETWEEN_MARK: f64 = 1.0;
+
 /// Crop marks: at every cut line, short lines in the margin outside the
 /// pages (so they never fall on a neighbouring page).
 pub fn crop_marks(cells: &[Cell], bleed: f64) -> BezPath {
@@ -923,7 +1166,8 @@ pub fn crop_marks(cells: &[Cell], bleed: f64) -> BezPath {
 
 /// Crop marks drawn as `style` says: outside the pages, and with
 /// `between` also at each page's corners in the gaps between the pages,
-/// wherever a mark stays clear of every other page and its bleed.
+/// wherever a mark stays clear of every other page and its bleed (cut
+/// short where the gap is narrower than the mark).
 pub fn crop_marks_styled(cells: &[Cell], bleed: f64, style: CropStyle) -> BezPath {
     let style = style.clamped();
     let mut p = BezPath::new();
@@ -971,10 +1215,31 @@ pub fn crop_marks_styled(cells: &[Cell], bleed: f64, style: CropStyle) -> BezPat
                     || q.y < all.y0 - 1e-6
                     || q.y > all.y1 + 1e-6
             };
-            if !outside(a) && !outside(b) && clear(a, b, own) {
-                p.move_to(a);
-                p.line_to(b);
+            if outside(a) || outside(b) || !clear(a, a, own) {
+                return;
             }
+            // A gap narrower than the whole mark takes a shorter one, as
+            // long as there is room left before the next page's bleed:
+            // pages repeated a few mm apart showed no marks between them
+            // (#5082).
+            let mut end = b;
+            if !clear(a, b, own) {
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..30 {
+                    let mid = (lo + hi) / 2.0;
+                    if clear(a, a.lerp(b, mid), own) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                end = a.lerp(b, lo);
+                if (end - a).hypot() < MIN_BETWEEN_MARK - 1e-9 {
+                    return;
+                }
+            }
+            p.move_to(a);
+            p.line_to(end);
         };
         for (i, r) in trims.iter().enumerate() {
             for (x, sx) in [(r.x0, -1.0), (r.x1, 1.0)] {
@@ -1435,11 +1700,7 @@ pub fn tile_sheets(doc: &Document, t: &Tiling) -> Document {
     let mut ids = out.ids().clone();
     for (n, sheet) in doc.pages.iter().enumerate() {
         let (nx, ny) = t.count(sheet.size);
-        // The grid's extent over the sheet, centred on it.
-        let gw = nx as f64 * step_x + o;
-        let gh = ny as f64 * step_y + o;
-        let left = (sheet.size.width - gw) / 2.0;
-        let top = sheet.size.height + (gh - sheet.size.height) / 2.0;
+        let (left, top) = tile_origin(t, sheet.size);
         let contents: Vec<Shape> = sheet
             .layers
             .iter()
@@ -1493,6 +1754,38 @@ pub fn tile_sheets(doc: &Document, t: &Tiling) -> Document {
         }
     }
     out.set_ids(ids);
+    out
+}
+
+/// The top left corner of the tiles' grid over a sheet of `size`, the
+/// grid centred on the sheet.
+fn tile_origin(t: &Tiling, size: Size) -> (f64, f64) {
+    let area = t.area();
+    let o = t.overlap_for(area);
+    let (nx, ny) = t.count(size);
+    let gw = nx as f64 * (area.width() - o) + o;
+    let gh = ny as f64 * (area.height() - o) + o;
+    ((size.width - gw) / 2.0, size.height + (gh - size.height) / 2.0)
+}
+
+/// The part of a sheet of `size` each tile prints, with its name, left
+/// to right and top to bottom, as `tile_sheets` cuts them (#4562).
+pub fn tile_parts(t: &Tiling, size: Size) -> Vec<(Rect, String)> {
+    let area = t.area();
+    let o = t.overlap_for(area);
+    let (nx, ny) = t.count(size);
+    let (left, top) = tile_origin(t, size);
+    let mut out = Vec::with_capacity(nx * ny);
+    for row in 0..ny {
+        for col in 0..nx {
+            let x0 = left + col as f64 * (area.width() - o);
+            let y1 = top - row as f64 * (area.height() - o);
+            out.push((
+                Rect::new(x0, y1 - area.height(), x0 + area.width(), y1),
+                tile_name(row, col),
+            ));
+        }
+    }
     out
 }
 
@@ -2013,12 +2306,162 @@ mod tests {
                 signature_sheets: 0,
                 binding: Binding::PerfectBound,
                 up: 3,
+                top_bound: false,
             },
             ..o
         };
         let p = plan(&[page; 5], &o);
         assert_eq!(p.len(), 4);
         assert!(p.iter().all(|s| gap_of(s).abs() < 1e-9));
+    }
+
+    /// A sheet 16 pages a side folds into a signature of 32 (#4279).
+    #[test]
+    fn sixteen_a_side_folds_into_a_signature_of_32() {
+        let b = Booklet {
+            up: 16,
+            ..Default::default()
+        };
+        assert_eq!(b.grid(), (4, 4));
+        let sides = folded_sides(32, &b);
+        assert_eq!(sides.len(), 2);
+        let mut all: Vec<usize> = sides.iter().flatten().filter_map(|p| p.0).collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..32).collect::<Vec<_>>());
+        // The first and last pages meet at the spine on the front, the
+        // first on the right.
+        let front = &sides[0];
+        let at = |p: usize| front.iter().position(|c| c.0 == Some(p));
+        let (first, last) = (at(0).unwrap_or(99), at(31).unwrap_or(99));
+        assert_eq!(first / 4, last / 4, "same row");
+        assert_eq!(first, last + 1, "{front:?}");
+        // 40 pages take two sheets.
+        let info = booklet_info(40, &b);
+        assert_eq!((info.sheets, info.blanks), (2, 24));
+        // Every leaf's two pages sit back to back: the place behind a
+        // page holds its other side.
+        for (f, k) in sides[0].iter().zip(0..) {
+            let behind = sides[1][(k / 4) * 4 + 3 - k % 4].0;
+            let (a, b) = (f.0.unwrap_or(0), behind.unwrap_or(0));
+            assert_eq!(a.min(b) % 2, 0);
+            assert_eq!(a.abs_diff(b), 1, "{a} behind {b}");
+        }
+    }
+
+    /// Sheets 32 and 64 pages a side (#4877: A8 pages on an A0 sheet)
+    /// fold into signatures of 64 and 128: every page once, the first and
+    /// last side by side at the spine, each leaf's pages back to back.
+    #[test]
+    fn thirty_two_and_sixty_four_a_side_fold_into_signatures() {
+        for (up, grid) in [(32u32, (8u32, 4u32)), (64, (8, 8))] {
+            let b = Booklet {
+                up,
+                ..Default::default()
+            };
+            assert_eq!(b.pages_per_side(), up as usize);
+            assert_eq!(b.grid(), grid);
+            let per = 2 * up as usize;
+            let sides = folded_sides(per, &b);
+            assert_eq!(sides.len(), 2);
+            let mut all: Vec<usize> = sides.iter().flatten().filter_map(|p| p.0).collect();
+            all.sort_unstable();
+            assert_eq!(all, (0..per).collect::<Vec<_>>(), "up {up}");
+            let cols = grid.0 as usize;
+            let front = &sides[0];
+            let at = |p: usize| front.iter().position(|c| c.0 == Some(p));
+            let (first, last) = (at(0).unwrap_or(999), at(per - 1).unwrap_or(999));
+            assert_eq!(first / cols, last / cols, "up {up}: same row");
+            assert_eq!(first, last + 1, "up {up}: {front:?}");
+            for (f, k) in sides[0].iter().zip(0..) {
+                let behind = sides[1][(k / cols) * cols + cols - 1 - k % cols].0;
+                let (a, b) = (f.0.unwrap_or(0), behind.unwrap_or(0));
+                assert_eq!(a.min(b) % 2, 0, "up {up}");
+                assert_eq!(a.abs_diff(b), 1, "up {up}: {a} behind {b}");
+            }
+            let creep = folded_creep(per, &Booklet { creep: 2.0, ..b });
+            assert_eq!(creep.len(), 2);
+        }
+    }
+
+    /// Creep in folded signatures (#4280): the outer leaf stays, the
+    /// innermost moves the whole creep toward the spine, both sides of a
+    /// leaf by the same amount; the plan moves the pages by it.
+    #[test]
+    fn folded_signatures_take_creep() {
+        for up in [4u32, 8, 16] {
+            let b = Booklet {
+                up,
+                creep: 3.0,
+                ..Default::default()
+            };
+            let per = 2 * up as usize;
+            let sides = folded_sides(per, &b);
+            let creep = folded_creep(per, &b);
+            assert_eq!(creep.len(), sides.len());
+            let shift_of = |p: usize| {
+                sides
+                    .iter()
+                    .zip(&creep)
+                    .find_map(|(s, c)| s.iter().position(|x| x.0 == Some(p)).map(|i| c[i]))
+                    .unwrap_or(f64::NAN)
+            };
+            assert!(shift_of(0).abs() < 1e-9, "up {up}: first page stays");
+            assert!(shift_of(per - 1).abs() < 1e-9);
+            let mid = per / 2;
+            assert!((shift_of(mid - 1).abs() - 3.0).abs() < 1e-9, "up {up}");
+            assert!((shift_of(mid).abs() - 3.0).abs() < 1e-9, "up {up}");
+            // Both pages of a leaf move the same way on the paper's
+            // two sides: toward the spine, mirrored on the back.
+            for p in (0..per).step_by(2) {
+                assert!((shift_of(p) + shift_of(p + 1)).abs() < 1e-9, "up {up} page {p}");
+            }
+            // Toward the spine: two pages side by side that meet at the
+            // spine (page p beside page per - 1 - p) move toward each
+            // other.
+            let (cols, _) = b.grid();
+            let cols = cols as usize;
+            for (side, c) in sides.iter().zip(&creep) {
+                for k in 0..side.len() - 1 {
+                    if k % cols == cols - 1 {
+                        continue;
+                    }
+                    if let (Some(a), Some(z)) = (side[k].0, side[k + 1].0) {
+                        if a + z == per - 1 {
+                            assert!(c[k] >= 0.0 && c[k + 1] <= 0.0, "up {up}: {side:?} {c:?}");
+                        }
+                    }
+                }
+            }
+            // The plan moves the pages.
+            let o = Options {
+                layout: Layout::Booklet,
+                booklet: b,
+                ..Default::default()
+            };
+            let none = Options {
+                booklet: Booklet { creep: 0.0, ..b },
+                ..o.clone()
+            };
+            let page = Size::new(100.0, 150.0);
+            let with = plan(&vec![page; per], &o);
+            let without = plan(&vec![page; per], &none);
+            for ((a, b), shifts) in with.iter().zip(&without).zip(&creep) {
+                for ((ca, cb), s) in a.cells.iter().zip(&b.cells).zip(shifts) {
+                    assert!((ca.trim.x0 - cb.trim.x0 - s).abs() < 1e-9);
+                }
+            }
+        }
+        // Saddle-stitched signatures nest: the outer leaf of the second
+        // signature moves, perfect-bound it does not.
+        let b = Booklet {
+            up: 4,
+            creep: 3.0,
+            ..Default::default()
+        };
+        let c = folded_creep(16, &b);
+        assert!(c[2].iter().all(|v| v.abs() > 0.5), "{c:?}");
+        let c = folded_creep(16, &Booklet { binding: Binding::PerfectBound, ..b });
+        assert!(c[2].iter().any(|v| v.abs() < 1e-9), "{c:?}");
     }
 
     #[test]
@@ -2266,6 +2709,27 @@ mod tests {
         // A gap too narrow for them keeps the outer marks alone.
         let narrow = plan(&[card], &o(2.0));
         assert_eq!(seg(&crop_marks_styled(&narrow[0].cells, 0.0, style)), 20);
+        // #5082: a gap with room for part of a mark takes it cut short,
+        // clear of the next page: 5 mm less the 3 mm offset leaves 2 mm.
+        let close = plan(&[card], &o(5.0));
+        let marks = crop_marks_styled(&close[0].cells, 0.0, style);
+        assert_eq!(seg(&marks), 20 + 28);
+        let els = marks.elements();
+        let mut short = 0;
+        for pair in els.chunks(2) {
+            if let [
+                tracedraw_core::geometry::PathEl::MoveTo(a),
+                tracedraw_core::geometry::PathEl::LineTo(b),
+            ] = pair
+            {
+                let l = (*b - *a).hypot();
+                if l < 8.0 - 1e-6 {
+                    assert!((l - 2.0).abs() < 1e-3, "{l}");
+                    short += 1;
+                }
+            }
+        }
+        assert_eq!(short, 28);
         // The sheet's marks take the width; a style out of range is
         // brought back where the marks fit.
         let opts = Options {
@@ -2794,5 +3258,149 @@ mod tests {
         )));
         assert_eq!(tile_name(25, 0), "Z1");
         assert_eq!(tile_name(26, 9), "AA10");
+        // The parts shown on the page in the drawing window are the ones
+        // printed (#4562).
+        let parts = tile_parts(&t, Size::new(400.0, 300.0));
+        assert_eq!(parts.len(), 6);
+        assert_eq!((parts[0].0, parts[0].1.as_str()), (a1, "A1"));
+        assert_eq!((parts[1].0, parts[3].0, parts[5].1.as_str()), (a2, b1, "B3"));
+    }
+
+    /// #4515: a booklet bound at the top puts a spread's pages one above
+    /// the other, upright, on a portrait sheet: four landscape A5 pages
+    /// on A4, the last page above the first on the outer side.
+    #[test]
+    fn a_top_bound_booklet_stacks_its_pages() {
+        let page = Size::new(210.0, 148.5);
+        let o = Options {
+            layout: Layout::Booklet,
+            sheet: Some(Size::new(210.0, 297.0)),
+            booklet: Booklet {
+                top_bound: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sheets = plan(&[page; 4], &o);
+        assert_eq!(sheets.len(), 2);
+        let outer = &sheets[0];
+        assert!((outer.size.width - 210.0).abs() < 1e-9 && (outer.size.height - 297.0).abs() < 1e-9);
+        let trim = |p: usize| outer.cells.iter().find(|c| c.page == Some(p)).expect("placed").trim;
+        let (last, first) = (trim(3), trim(0));
+        for t in [last, first] {
+            assert!((t.width() - 210.0).abs() < 1e-6 && (t.height() - 148.5).abs() < 1e-6, "{t:?}");
+        }
+        assert!(last.y0 >= first.y1 - 1e-6, "the last page above the first: {last:?} {first:?}");
+        // Upright: the page's bottom left corner at the trim's bottom left.
+        let c = outer.cells.iter().find(|c| c.page == Some(0)).unwrap();
+        let p = c.transform * Point::new(0.0, 0.0);
+        assert!((p.x - first.x0).abs() < 1e-6 && (p.y - first.y0).abs() < 1e-6, "{p:?} {first:?}");
+        // Bound at the side, as before: side by side.
+        let side = Options {
+            booklet: Booklet::default(),
+            sheet: Some(Size::new(297.0, 210.0)),
+            ..o.clone()
+        };
+        let s = &plan(&[Size::new(148.5, 210.0); 4], &side)[0];
+        let a = s.cells.iter().find(|c| c.page == Some(3)).unwrap().trim;
+        let b = s.cells.iter().find(|c| c.page == Some(0)).unwrap().trim;
+        assert!(a.x1 <= b.x0 + 1e-6);
+    }
+    /// #4806: Repeat the pages to fill the sheet runs the pages again
+    /// from the first until every place is taken, each copy a page of
+    /// its own (with its own crop marks); the sheets stay as many as the
+    /// pages need.
+    #[test]
+    fn a_page_sequence_repeats_until_the_sheet_is_full() {
+        let sizes = vec![Size::new(60.0, 40.0); 3];
+        let pages = |n: usize, cols: u32, rows: u32, repeat: bool| -> Vec<Vec<Option<usize>>> {
+            let o = Options {
+                layout: Layout::NUp { cols, rows },
+                repeat_sequence: repeat,
+                ..Default::default()
+            };
+            plan(&sizes[..1].repeat(n), &o)
+                .iter()
+                .map(|s| s.cells.iter().map(|c| c.page).collect())
+                .collect()
+        };
+        assert_eq!(
+            pages(3, 2, 3, true),
+            vec![vec![Some(0), Some(1), Some(2), Some(0), Some(1), Some(2)]]
+        );
+        assert_eq!(
+            pages(3, 2, 3, false),
+            vec![vec![Some(0), Some(1), Some(2), None, None, None]]
+        );
+        // Seven pages four a sheet: two sheets, the last place of the
+        // second taking the first page again.
+        assert_eq!(
+            pages(7, 2, 2, true),
+            vec![
+                vec![Some(0), Some(1), Some(2), Some(3)],
+                vec![Some(4), Some(5), Some(6), Some(0)],
+            ]
+        );
+        // Down the columns as well.
+        let o = Options {
+            layout: Layout::NUp { cols: 2, rows: 2 },
+            order: PageOrder::Down,
+            repeat_sequence: true,
+            ..Default::default()
+        };
+        let cells: Vec<Option<usize>> = plan(&sizes, &o)[0].cells.iter().map(|c| c.page).collect();
+        assert_eq!(cells, vec![Some(0), Some(2), Some(1), Some(0)]);
+        // Every copy gets crop marks of its own: a sheet full of three
+        // labels has six cells with a page.
+        let o = Options {
+            layout: Layout::NUp { cols: 3, rows: 2 },
+            repeat_sequence: true,
+            marks: Marks {
+                crop: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sheet = &plan(&sizes, &o)[0];
+        assert_eq!(sheet.cells.iter().filter(|c| c.page.is_some()).count(), 6);
+    }
+
+    /// #4735: 2 up to 108 pages a sheet, each laid out as the grid that
+    /// prints the pages largest, and Most that fit at the pages' own size
+    /// (A8 on A0: 16 x 16); the grid goes up to 32 x 32.
+    #[test]
+    fn up_to_108_pages_go_on_a_sheet_in_the_grid_that_fits_best() {
+        let a0 = Size::new(841.0, 1189.0);
+        let a7 = Size::new(74.0, 105.0);
+        assert_eq!(grid_for_count(108, a7, Some(a0), 0.0), (12, 9));
+        // The presets double up to 128 (#5048).
+        assert_eq!(UP_PRESETS, [2, 4, 8, 16, 32, 64, 128]);
+        for n in UP_PRESETS {
+            let (c, r) = grid_for_count(n, a7, Some(a0), 0.0);
+            assert_eq!(c * r, n, "{n}");
+        }
+        // Two A4 pages on an A3 landscape sheet sit side by side.
+        assert_eq!(
+            grid_for_count(2, Size::new(210.0, 297.0), Some(Size::new(420.0, 297.0)), 0.0),
+            (2, 1)
+        );
+        // Fitted to the pages: the squarest whole.
+        assert_eq!(grid_for_count(4, Size::new(100.0, 100.0), None, 0.0), (2, 2));
+        let a8 = Size::new(52.0, 74.0);
+        assert_eq!(most_that_fit(a8, a0, 0.0, 0.0), (16, 16));
+        // A gap and a bleed take their room.
+        assert_eq!(most_that_fit(a8, a0, 5.0, 0.0), (14, 15));
+        assert_eq!(most_that_fit(Size::new(500.0, 500.0), a0, 0.0, 0.0), (1, 2));
+        assert_eq!(Layout::NUp { cols: 40, rows: 12 }.grid(), (MAX_GRID, 12));
+        // 108 A7 pages on one A0 sheet, every page there once.
+        let o = Options {
+            layout: Layout::NUp { cols: 12, rows: 9 },
+            sheet: Some(a0),
+            ..Default::default()
+        };
+        let plans = plan(&vec![a7; 108], &o);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].cells.len(), 108);
+        assert!(!overflows(&plans));
     }
 }

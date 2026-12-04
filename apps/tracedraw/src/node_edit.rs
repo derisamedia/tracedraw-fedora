@@ -118,8 +118,21 @@ pub fn handle_transform(
                 Handle::N | Handle::S => sx = 1.0,
                 Handle::E | Handle::W => sy = 1.0,
                 _ => {
-                    // Corners scale in proportion.
-                    let k = if sx.abs() > sy.abs() { sx } else { sy };
+                    // Corners scale in proportion. A flat box (nodes in
+                    // one upright or level line) scales by the side that
+                    // has a length: the other's ratio is a fixed 1, which
+                    // stopped every drag inwards (#4900).
+                    let flat_x = (from.x - anchor.x).abs() < 1e-9;
+                    let flat_y = (from.y - anchor.y).abs() < 1e-9;
+                    let k = if flat_x && !flat_y {
+                        sy
+                    } else if flat_y && !flat_x {
+                        sx
+                    } else if sx.abs() > sy.abs() {
+                        sx
+                    } else {
+                        sy
+                    };
                     sx = k;
                     sy = k;
                 }
@@ -341,10 +354,14 @@ impl App {
         let keep = self.keeps_rounded_corners();
         for c in start {
             let inv = c.transform.inverse();
+            // Every moved node's step is worked out first and the path is
+            // moved once with them all (#4929); the chosen nodes are
+            // looked up in a set, not searched in a list a node.
             let move_on = |from: &BezPath, indices: &[usize]| {
-                let mut path = from.clone();
+                let chosen: std::collections::HashSet<usize> = indices.iter().copied().collect();
+                let mut deltas = Vec::with_capacity(chosen.len());
                 for n in nodes::nodes(from) {
-                    if !indices.contains(&n.index) {
+                    if !chosen.contains(&n.index) {
                         continue;
                     }
                     let p = c.transform * n.pos;
@@ -363,9 +380,12 @@ impl App {
                         dd *= w;
                     }
                     let ld = (inv * (Point::ZERO + dd)) - (inv * Point::ZERO);
-                    path = nodes::move_node(&path, n.index, ld);
+                    deltas.push((n.index, ld));
                 }
-                path
+                if deltas.is_empty() {
+                    return from.clone();
+                }
+                nodes::move_nodes(from, &deltas)
             };
             // Rounded corners beside the moved nodes stay round (#3265).
             let path = if keep(&c.path) {
@@ -642,6 +662,7 @@ impl App {
             symbols: self.doc().symbols.clone(),
             system: Default::default(),
             guides: Vec::new(),
+            page_center: None,
         });
         self.mark_system_clipboard(None);
         true
@@ -818,9 +839,12 @@ impl App {
         self.selection
             .iter()
             .filter_map(|id| {
-                let (path, closed, transform) = self.curve_of(*id)?;
+                // A clip frame's curve is its frame, as the Shape tool
+                // shows it: Curve smoothness left it as it was (#4732).
+                let id = self.node_target(*id);
+                let (path, closed, transform) = self.curve_of(id)?;
                 Some(StartCurve {
-                    shape: *id,
+                    shape: id,
                     path,
                     closed,
                     transform,
@@ -845,6 +869,64 @@ mod tests {
         app.select(vec![id]);
         app.tool = crate::tools::Tool::Shape;
         (app, id)
+    }
+
+    /// A rectangle given round corners and turned into curves: every
+    /// node moves with all of them chosen, the first one too (#4160).
+    #[test]
+    fn a_rounded_rectangles_nodes_all_move_together() {
+        let mut app = App::headless();
+        let square = Rect::new(0.0, 0.0, 40.0, 20.0).to_path(0.01);
+        let (path, _) = tracedraw_core::corner_cut::cut_corners(
+            &square,
+            tracedraw_core::corner_cut::CornerCut::Fillet(5.0),
+            None,
+        );
+        let id = app
+            .new_shape(ShapeKind::Path { path, closed: true })
+            .expect("a rectangle");
+        app.select(vec![id]);
+        app.tool = crate::tools::Tool::Shape;
+        app.select_all_nodes();
+        let before = app.doc().find_shape(id).expect("curve").page_path();
+        app.nudge_nodes(Vec2::new(3.0, 0.0));
+        let after = app.doc().find_shape(id).expect("curve").page_path();
+        let b0 = before.bounding_box();
+        let b1 = after.bounding_box();
+        assert!(
+            (b1.x0 - b0.x0 - 3.0).abs() < 1e-6 && (b1.x1 - b0.x1 - 3.0).abs() < 1e-6,
+            "{b0:?} -> {b1:?}"
+        );
+        assert!((b1.width() - b0.width()).abs() < 1e-6, "{b0:?} -> {b1:?}");
+    }
+
+    /// Moving the start node of a rounded closed SVG path also moves its
+    /// incoming endpoint, which is represented by the closing segment.
+    #[test]
+    fn moving_closed_path_start_keeps_its_closing_fillet_attached() {
+        let mut app = App::headless();
+        let path = BezPath::from_svg(
+            "M0.1 6.1L0.1 43.1L21.7612 43.1L21.7612 46.1L41.7612 46.1L41.7612 43.1L74.4388 43.1L74.4388 46.1L94.4388 46.1L94.4388 43.1L116.1 43.1L116.1 6.1C116.1 4.4431 114.7569 3.1 113.1 3.1L94.4388 3.1L94.4388 0.1L74.4388 0.1L74.4388 3.1L41.7612 3.1L41.7612 0.1L21.7612 0.1L21.7612 3.1L3.1 3.1C1.4431 3.1 0.1 4.4431 0.1 6.1Z",
+        )
+        .expect("the reported SVG path");
+        let id = app
+            .new_shape(ShapeKind::Path { path, closed: true })
+            .expect("a closed path");
+        app.select(vec![id]);
+        app.tool = crate::tools::Tool::Shape;
+        app.node_selection = vec![(id, 0), (id, 1)];
+        let start = app.start_curves();
+        let before = app.doc().find_shape(id).expect("path").page_path();
+
+        app.move_start_nodes(&start, Vec2::new(2.0, 0.0), Point::new(0.1, 6.1), false);
+
+        let after = app.doc().find_shape(id).expect("path").page_path();
+        let before_nodes = nodes::nodes(&before);
+        let after_nodes = nodes::nodes(&after);
+        for index in [0, 1] {
+            assert!((after_nodes[index].pos.x - before_nodes[index].pos.x - 2.0).abs() < 1e-6);
+            assert!((after_nodes[index].pos.y - before_nodes[index].pos.y).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -944,6 +1026,57 @@ mod tests {
         );
         assert!((k * Point::new(0.0, 5.0) - Point::new(0.0, 5.0)).hypot() < 1e-9);
         assert!((k * Point::new(0.0, 10.0) - Point::new(3.0, 10.0)).hypot() < 1e-9);
+    }
+
+    /// Two nodes on one upright side, a corner handle dragged with Shift:
+    /// they move apart or together about their middle, a symmetric
+    /// trapezoid, inwards too (#4900).
+    #[test]
+    fn shift_scales_nodes_in_a_line_about_their_middle() {
+        let (mut app, id) = app_with_square();
+        app.node_selection = vec![(id, 1), (id, 2)];
+        app.node_transform = NodeTransformMode::StretchScale;
+        let b = app.selected_nodes_bounds().unwrap();
+        assert_eq!(b, Rect::new(10.0, 0.0, 10.0, 10.0));
+        let start = app.start_curves();
+        // The top right handle pulled in from 10 to 7.5 high: the pair
+        // closes in about y 5 to 2.5 .. 7.5.
+        let a = handle_transform(
+            app.node_transform,
+            Handle::NE,
+            b,
+            Point::new(10.0, 10.0),
+            Point::new(10.0, 7.5),
+            true,
+        );
+        app.transform_start_nodes(&start, a, false);
+        let mut ys: Vec<f64> = app
+            .selected_node_points()
+            .into_iter()
+            .map(|(_, _, p)| {
+                assert!((p.x - 10.0).abs() < 1e-9, "{p:?}");
+                p.y
+            })
+            .collect();
+        ys.sort_by(|a, b| a.total_cmp(b));
+        assert!((ys[0] - 2.5).abs() < 1e-9 && (ys[1] - 7.5).abs() < 1e-9, "{ys:?}");
+        // Outwards with the top side's handle and Shift: 0 .. 10 to -2 .. 12.
+        let a = handle_transform(
+            app.node_transform,
+            Handle::N,
+            b,
+            Point::new(10.0, 10.0),
+            Point::new(10.0, 12.0),
+            true,
+        );
+        app.transform_start_nodes(&start, a, true);
+        let mut ys: Vec<f64> = app
+            .selected_node_points()
+            .into_iter()
+            .map(|(_, _, p)| p.y)
+            .collect();
+        ys.sort_by(|a, b| a.total_cmp(b));
+        assert!((ys[0] + 2.0).abs() < 1e-9 && (ys[1] - 12.0).abs() < 1e-9, "{ys:?}");
     }
 
     #[test]

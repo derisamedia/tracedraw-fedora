@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use tracedraw_core::{
     document::{
@@ -54,9 +54,19 @@ pub struct FontSystem {
     /// The fonts documents brought that were loaded, with the families
     /// each added.
     carried: RwLock<Vec<(Vec<String>, DocumentFont)>>,
-    cache: Mutex<HashMap<String, CachedOutline>>,
+    /// The outlines kept, in shards by key so that render threads
+    /// reading them do not wait on one another (#4943).
+    cache: [RwLock<OutlineShard>; OUTLINE_SHARDS],
+    /// The outline points held in all of `cache`.
+    cached_points: AtomicUsize,
+    /// The texts laid out last, by [`FontSystem::cache_key`], newest
+    /// last: the caret, the marks of non-printing characters and the
+    /// outline of a text being typed share one layout (#4172).
+    laid: Mutex<std::collections::VecDeque<(TextKey, Arc<TextLayout>)>>,
     /// Texts shaped lately, by [`FontSystem::shaping_key`].
-    shaped: Mutex<HashMap<String, Arc<Shaped>>>,
+    shaped: Mutex<ShapedCache>,
+    /// Glyph outlines as the font gives them, in font units (#4946).
+    raw_glyphs: [Mutex<RawGlyphShard>; GLYPH_SHARDS],
     /// Families the application can fetch when text asks for them (the
     /// browser build's font folder), sorted; see
     /// [`FontSystem::offer_families`].
@@ -122,8 +132,192 @@ pub fn install() {
     });
 }
 
-/// A cached text outline and its box (`None` for an empty outline).
-type CachedOutline = (Arc<BezPath>, Option<Rect>);
+/// A cached text outline, its box (`None` for an empty outline) and
+/// whether the text overflows its frame.
+type CachedOutline = (Arc<BezPath>, Option<Rect>, bool);
+
+/// What a text's box and overflow come to without its outline (#4944).
+type Measure = (Option<Rect>, bool);
+
+/// The key of a text in the caches: a hash of everything its layout
+/// depends on (see [`FontSystem::cache_key`]), two 64-bit hashes side by
+/// side.
+type TextKey = u128;
+
+/// How many shards the outline cache has.
+const OUTLINE_SHARDS: usize = 16;
+
+/// One shard of the outline cache: outlines kept for drawing, and the
+/// boxes and overflow of texts only measured (#4944).
+#[derive(Default)]
+struct OutlineShard {
+    outlines: HashMap<TextKey, CachedOutline>,
+    measures: HashMap<TextKey, Measure>,
+}
+
+/// How many texts' boxes and overflow [`FontSystem::measured`] keeps
+/// beside the outlines (a box and a flag each).
+const MEASURES_KEPT: usize = 200_000;
+
+/// The shaped texts kept, evicted in the order they came, by the bytes
+/// their glyphs take (#4944).
+#[derive(Default)]
+struct ShapedCache {
+    map: HashMap<TextKey, (Arc<Shaped>, usize)>,
+    order: std::collections::VecDeque<TextKey>,
+    bytes: usize,
+}
+
+impl ShapedCache {
+    fn get(&self, key: &TextKey) -> Option<&Arc<Shaped>> {
+        self.map.get(key).map(|(s, _)| s)
+    }
+
+    fn contains_key(&self, key: &TextKey) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
+    /// Keep `shaped` (taking `bytes`), letting the oldest go until it
+    /// fits [`SHAPED_BYTES`]; a text larger than that is not kept.
+    fn insert(&mut self, key: TextKey, shaped: Arc<Shaped>, bytes: usize) {
+        if bytes > SHAPED_BYTES || self.map.contains_key(&key) {
+            return;
+        }
+        while self.bytes + bytes > SHAPED_BYTES {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some((_, b)) = self.map.remove(&old) {
+                self.bytes -= b;
+            }
+        }
+        self.bytes += bytes;
+        self.order.push_back(key);
+        self.map.insert(key, (shaped, bytes));
+    }
+}
+
+/// How many shards the glyph outline cache has.
+const GLYPH_SHARDS: usize = 16;
+
+/// How many glyph outlines each shard of the glyph cache keeps.
+const GLYPHS_KEPT_PER_SHARD: usize = 8_192;
+
+/// One step of a glyph outline as the font gives it, in font units.
+#[derive(Clone, Copy)]
+enum RawEl {
+    Move(f32, f32),
+    Line(f32, f32),
+    Quad(f32, f32, f32, f32),
+    Curve(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+/// A glyph outline in font units, recorded from the font.
+#[derive(Default)]
+struct RawGlyph(Vec<RawEl>);
+
+impl ttf_parser::OutlineBuilder for RawGlyph {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.push(RawEl::Move(x, y));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.push(RawEl::Line(x, y));
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.0.push(RawEl::Quad(x1, y1, x, y));
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.0.push(RawEl::Curve(x1, y1, x2, y2, x, y));
+    }
+    fn close(&mut self) {
+        self.0.push(RawEl::Close);
+    }
+}
+
+impl RawGlyph {
+    /// Give the recorded steps to `to`, as the font gave them.
+    fn replay(&self, to: &mut impl ttf_parser::OutlineBuilder) {
+        for el in &self.0 {
+            match *el {
+                RawEl::Move(x, y) => to.move_to(x, y),
+                RawEl::Line(x, y) => to.line_to(x, y),
+                RawEl::Quad(a, b, x, y) => to.quad_to(a, b, x, y),
+                RawEl::Curve(a, b, c, d, x, y) => to.curve_to(a, b, c, d, x, y),
+                RawEl::Close => to.close(),
+            }
+        }
+    }
+}
+
+/// The key of a glyph outline: the face, the axis values it is drawn at
+/// and the glyph.
+type GlyphKey = (fontdb::ID, u64, u16);
+
+/// One shard of the glyph outline cache, evicted in the order glyphs
+/// came.
+#[derive(Default)]
+struct RawGlyphShard {
+    map: HashMap<GlyphKey, Arc<RawGlyph>>,
+    order: std::collections::VecDeque<GlyphKey>,
+}
+
+/// Streams what a key is made of into two hashers, so that a key costs
+/// no string (#4943). The pieces formatting writes are small, so they are
+/// gathered in a block first and the hashers take whole blocks.
+struct KeyWriter {
+    a: std::collections::hash_map::DefaultHasher,
+    b: std::collections::hash_map::DefaultHasher,
+    buf: [u8; 512],
+    len: usize,
+}
+
+impl KeyWriter {
+    fn new() -> Self {
+        use std::hash::Hasher;
+        let mut b = std::collections::hash_map::DefaultHasher::new();
+        b.write_u64(0x9e37_79b9_7f4a_7c15);
+        KeyWriter {
+            a: std::collections::hash_map::DefaultHasher::new(),
+            b,
+            buf: [0; 512],
+            len: 0,
+        }
+    }
+
+    fn flush(&mut self) {
+        use std::hash::Hasher;
+        self.a.write(&self.buf[..self.len]);
+        self.b.write(&self.buf[..self.len]);
+        self.len = 0;
+    }
+
+    fn finish(&mut self) -> TextKey {
+        use std::hash::Hasher;
+        self.flush();
+        (u128::from(self.a.finish()) << 64) | u128::from(self.b.finish())
+    }
+}
+
+impl std::fmt::Write for KeyWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let mut bytes = s.as_bytes();
+        while !bytes.is_empty() {
+            if self.len == self.buf.len() {
+                self.flush();
+            }
+            let n = bytes.len().min(self.buf.len() - self.len);
+            self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+            self.len += n;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+}
 
 static SYSTEM: OnceLock<FontSystem> = OnceLock::new();
 
@@ -1548,14 +1742,15 @@ fn continues_syllable(prev: char, c: char) -> bool {
 }
 
 /// Two spans whose letters shape the same way: only their colours,
-/// outlines, backgrounds, lines or paragraph differ, so they can be
-/// shaped as one run (#911).
+/// outlines, backgrounds, lines, paragraph or tracking differ, so they
+/// can be shaped as one run (#911). The tracking only widens each
+/// letter's advance, set per letter after shaping, so a letter given its
+/// own spacing keeps the kerning with the letter before it (#2171).
 fn shapes_alike(a: &TextSpan, b: &TextSpan) -> bool {
     a.font_family == b.font_family
         && a.size_pt == b.size_pt
         && a.bold == b.bold
         && a.italic == b.italic
-        && a.tracking_pct == b.tracking_pct
         && a.baseline_shift_pt == b.baseline_shift_pt
         && a.offset_x_pct == b.offset_x_pct
         && a.width_pct == b.width_pct
@@ -1743,12 +1938,18 @@ fn script_fonts(c: char) -> &'static [&'static str] {
     }
 }
 
-/// How many texts' shaped glyphs [`FontSystem::shaped`] keeps.
-const SHAPED_KEPT: usize = 64;
+/// How many texts' outlines [`FontSystem::cached`] keeps: enough for a
+/// map or a schematic with tens of thousands of labels (#4192).
+const OUTLINES_KEPT: usize = 60_000;
 
-/// How many glyphs [`FontSystem::shaped`] keeps in all (each holds its
-/// outline): a longer text is not kept.
-const SHAPED_GLYPHS: usize = 30_000;
+/// How many outline points (path elements) [`FontSystem::cached`] keeps in
+/// all, about 170 MB: the texts of a drawing of short labels all fit,
+/// while one of long texts keeps as many as this holds.
+const OUTLINE_POINTS_KEPT: usize = 3_000_000;
+
+/// How many bytes of shaped glyphs [`FontSystem::shaped`] keeps in all
+/// (each glyph holds its outline): a larger text is not kept (#4944).
+const SHAPED_BYTES: usize = 64 << 20;
 
 /// A text shaped: its glyphs in paragraphs (split at newlines), where
 /// each paragraph starts in the concatenated span text, the number of
@@ -1757,13 +1958,33 @@ const SHAPED_GLYPHS: usize = 30_000;
 struct Shaped {
     paragraphs: Vec<Vec<Glyph>>,
     para_starts: Vec<usize>,
+    /// The span of each paragraph's end mark (its newline; the last
+    /// paragraph's is the span it starts in): an empty paragraph takes
+    /// that span's size, as the line it is typed on (#4907).
+    para_spans: Vec<usize>,
     total_chars: usize,
     metrics: Vec<Metrics>,
 }
 
 impl Shaped {
+    #[cfg(test)]
     fn glyphs(&self) -> usize {
         self.paragraphs.iter().map(Vec::len).sum()
+    }
+
+    /// About how many bytes the shaped text takes: its glyphs with their
+    /// outlines, an outline shared by several glyphs counted for each.
+    fn bytes(&self) -> usize {
+        let glyphs: usize = self
+            .paragraphs
+            .iter()
+            .flatten()
+            .map(|g| {
+                std::mem::size_of::<Glyph>()
+                    + std::mem::size_of_val(g.path.elements())
+            })
+            .sum();
+        glyphs + self.metrics.len() * std::mem::size_of::<Metrics>() + 256
     }
 }
 
@@ -1935,7 +2156,7 @@ impl PathPlacement {
         let local = Point::new(0.0, flip * (p.y - self.line_y + self.lift));
         Some(
             Affine::translate(at.to_vec2())
-                * letter_frame(self.orientation, dir, at, self.centre)
+                * path_letter_frame(self.orientation, dir, at, self.centre)
                 * local,
         )
     }
@@ -2437,8 +2658,11 @@ impl FontSystem {
             families: RwLock::new(families),
             document_families: RwLock::new(Vec::new()),
             carried: RwLock::new(Vec::new()),
-            cache: Mutex::new(HashMap::new()),
-            shaped: Mutex::new(HashMap::new()),
+            cache: std::array::from_fn(|_| RwLock::new(OutlineShard::default())),
+            cached_points: AtomicUsize::new(0),
+            laid: Mutex::new(std::collections::VecDeque::new()),
+            shaped: Mutex::new(ShapedCache::default()),
+            raw_glyphs: std::array::from_fn(|_| Mutex::new(RawGlyphShard::default())),
             offered: RwLock::new(Vec::new()),
             requests: Mutex::new((Vec::new(), Vec::new())),
             fallbacks: Mutex::new(HashMap::new()),
@@ -2534,7 +2758,20 @@ impl FontSystem {
 
     /// Fonts were added: drop what was laid out or chosen without them.
     fn fonts_changed(&self) {
-        if let Ok(mut c) = self.cache.lock() {
+        for shard in &self.cache {
+            if let Ok(mut c) = shard.write() {
+                c.outlines.clear();
+                c.measures.clear();
+            }
+        }
+        self.cached_points.store(0, Ordering::Relaxed);
+        for shard in &self.raw_glyphs {
+            if let Ok(mut c) = shard.lock() {
+                c.map.clear();
+                c.order.clear();
+            }
+        }
+        if let Ok(mut c) = self.laid.lock() {
             c.clear();
         }
         if let Ok(mut c) = self.shaped.lock() {
@@ -3731,97 +3968,200 @@ impl FontSystem {
     }
 
     /// The key of a text object's outline in the cache: everything its
-    /// layout depends on.
-    fn cache_key(req: &TextRequest) -> String {
-        format!(
-            "{:?}|{:?}|{:?}|{}|{}|{}",
+    /// layout depends on. The parts are written, in the order and with
+    /// the separators of the text key used before, straight into the
+    /// hashers (#4943: every lookup built that text, with a string for
+    /// each span, on every frame).
+    fn cache_key(req: &TextRequest) -> TextKey {
+        Self::key_of(req, true)
+    }
+
+    /// [`FontSystem::cache_key`]; with `paint` false the spans' "only laid
+    /// out" mark is left out, as it changes what is drawn, not where the
+    /// letters go (#4953).
+    fn key_of(req: &TextRequest, paint: bool) -> TextKey {
+        use std::fmt::Write as _;
+        let mut w = KeyWriter::new();
+        let _ = write!(
+            w,
+            "{:?}|{:?}|{:?}|{}|",
             req.frame,
             req.align,
             req.para,
             // The default tab spacing (Options) moves text after tabs.
             tracedraw_core::default_tab_step().to_bits(),
-            req.on_path
-                .map(|p| {
-                    // The whole path, not just its size: two ellipses have
-                    // the same number of elements.
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    for el in p.path.elements() {
-                        for pt in [el.end_point()].into_iter().flatten().chain(match el {
-                            tracedraw_core::geometry::PathEl::QuadTo(a, _) => vec![*a],
-                            tracedraw_core::geometry::PathEl::CurveTo(a, b, _) => vec![*a, *b],
-                            _ => Vec::new(),
-                        }) {
-                            pt.x.to_bits().hash(&mut h);
-                            pt.y.to_bits().hash(&mut h);
-                        }
-                        std::mem::discriminant(el).hash(&mut h);
+        );
+        if let Some(p) = req.on_path {
+            // The whole path, not just its size: two ellipses have the
+            // same number of elements.
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for el in p.path.elements() {
+                if let Some(pt) = el.end_point() {
+                    pt.x.to_bits().hash(&mut h);
+                    pt.y.to_bits().hash(&mut h);
+                }
+                match el {
+                    tracedraw_core::geometry::PathEl::QuadTo(a, _) => {
+                        a.x.to_bits().hash(&mut h);
+                        a.y.to_bits().hash(&mut h);
                     }
-                    format!(
-                        "{:x}|{}|{}|{}|{}|{}|{:?}|{:?}",
-                        h.finish(),
-                        p.offset,
-                        p.distance,
-                        p.mirror,
-                        p.mirror_h,
-                        p.mirror_v,
-                        p.orientation,
-                        p.vertical
-                    )
-                })
-                .unwrap_or_default(),
-            req.spans
-                .iter()
-                .map(|s| format!(
-                    "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
-                    s.layout_only,
-                    s.font_family,
-                    s.size_pt,
-                    s.bold,
-                    s.italic,
-                    s.tracking_pct,
-                    s.baseline_shift_pt,
-                    s.offset_x_pct,
-                    s.width_pct,
-                    s.angle_deg,
-                    s.underline,
-                    s.strikethrough,
-                    s.all_caps,
-                    s.enclosed,
-                    s.features,
-                    s.position,
-                    s.variations,
-                    s.paragraph,
-                    s.text
-                ))
-                .collect::<Vec<_>>()
-                .join("\u{1}")
-        )
+                    tracedraw_core::geometry::PathEl::CurveTo(a, b, _) => {
+                        for q in [a, b] {
+                            q.x.to_bits().hash(&mut h);
+                            q.y.to_bits().hash(&mut h);
+                        }
+                    }
+                    _ => {}
+                }
+                std::mem::discriminant(el).hash(&mut h);
+            }
+            let _ = write!(
+                w,
+                "{:x}|{}|{}|{}|{}|{}|{:?}|{:?}",
+                h.finish(),
+                p.offset,
+                p.distance,
+                p.mirror,
+                p.mirror_h,
+                p.mirror_v,
+                p.orientation,
+                p.vertical
+            );
+        }
+        let _ = w.write_str("|");
+        for (k, s) in req.spans.iter().enumerate() {
+            if k > 0 {
+                let _ = w.write_str("\u{1}");
+            }
+            let _ = write!(
+                w,
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
+                s.layout_only && paint,
+                s.font_family,
+                s.size_pt,
+                s.bold,
+                s.italic,
+                s.tracking_pct,
+                s.baseline_shift_pt,
+                s.offset_x_pct,
+                s.width_pct,
+                s.angle_deg,
+                s.underline,
+                s.strikethrough,
+                s.all_caps,
+                s.enclosed,
+                s.features,
+                s.position,
+                s.variations,
+                s.paragraph,
+                s.text
+            );
+        }
+        w.finish()
+    }
+
+    /// The shard of the outline cache holding `key`.
+    fn shard(&self, key: TextKey) -> &RwLock<OutlineShard> {
+        &self.cache[((key >> 64) as usize) % OUTLINE_SHARDS]
+    }
+
+    /// Keep `entry` for drawing under `key` in `shard`, letting the
+    /// shard's oldest go down to its share of [`OUTLINES_KEPT`] and the
+    /// points down to [`OUTLINE_POINTS_KEPT`] in all. With `evict` false
+    /// it is kept only when it fits without letting anything go; the
+    /// answer says whether it was kept.
+    fn admit(&self, shard: &mut OutlineShard, key: TextKey, entry: CachedOutline, evict: bool) -> bool {
+        let size = entry.0.elements().len().max(1);
+        let per_shard = OUTLINES_KEPT / OUTLINE_SHARDS;
+        let over = |shard: &OutlineShard| {
+            shard.outlines.len() >= per_shard
+                || self.cached_points.load(Ordering::Relaxed) + size > OUTLINE_POINTS_KEPT
+        };
+        if !evict && over(shard) {
+            return false;
+        }
+        // Evict down to the limit one entry at a time: clearing the
+        // whole cache made every text re-shape after any overflow, which
+        // on a drawing with many texts cost a full re-shape per
+        // keystroke. The limit counts outline points as well as texts:
+        // 2000 texts left drawings with thousands of labels shaping again
+        // every frame (#4192), and the points keep a drawing of long
+        // texts from holding all of its outlines.
+        while !shard.outlines.is_empty() && over(shard) {
+            let Some(k) = shard.outlines.keys().next().copied() else { break };
+            if let Some((gone, _, _)) = shard.outlines.remove(&k) {
+                self.cached_points
+                    .fetch_sub(gone.elements().len().max(1), Ordering::Relaxed);
+            }
+        }
+        // What the other shards hold leaves no room: drawn from the
+        // layouts kept, not kept here.
+        if self.cached_points.load(Ordering::Relaxed) + size > OUTLINE_POINTS_KEPT
+            && !shard.outlines.is_empty()
+        {
+            return false;
+        }
+        self.cached_points.fetch_add(size, Ordering::Relaxed);
+        shard.measures.remove(&key);
+        if let Some((was, _, _)) = shard.outlines.insert(key, entry) {
+            self.cached_points
+                .fetch_sub(was.elements().len().max(1), Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// The box and overflow of `req`: from its kept outline, else from
+    /// what was measured, else laid out, keeping the outline only when
+    /// there is room for it without letting other outlines go (#4944: a
+    /// pass measuring every text of a page let go the outlines the next
+    /// render needed).
+    fn measured(&self, req: &TextRequest) -> Measure {
+        let key = Self::cache_key(req);
+        let shard = self.shard(key);
+        if let Ok(c) = shard.read() {
+            if let Some((_, b, o)) = c.outlines.get(&key) {
+                return (*b, *o);
+            }
+            if let Some(m) = c.measures.get(&key) {
+                return *m;
+            }
+        }
+        let laid = self.layout_keyed(req, key);
+        let b = (!laid.path.elements().is_empty()).then(|| laid.path.bounding_box());
+        let m = (b, laid.overflow);
+        if let Ok(mut c) = shard.write() {
+            let entry = (Arc::new(laid.path.clone()), b, laid.overflow);
+            if !self.admit(&mut c, key, entry, false) {
+                let per_shard = MEASURES_KEPT / OUTLINE_SHARDS;
+                while c.measures.len() >= per_shard {
+                    let Some(k) = c.measures.keys().next().copied() else { break };
+                    c.measures.remove(&k);
+                }
+                c.measures.insert(key, m);
+            }
+        }
+        m
     }
 
     /// Cached outline and its box; shaping is expensive and the same text
-    /// is asked for every frame.
+    /// is asked for every frame. Hits only read their shard (#4943).
     fn cached(&self, req: &TextRequest) -> CachedOutline {
         let key = Self::cache_key(req);
-        if let Ok(c) = self.cache.lock() {
-            if let Some(hit) = c.get(&key) {
+        let shard = self.shard(key);
+        if let Ok(c) = shard.read() {
+            if let Some(hit) = c.outlines.get(&key) {
                 return hit.clone();
             }
         }
-        let p = Arc::new(self.layout(req).path);
+        let laid = self.layout_keyed(req, key);
+        let p = Arc::new(laid.path.clone());
         let b = (!p.elements().is_empty()).then(|| p.bounding_box());
-        if let Ok(mut c) = self.cache.lock() {
-            // Evict down to the limit one entry at a time: clearing the
-            // whole cache made every text re-shape after any overflow,
-            // which on a drawing with many texts cost a full re-shape per
-            // keystroke.
-            while c.len() > 2000 {
-                let Some(k) = c.keys().next().cloned() else { break };
-                c.remove(&k);
-            }
-            c.insert(key, (p.clone(), b));
+        let entry = (p, b, laid.overflow);
+        if let Ok(mut c) = shard.write() {
+            self.admit(&mut c, key, entry.clone(), true);
         }
-        (p, b)
+        entry
     }
 
     /// Cached outline; shaping is expensive and the same text is asked for
@@ -3833,7 +4173,14 @@ impl FontSystem {
     /// The box of the cached outline, without copying the outline (#802);
     /// `None` for an empty one.
     pub fn bounds_cached(&self, req: &TextRequest) -> Option<Rect> {
-        self.cached(req).1
+        self.measured(req).0
+    }
+
+    /// Whether the text of `req` overflows its frame, from the outline
+    /// or measure kept (#4941): the frames shown with Show Text Frames
+    /// ask for every text, and a miss laid each one out again.
+    pub fn overflow_cached(&self, req: &TextRequest) -> bool {
+        self.measured(req).1
     }
 
     /// Simple entry point: artistic text, left aligned.
@@ -4028,6 +4375,15 @@ impl FontSystem {
         {
             return whole;
         }
+        // Every letter the face lacks looked for in the other fonts at
+        // once (#4636).
+        let mut lacking: Vec<char> = text
+            .chars()
+            .filter(|&c| !inherits_face(c) && face_glyph(&face, c).is_none())
+            .collect();
+        lacking.sort_unstable();
+        lacking.dedup();
+        self.prefetch_fallbacks(&lacking, bold, italic);
         // One face for each syllable: the span's when it has all of its
         // letters, else the face that has the first one it lacks (#599).
         let mut runs: Vec<(Range<usize>, fontdb::ID)> = Vec::new();
@@ -4086,6 +4442,18 @@ impl FontSystem {
     }
 
     fn find_fallback(&self, c: char, bold: bool, italic: bool) -> Option<fontdb::ID> {
+        if let Some(id) = self.script_fallback(c, bold, italic) {
+            return Some(id);
+        }
+        if !searched_in_every_face(c) {
+            return None;
+        }
+        self.scan_faces(&[c], bold)[0]
+    }
+
+    /// The face of the fonts made for `c`'s script (see [`script_fonts`])
+    /// that has it, asking for offered families that are not installed.
+    fn script_fallback(&self, c: char, bold: bool, italic: bool) -> Option<fontdb::ID> {
         let weight = if bold {
             fontdb::Weight::BOLD
         } else {
@@ -4095,16 +4463,6 @@ impl FontSystem {
             fontdb::Style::Italic
         } else {
             fontdb::Style::Normal
-        };
-        let covers = |db: &fontdb::Database, id: fontdb::ID| {
-            db.with_face_data(id, |d, i| {
-                ttf_parser::Face::parse(d, i)
-                    .ok()
-                    .filter(has_outlines)
-                    .and_then(|f| f.glyph_index(c).filter(|g| !picture_only(&f, *g)))
-                    .is_some()
-            })
-            .unwrap_or(false)
         };
         for name in script_fonts(c) {
             if !self.has_family(name) {
@@ -4119,26 +4477,131 @@ impl FontSystem {
                 style,
             };
             if let Some(id) = db.query(&q) {
-                if covers(&db, id) {
+                let covers = db
+                    .with_face_data(id, |d, i| {
+                        ttf_parser::Face::parse(d, i)
+                            .ok()
+                            .filter(has_outlines)
+                            .and_then(|f| f.glyph_index(c).filter(|g| !picture_only(&f, *g)))
+                            .is_some()
+                    })
+                    .unwrap_or(false);
+                if covers {
                     return Some(id);
                 }
             }
         }
-        if !searched_in_every_face(c) {
-            return None;
-        }
+        None
+    }
+
+    /// For each of `chars`, a face of any font that has it: upright
+    /// faces of the weight asked for first. All of them in one pass over
+    /// the installed faces, each face read once: a pass for each letter
+    /// read every font on the computer again for each emoji or letter of
+    /// another script no font had, so pasting a chat message with a few
+    /// of them held the window for many seconds on a computer with many
+    /// fonts (#4636).
+    fn scan_faces(&self, chars: &[char], bold: bool) -> Vec<Option<fontdb::ID>> {
+        let mut best: Vec<Option<fontdb::ID>> = vec![None; chars.len()];
+        let mut any: Vec<Option<fontdb::ID>> = vec![None; chars.len()];
         let db = self.db();
-        let mut any = None;
         for f in db.faces() {
-            if !covers(&db, f.id) {
+            if best.iter().all(Option::is_some) {
+                break;
+            }
+            let preferred = f.style == fontdb::Style::Normal && (f.weight.0 >= 600) == bold;
+            db.with_face_data(f.id, |d, i| {
+                let Some(face) = ttf_parser::Face::parse(d, i).ok().filter(has_outlines) else {
+                    return;
+                };
+                for (k, &c) in chars.iter().enumerate() {
+                    if best[k].is_some() || (!preferred && any[k].is_some()) {
+                        continue;
+                    }
+                    if face.glyph_index(c).is_some_and(|g| !picture_only(&face, g)) {
+                        if preferred {
+                            best[k] = Some(f.id);
+                        }
+                        any[k].get_or_insert(f.id);
+                    }
+                }
+            });
+        }
+        best.into_iter().zip(any).map(|(b, a)| b.or(a)).collect()
+    }
+
+    /// The fallback faces of all of `chars` worked out at once and
+    /// remembered (see [`FontSystem::scan_faces`]), before the letters of
+    /// a text are looked up one by one (#4636).
+    fn prefetch_fallbacks(&self, chars: &[char], bold: bool, italic: bool) {
+        let mut need: Vec<char> = Vec::new();
+        for &c in chars {
+            let key = (c, bold, italic);
+            let known = self
+                .fallbacks
+                .lock()
+                .ok()
+                .is_some_and(|m| m.contains_key(&key));
+            if known || need.contains(&c) {
                 continue;
             }
-            if f.style == fontdb::Style::Normal && (f.weight.0 >= 600) == bold {
-                return Some(f.id);
+            let found = self.script_fallback(c, bold, italic);
+            if found.is_some() || !searched_in_every_face(c) {
+                if let Ok(mut m) = self.fallbacks.lock() {
+                    m.insert(key, found);
+                }
+                continue;
             }
-            any.get_or_insert(f.id);
+            need.push(c);
         }
-        any
+        if need.len() < 2 {
+            return;
+        }
+        let found = self.scan_faces(&need, bold);
+        if let Ok(mut m) = self.fallbacks.lock() {
+            if m.len() + need.len() > 20000 {
+                m.clear();
+            }
+            for (c, id) in need.into_iter().zip(found) {
+                m.insert((c, bold, italic), id);
+            }
+        }
+    }
+
+    /// Draw glyph `key.2` of `face` into `sink`: the font's outline is
+    /// read once per face, axis values and glyph and kept in font units,
+    /// so a letter repeated over many texts is not decoded again (#4946).
+    /// The sink scales and places it as when it reads the font itself.
+    fn glyph_outline(
+        &self,
+        face: &ttf_parser::Face,
+        key: GlyphKey,
+        sink: &mut impl ttf_parser::OutlineBuilder,
+    ) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        let shard = &self.raw_glyphs[(h.finish() as usize) % GLYPH_SHARDS];
+        let kept = shard.lock().ok().and_then(|c| c.map.get(&key).cloned());
+        let raw = match kept {
+            Some(raw) => raw,
+            None => {
+                let mut raw = RawGlyph::default();
+                face.outline_glyph(ttf_parser::GlyphId(key.2), &mut raw);
+                let raw = Arc::new(raw);
+                if let Ok(mut c) = shard.lock() {
+                    while c.map.len() >= GLYPHS_KEPT_PER_SHARD {
+                        let Some(old) = c.order.pop_front() else { break };
+                        c.map.remove(&old);
+                    }
+                    if c.map.insert(key, raw.clone()).is_none() {
+                        c.order.push_back(key);
+                    }
+                }
+                raw
+            }
+        };
+        raw.replay(sink);
     }
 
     /// Shape `text` with the face `id` (see [`FontSystem::shape_run`]).
@@ -4162,9 +4625,9 @@ impl FontSystem {
         let Ok(mut face) = ttf_parser::Face::parse(&data, index) else {
             return out;
         };
-        let Some(mut hb) = rustybuzz::Face::from_slice(&data, index) else {
-            return out;
-        };
+        // The shaper's face from the face already parsed, not parsed a
+        // second time (#4946).
+        let mut hb = rustybuzz::Face::from_face(face.clone());
         let target = self
             .face_and_weight(&span.font_family, span.bold, span.italic)
             .map_or(if span.bold { 700 } else { 400 }, |(_, w)| w);
@@ -4175,6 +4638,16 @@ impl FontSystem {
             own_weight,
             own_slant,
         } = set_axes(&mut face, &mut hb, target, span.italic, &span.variations);
+        // The axis values the glyphs are drawn at, for the glyph cache.
+        let axes = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for (tag, v) in &coords {
+                tag.hash(&mut h);
+                v.to_bits().hash(&mut h);
+            }
+            h.finish()
+        };
         let font = tracedraw_core::document::text_outline::GlyphFont {
             data: data.clone(),
             index,
@@ -4362,7 +4835,7 @@ impl FontSystem {
                     x: 0.0,
                     y: baseline,
                 };
-                face.outline_glyph(g, &mut sink);
+                self.glyph_outline(&face, (id, axes, g.0), &mut sink);
                 Arc::new(HyphenGlyph {
                     path: widen.map_or_else(|| sink.path.clone(), |w| w * sink.path.clone()),
                     advance: face.glyph_hor_advance(g).unwrap_or(0) as f64 * scale * width,
@@ -4389,7 +4862,7 @@ impl FontSystem {
                 x: 0.0,
                 y: baseline,
             };
-            face.outline_glyph(gid, &mut sink);
+            self.glyph_outline(&face, (id, axes, gid.0), &mut sink);
             let mut gp = sink.path;
             if synth_italic {
                 gp = Affine::new([1.0, 0.0, 0.2, 1.0, 0.0, 0.0]) * gp;
@@ -4526,6 +4999,44 @@ impl FontSystem {
     /// Full layout of a text object.
     pub fn layout(&self, req: &TextRequest) -> TextLayout {
         self.layout_with(req, false, false)
+    }
+
+    /// [`FontSystem::layout`], shared: the same text asked for again
+    /// (by the caret, the marks of non-printing characters, the outline
+    /// drawn, in the same frame or the frames after) gets the layout
+    /// already made instead of breaking its lines anew (#4172). Any
+    /// change to the text, its formatting, its frame or path, the
+    /// default tab step or the fonts makes a new one.
+    pub fn layout_shared(&self, req: &TextRequest) -> Arc<TextLayout> {
+        self.layout_keyed(req, Self::cache_key(req))
+    }
+
+    /// [`FontSystem::layout_shared`] for a text whose key is worked out.
+    fn layout_keyed(&self, req: &TextRequest, key: TextKey) -> Arc<TextLayout> {
+        /// Texts kept: those edited and drawn around the same time.
+        const KEPT: usize = 16;
+        if let Ok(c) = self.laid.lock() {
+            if let Some((_, hit)) = c.iter().rev().find(|(k, _)| *k == key) {
+                return hit.clone();
+            }
+        }
+        let laid = Arc::new(self.layout(req));
+        if let Ok(mut c) = self.laid.lock() {
+            if !c.iter().any(|(k, _)| *k == key) {
+                c.push_back((key, laid.clone()));
+            }
+            while c.len() > KEPT {
+                c.pop_front();
+            }
+        }
+        laid
+    }
+
+    /// True when [`FontSystem::layout_shared`] keeps `req` laid out.
+    #[cfg(test)]
+    fn is_laid(&self, req: &TextRequest) -> bool {
+        let key = Self::cache_key(req);
+        self.laid.lock().is_ok_and(|c| c.iter().any(|(k, _)| *k == key))
     }
 
     /// The glyphs of a text object as its fonts draw them, placed as
@@ -4876,15 +5387,23 @@ impl FontSystem {
     /// The key of a text's shaped glyphs: what [`FontSystem::cache_key`]
     /// holds but the frame, which only the line breaking uses, and the
     /// font scale of Fit Text to Frame.
-    fn shaping_key(&self, req: &TextRequest, size_scale: f64) -> String {
-        let all = Self::cache_key(&TextRequest {
-            spans: req.spans,
-            frame: None,
-            align: req.align,
-            para: req.para,
-            on_path: None,
-        });
-        format!("{}|{}|{all}", self.generation(), size_scale.to_bits())
+    /// The "only laid out" mark of the spans is left out: a text drawn in
+    /// parts, one per colour, shapes once for all its parts (#4953).
+    fn shaping_key(&self, req: &TextRequest, size_scale: f64) -> TextKey {
+        use std::fmt::Write as _;
+        let all = Self::key_of(
+            &TextRequest {
+                spans: req.spans,
+                frame: None,
+                align: req.align,
+                para: req.para,
+                on_path: None,
+            },
+            false,
+        );
+        let mut w = KeyWriter::new();
+        let _ = write!(w, "{}|{}|{all:x}", self.generation(), size_scale.to_bits());
+        w.finish()
     }
 
     /// The glyphs of a text in paragraphs, shaped, kept for the texts laid
@@ -4904,23 +5423,12 @@ impl FontSystem {
             }
         }
         let shaped = Arc::new(self.shape_paragraphs(req.spans, size_scale, style_of));
-        let glyphs = shaped.glyphs();
-        if glyphs <= SHAPED_GLYPHS {
-            if let Ok(mut c) = self.shaped.lock() {
-                // Few: what is kept is for the texts being worked on now.
-                // Evict one entry at a time until the new one fits, instead
-                // of clearing everything: a full clear made every text
-                // re-shape on the next frame, a full re-shape per keystroke
-                // on drawings with many texts.
-                let mut kept: usize = c.values().map(|s| s.glyphs()).sum();
-                while c.len() >= SHAPED_KEPT || kept + glyphs > SHAPED_GLYPHS {
-                    let Some(k) = c.keys().next().cloned() else { break };
-                    if let Some(old) = c.remove(&k) {
-                        kept = kept.saturating_sub(old.glyphs());
-                    }
-                }
-                c.insert(key, shaped.clone());
-            }
+        // Kept by the bytes their glyphs take, the oldest let go first
+        // (#4944: 64 texts at most were kept, so a page of many short
+        // texts shaped them again on every pass).
+        let bytes = shaped.bytes();
+        if let Ok(mut c) = self.shaped.lock() {
+            c.insert(key, shaped.clone(), bytes);
         }
         shaped
     }
@@ -4948,6 +5456,7 @@ impl FontSystem {
         // tabs included, so lines can report where they start.
         let mut paragraphs: Vec<Vec<Glyph>> = vec![Vec::new()];
         let mut para_starts: Vec<usize> = vec![0];
+        let mut para_spans: Vec<usize> = vec![0];
         let mut char_idx = 0usize;
         // A syllable a span boundary cuts (a vowel sign or the second half
         // of a conjunct in another colour) is shaped whole, in the style
@@ -4965,8 +5474,12 @@ impl FontSystem {
                 if !first {
                     // The newline itself.
                     char_idx += 1;
+                    if let Some(s) = para_spans.last_mut() {
+                        *s = si;
+                    }
                     paragraphs.push(Vec::new());
                     para_starts.push(char_idx);
+                    para_spans.push(si);
                 }
                 first = false;
                 // Tabs are kept as glyph-less markers so the line breaker can
@@ -5067,6 +5580,15 @@ impl FontSystem {
                                 joined.iter().find(|(r, _)| r.contains(&g.char_idx))
                             {
                                 g.span = *sj;
+                                // The run was shaped with this span's
+                                // tracking; the letter takes its own
+                                // span's (#2171).
+                                if let Some(own) = spans.get(*sj) {
+                                    let d = own.tracking_pct - span.tracking_pct;
+                                    if d != 0.0 {
+                                        g.advance += d / 100.0 * span.size_pt * size_scale * PT_MM;
+                                    }
+                                }
                             }
                         }
                     }
@@ -5077,10 +5599,18 @@ impl FontSystem {
                 }
             }
         }
+        // An empty last paragraph is sized by the (empty) span ending
+        // the text, the size set for the line typed on.
+        if paragraphs.last().is_some_and(Vec::is_empty) {
+            if let Some(s) = para_spans.last_mut() {
+                *s = (*s).max(spans.len().saturating_sub(1));
+            }
+        }
         let total_chars = char_idx;
         Shaped {
             paragraphs,
             para_starts,
+            para_spans,
             total_chars,
             metrics,
         }
@@ -5138,10 +5668,16 @@ impl FontSystem {
         let Shaped {
             paragraphs,
             para_starts,
+            para_spans,
             total_chars,
             metrics,
         } = &*shaped;
         let total_chars = *total_chars;
+        // Each paragraph's bullet number (#1443).
+        let bullet_nums = tracedraw_core::bullet_numbers((0..paragraphs.len()).map(|pi| {
+            let (_, ps) = style_of(pi);
+            (ps.bullets, &ps.bullet)
+        }));
 
         // 2. Flow the paragraphs into lines: break them to the room each
         // line has (the column, less indents, drop caps and the objects the
@@ -5233,12 +5769,37 @@ impl FontSystem {
             let m_para = glyphs
                 .first()
                 .map(|g| metrics[g.span])
+                .or_else(|| para_spans.get(pi).and_then(|&s| metrics.get(s)).copied())
                 .unwrap_or_else(|| metrics[0]);
             // The text starts past the bullet's distance from the frame
             // and its indent; the lines after the first hang there too,
             // or go back under the bullet (#1443).
+            // A bullet wider than its indent (a large one, or a number
+            // of several digits) pushes the text on past it with a gap of
+            // a quarter of its size; the indent alone let them overlap
+            // (#4182).
             let bullet = if ps.bullets {
-                ps.bullet.lead() + ps.bullet_indent
+                // An empty paragraph measures its bullet in the first
+                // span's style, as its line does: measured as nothing,
+                // the caret stood over a bullet wider than its indent
+                // (#4887).
+                let fit = glyphs
+                    .first()
+                    .and_then(|g| spans.get(g.span))
+                    .or_else(|| spans.first())
+                    .map_or(0.0, |span| {
+                        let bspan = bullet_span(span, ps);
+                        let label = ps
+                            .bullet
+                            .label(&ps.bullet_char, bullet_nums.get(pi).copied().unwrap_or(1));
+                        let w: f64 = self
+                            .shape_run(&bspan, 0, &label, size_scale, 0, ps, &[])
+                            .iter()
+                            .map(|g| g.advance)
+                            .sum();
+                        w + 0.25 * bspan.size_pt * PT_MM * size_scale
+                    });
+                ps.bullet.lead() + ps.bullet_indent.max(fit)
             } else {
                 0.0
             };
@@ -5315,7 +5876,8 @@ impl FontSystem {
                 metrics,
                 pi,
                 para_start,
-            );
+            )
+            .with_empty(m_para);
             if cap_below.is_some_and(|(_, _, c, _)| c != col) {
                 cap_below = None;
             }
@@ -5544,11 +6106,6 @@ impl FontSystem {
         // room but are not drawn (a text drawn in parts, one per character
         // colour).
         let span_drawn = |span: usize| spans.get(span).is_none_or(|s| !s.layout_only);
-        // Each paragraph's bullet number (#1443).
-        let bullet_nums = tracedraw_core::bullet_numbers((0..paragraphs.len()).map(|pi| {
-            let (_, ps) = style_of(pi);
-            (ps.bullets, &ps.bullet)
-        }));
         let mut path = BezPath::new();
         let mut glyphs_out = GlyphLayout::default();
         let mut glyph_count = 0usize;
@@ -5607,6 +6164,27 @@ impl FontSystem {
         // The kashida of each span's face (#3827), shaped when a line
         // first stretches a join in it; `None` when the face has none.
         let mut tatweels: HashMap<usize, Option<Glyph>> = HashMap::new();
+        // Artistic text has no frame: justified lines spread to its widest
+        // line, every line but the last of the text (all with forced
+        // justification). They were set flush left, as if not justified
+        // (#5062).
+        let artistic_width = if artistic {
+            lines
+                .iter()
+                .map(|l| {
+                    let (_, ps) = style_of(l.para);
+                    let kept = l
+                        .glyphs
+                        .iter()
+                        .rposition(|g| !matches!(g.ch, ' ' | '\u{3000}' | '\n' | '\r' | LINE_BREAK))
+                        .map_or(0, |i| i + 1);
+                    let trimmed = &l.glyphs[..kept];
+                    l.x0 + line_width(trimmed, ps, l.x0, tab_step) - trimmed.last().map_or(0.0, |g| g.spacing)
+                })
+                .fold(0.0, f64::max)
+        } else {
+            0.0
+        };
         for (li, line) in lines.iter().enumerate() {
             let m = line.metrics;
             let (align, ps) = style_of(line.para);
@@ -5702,23 +6280,7 @@ impl FontSystem {
                         &ps.bullet_char,
                         bullet_nums.get(line.para).copied().unwrap_or(1),
                     );
-                    let mut bspan = span.clone();
-                    if let Some(f) = ps.bullet.font.as_ref().filter(|f| !f.is_empty()) {
-                        bspan.font_family = f.clone();
-                    }
-                    if ps.bullet.size_pct.is_finite() && ps.bullet.size_pct > 0.0 {
-                        bspan.size_pt *= (ps.bullet.size_pct / 100.0).clamp(0.01, 100.0);
-                    }
-                    if ps.bullet.baseline_shift.is_finite() {
-                        bspan.baseline_shift_pt += ps.bullet.baseline_shift / PT_MM;
-                    }
-                    // Its own bold and italic (#3682).
-                    if let Some(b) = ps.bullet.bold {
-                        bspan.bold = b;
-                    }
-                    if let Some(i) = ps.bullet.italic {
-                        bspan.italic = i;
-                    }
+                    let bspan = bullet_span(span, ps);
                     let b = self.shape_run(&bspan, 0, &label, size_scale, 0, ps, &[]);
                     let mut bpen = bx;
                     for g in &b {
@@ -5765,8 +6327,15 @@ impl FontSystem {
                 TextAlign::Justify | TextAlign::ForceJustify => {
                     // Forced justification spreads the last line too.
                     // So is a line ended by a line break (Shift+Enter).
-                    let last = (line.last_in_para || glyphs.iter().any(|g| g.ch == LINE_BREAK))
-                        && align == TextAlign::Justify;
+                    // Artistic text: its lines are each a paragraph, and
+                    // only the text's last line is left as it is.
+                    let ends = if artistic {
+                        li + 1 == lines.len()
+                    } else {
+                        line.last_in_para || glyphs.iter().any(|g| g.ch == LINE_BREAK)
+                    };
+                    let last = ends && align == TextAlign::Justify;
+                    let avail = if artistic { artistic_width - x0 } else { avail };
                     // A paragraph running right to left (set so, or by
                     // its first strong letter) ends at the right: its
                     // last line is set from the right edge (#3216).
@@ -6704,6 +7273,28 @@ fn split_markers(piece: &str) -> Vec<(char, &str)> {
     out
 }
 
+/// The span a paragraph's bullet is drawn with: the first character's,
+/// in the bullet's own font, size, shift, bold and italic (#1443, #3682).
+fn bullet_span(span: &TextSpan, ps: &ParagraphStyle) -> TextSpan {
+    let mut bspan = span.clone();
+    if let Some(f) = ps.bullet.font.as_ref().filter(|f| !f.is_empty()) {
+        bspan.font_family = f.clone();
+    }
+    if ps.bullet.size_pct.is_finite() && ps.bullet.size_pct > 0.0 {
+        bspan.size_pt *= (ps.bullet.size_pct / 100.0).clamp(0.01, 100.0);
+    }
+    if ps.bullet.baseline_shift.is_finite() {
+        bspan.baseline_shift_pt += ps.bullet.baseline_shift / PT_MM;
+    }
+    if let Some(b) = ps.bullet.bold {
+        bspan.bold = b;
+    }
+    if let Some(i) = ps.bullet.italic {
+        bspan.italic = i;
+    }
+    bspan
+}
+
 /// A paragraph's glyphs cut into lines after each line break (the break
 /// stays at the end of its line); one line when there is none.
 fn split_at_line_breaks(glyphs: &[Glyph]) -> Vec<Vec<Glyph>> {
@@ -6741,6 +7332,9 @@ struct Breaker<'a> {
     tabs: &'a [TabStop],
     tab_step: f64,
     metrics: &'a [Metrics],
+    /// The size of an empty line (an empty paragraph, or the one after
+    /// a line break ending its paragraph).
+    empty: Metrics,
     pi: usize,
     para_start: usize,
 }
@@ -6783,9 +7377,16 @@ impl<'a> Breaker<'a> {
             tabs,
             tab_step,
             metrics,
+            empty: metrics.first().copied().unwrap_or_default(),
             pi,
             para_start,
         }
+    }
+
+    /// Empty lines take `m` (the paragraph's own size, #4907).
+    fn with_empty(mut self, m: Metrics) -> Self {
+        self.empty = m;
+        self
     }
 
     /// After the line break ending `line`: the paragraph's last word
@@ -6822,7 +7423,7 @@ impl<'a> Breaker<'a> {
             trailing.extend(glyphs.pop());
         }
         trailing.reverse();
-        let fallback = self.metrics.first().copied().unwrap_or_default();
+        let fallback = self.empty;
         Line {
             metrics: line_metrics(&glyphs, self.metrics, fallback),
             glyphs,
@@ -7005,7 +7606,7 @@ fn place_on_path(
         let Some((p, dir)) = baseline.at(mid) else {
             continue;
         };
-        let along = letter_frame(tp.orientation, dir, p, centre);
+        let along = path_letter_frame(tp.orientation, dir, p, centre);
         let place = Affine::translate(p.to_vec2())
             * along
             * flip
@@ -7056,7 +7657,7 @@ fn place_glyph(collect: bool, a: Affine, g: &Glyph, out: &mut GlyphLayout) {
 /// How a letter centred at the point `at` of the path with unit direction
 /// `dir` is turned or sheared there (before the letter's own flip);
 /// `centre` is the middle of the path's box, for radial letters.
-fn letter_frame(
+pub fn path_letter_frame(
     o: PathTextOrientation,
     dir: tracedraw_core::geometry::Vec2,
     at: Point,
@@ -7122,7 +7723,16 @@ impl ttf_parser::OutlineBuilder for OutlineSink {
             .curve_to(self.p(x1, y1), self.p(x2, y2), self.p(x, y));
     }
     fn close(&mut self) {
-        self.path.close_path();
+        // Only an outline begun is closed: a path starting with a close
+        // cannot be measured (#4119).
+        if self
+            .path
+            .elements()
+            .last()
+            .is_some_and(|e| !matches!(e, kurbo::PathEl::ClosePath))
+        {
+            self.path.close_path();
+        }
     }
 }
 
@@ -7859,6 +8469,64 @@ mod tests {
         assert!(line.starts[5] >= line.ends[10] - 1e-6, "{:?}", line);
     }
 
+    /// #4907: an empty line takes the size of its own newline's span,
+    /// not that of the text before it.
+    #[test]
+    fn empty_line_takes_its_own_size() {
+        if !has_fonts() {
+            return;
+        }
+        let sized = |t: &str, pt: f64| TextSpan {
+            size_pt: pt,
+            ..span(t)
+        };
+        let lay = |mid: f64| {
+            fonts().layout(&TextRequest {
+                spans: &[sized("ab\n", 40.0), sized("\n", mid), sized("cd", 40.0)],
+                frame: Some(Size::new(200.0, 200.0)),
+                align: TextAlign::Left,
+                para: &ParagraphStyle::default(),
+                on_path: None,
+            })
+        };
+        let small = lay(8.0);
+        let big = lay(40.0);
+        if small.glyphs == 0 {
+            return;
+        }
+        assert_eq!(small.baselines.len(), 3);
+        let gap = |l: &TextLayout| l.baselines[0].1 - l.baselines[2].1;
+        assert!(
+            gap(&small) < gap(&big) - 5.0,
+            "small empty line {} vs big {}",
+            gap(&small),
+            gap(&big)
+        );
+        // A frame-less (artistic) text too.
+        let art = |mid: f64| {
+            fonts().layout(&TextRequest {
+                spans: &[sized("ab\n", 40.0), sized("\n", mid), sized("cd", 40.0)],
+                frame: None,
+                align: TextAlign::Left,
+                para: &ParagraphStyle::default(),
+                on_path: None,
+            })
+        };
+        assert!(gap(&art(8.0)) < gap(&art(40.0)) - 5.0);
+        // An empty last line takes the empty span ending the text.
+        let last = |pt: f64| {
+            fonts().layout(&TextRequest {
+                spans: &[sized("ab\n", 40.0), sized("", pt)],
+                frame: Some(Size::new(200.0, 200.0)),
+                align: TextAlign::Left,
+                para: &ParagraphStyle::default(),
+                on_path: None,
+            })
+        };
+        let step = |l: &TextLayout| l.baselines[0].1 - l.baselines[1].1;
+        assert!(step(&last(8.0)) < step(&last(40.0)) - 5.0);
+    }
+
     fn span(text: &str) -> TextSpan {
         TextSpan {
             text: text.into(),
@@ -7890,6 +8558,35 @@ mod tests {
 
     fn has_fonts() -> bool {
         !fonts().families().is_empty()
+    }
+
+    /// #4172: the text drawn and the caret's layout of it are laid out
+    /// once: the outline's layout is kept, asked for again it is the
+    /// same one, and any change to the text makes a new one.
+    #[test]
+    fn the_outline_and_the_caret_share_one_layout() {
+        let f = fonts();
+        let para = ParagraphStyle::default();
+        let spans = [span("shared layout 4172")];
+        let req = TextRequest {
+            spans: &spans,
+            frame: Some(tracedraw_core::geometry::Size::new(40.0, 30.0)),
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        f.outline_cached(&req);
+        assert!(f.is_laid(&req), "the outline's layout is kept");
+        let a = f.layout_shared(&req);
+        let b = f.layout_shared(&req);
+        assert!(Arc::ptr_eq(&a, &b), "asked again: the same layout");
+        assert_eq!(a.fitted_chars, f.layout(&req).fitted_chars);
+        let typed = [span("shared layout 41723")];
+        let c = f.layout_shared(&TextRequest {
+            spans: &typed,
+            ..req
+        });
+        assert!(!Arc::ptr_eq(&a, &c), "a letter more: laid out anew");
     }
 
     #[test]
@@ -8153,6 +8850,64 @@ mod tests {
         deep.bullet.no_hanging = true;
         let back = lay(&long, &deep);
         assert!((back.lines[1].edges[0] - 10.0).abs() < 1e-6);
+    }
+
+    /// #4182: a bullet wider than its indent pushes the text past it, so
+    /// the two never overlap whatever the font and size.
+    #[test]
+    fn a_bullet_wider_than_its_indent_pushes_the_text_on() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let mut big = ParagraphStyle {
+            bullets: true,
+            bullet_indent: 1.0,
+            ..Default::default()
+        };
+        big.bullet.numbering = tracedraw_core::Numbering::Arabic;
+        big.bullet.start = 1000;
+        big.bullet.size_pct = 300.0;
+        let layout = f.glyph_layout(&TextRequest {
+            spans: &[span("a")],
+            frame: Some(Size::new(200.0, 200.0)),
+            align: TextAlign::Left,
+            para: &big,
+            on_path: None,
+        });
+        // "1000." then "a": the letter starts past the bullet's last glyph.
+        let n = layout.glyphs.len();
+        let x = |i: usize| layout.glyphs[i].transform.as_coeffs()[4];
+        assert!(n >= 2);
+        assert!(x(n - 1) > x(n - 2) + 1.0, "{} vs {}", x(n - 1), x(n - 2));
+    }
+
+    /// #4887: in an empty bulleted paragraph the caret stands where the
+    /// text will start, past the bullet, as in a paragraph with text.
+    #[test]
+    fn the_caret_of_an_empty_bulleted_paragraph_is_past_its_bullet() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let mut big = ParagraphStyle {
+            bullets: true,
+            bullet_indent: 1.0,
+            ..Default::default()
+        };
+        big.bullet.numbering = tracedraw_core::Numbering::Arabic;
+        big.bullet.start = 1000;
+        big.bullet.size_pct = 300.0;
+        let layout = f.layout(&TextRequest {
+            spans: &[span("a\n")],
+            frame: Some(Size::new(200.0, 200.0)),
+            align: TextAlign::Left,
+            para: &big,
+            on_path: None,
+        });
+        let first = layout.caret(0).expect("caret").0;
+        let empty = layout.caret(2).expect("caret").0;
+        assert!((first - empty).abs() < 1.0, "text at {first}, empty paragraph caret at {empty}");
     }
 
     #[test]
@@ -9214,6 +9969,43 @@ mod tests {
         }
     }
 
+    /// #5062: justified artistic text (no frame) spreads its lines to the
+    /// widest one, all but the text's last line; forced justification
+    /// spreads that one too. They were set flush left.
+    #[test]
+    fn justified_artistic_text_spreads_to_its_widest_line() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let s = span("aa bb cc\naaaa bbbb cccc dddd\nee ff gg hh\nii jj");
+        let para = ParagraphStyle::default();
+        let lay = |align| {
+            f.layout(&TextRequest {
+                spans: std::slice::from_ref(&s),
+                frame: None,
+                align,
+                para: &para,
+                on_path: None,
+            })
+        };
+        let right = |l: &LineBox| l.edges.last().copied().unwrap_or(0.0);
+        let left = |l: &LineBox| l.edges.first().copied().unwrap_or(0.0);
+        let plain = lay(TextAlign::Left);
+        let widest = plain.lines.iter().map(|l| right(l) - left(l)).fold(0.0, f64::max);
+        let full = lay(TextAlign::Justify);
+        assert_eq!(full.lines.len(), 4);
+        for l in &full.lines[..3] {
+            assert!((left(l) - left(&plain.lines[0])).abs() < 1e-6);
+            assert!((right(l) - left(l) - widest).abs() < 0.05, "{} of {widest}", right(l) - left(l));
+        }
+        let last = &full.lines[3];
+        assert!(right(last) - left(last) < widest - 1.0);
+        let forced = lay(TextAlign::ForceJustify);
+        let last = &forced.lines[3];
+        assert!((right(last) - left(last) - widest).abs() < 0.05);
+    }
+
     #[test]
     fn forced_justification_spreads_the_last_line_too() {
         if !has_fonts() {
@@ -9390,6 +10182,40 @@ mod tests {
         assert!(r.x1 < end - 0.5, "{r:?} {end}");
     }
 
+    /// #4192: a text's own box comes from the cached outline box, moved as
+    /// its outline is, and matches the box of the outline itself for
+    /// artistic and paragraph text.
+    #[test]
+    fn a_text_box_is_measured_without_its_outline() {
+        if !has_fonts() {
+            return;
+        }
+        install();
+        for frame in [None, Some(tracedraw_core::geometry::Size::new(30.0, 20.0))] {
+            let s = tracedraw_core::document::Shape::new(
+                tracedraw_core::ShapeId(1),
+                tracedraw_core::ShapeKind::Text {
+                    spans: vec![span("Box 4192 gjq")],
+                    origin: Point::new(10.0, 20.0),
+                    frame,
+                    align: TextAlign::Left,
+                    para: ParagraphStyle::default(),
+                    on_path: None,
+                },
+            );
+            let fast = s.local_bounds();
+            let slow = s.local_path().bounding_box();
+            for (a, b) in [
+                (fast.x0, slow.x0),
+                (fast.y0, slow.y0),
+                (fast.x1, slow.x1),
+                (fast.y1, slow.y1),
+            ] {
+                assert!((a - b).abs() < 1e-9, "{frame:?}: {fast:?} {slow:?}");
+            }
+        }
+    }
+
     #[test]
     fn custom_hyphens_come_before_the_patterns() {
         hyphen::set_custom(vec![("zebracorn".into(), vec![3])]);
@@ -9521,6 +10347,29 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// #4366: a tab ending a line still draws its leader up to the stop,
+    /// as when text follows it.
+    #[test]
+    fn a_tab_at_the_end_of_a_line_draws_its_leader() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let plain = ParagraphStyle {
+            tabs: vec![TabStop::new(80.0, TabKind::Left)],
+            ..ParagraphStyle::default()
+        };
+        let mut dotted = plain.clone();
+        dotted.tabs[0].leader = Some('.');
+        for text in ["Mango\t", "Mango\t\nKiwi\t"] {
+            let count = |p: &ParagraphStyle| {
+                let l = frame_layout(f, &[span(text)], p, 100.0);
+                l.path.elements().len()
+            };
+            assert!(count(&dotted) > count(&plain) + 20, "{text:?}");
+        }
     }
 
     /// Paragraph text with a right and a decimal stop: the prices end at
@@ -10236,6 +11085,116 @@ mod tests {
         FontSystem::from_db(db)
     }
 
+    /// #4192: a drawing of thousands of labels keeps every label's
+    /// outline, and the count of points kept follows what is held.
+    #[test]
+    fn thousands_of_labels_stay_shaped() {
+        let f = system_with(&[SELAWIK]);
+        let family = f.families().first().cloned().expect("family");
+        let labels: Vec<[TextSpan; 1]> = (0..3000)
+            .map(|k| [TextSpan::new(&format!("R{k}"), &family, 8.0)])
+            .collect();
+        static PARA: std::sync::LazyLock<ParagraphStyle> =
+            std::sync::LazyLock::new(ParagraphStyle::default);
+        fn req(spans: &[TextSpan; 1]) -> TextRequest<'_> {
+            TextRequest {
+                spans: spans.as_slice(),
+                frame: None,
+                align: TextAlign::Left,
+                para: &PARA,
+                on_path: None,
+            }
+        }
+        let mut points = 0;
+        for l in &labels {
+            points += f.outline_cached(&req(l)).elements().len().max(1);
+        }
+        let kept: usize = f.cache.iter().map(|c| c.read().expect("cache").outlines.len()).sum();
+        assert_eq!(kept, labels.len());
+        let key = FontSystem::cache_key(&req(&labels[0]));
+        assert!(f.shard(key).read().expect("cache").outlines.contains_key(&key));
+        assert_eq!(f.cached_points.load(Ordering::Relaxed), points);
+    }
+
+    /// #4953: the parts of one text painted in different colours (the
+    /// layout part and each paint part) are shaped once.
+    #[test]
+    fn paint_parts_of_one_text_share_the_shaping() {
+        let f = system_with(&[SELAWIK]);
+        let family = f.families().first().cloned().expect("family");
+        let para = ParagraphStyle::default();
+        let shown = [TextSpan::new("Two colours here", &family, 10.0)];
+        let mut layout = shown.clone();
+        layout[0].layout_only = true;
+        fn mk<'a>(s: &'a [TextSpan], para: &'a ParagraphStyle) -> TextRequest<'a> {
+            TextRequest { spans: s, frame: Some(Size::new(30.0, 40.0)), align: TextAlign::Left, para, on_path: None }
+        }
+        let req = |s| mk(s, &para);
+        let a = f.layout(&req(&shown));
+        assert_eq!(f.shaped.lock().expect("shaped").map.len(), 1);
+        let b = f.layout(&req(&layout));
+        assert_eq!(f.shaped.lock().expect("shaped").map.len(), 1);
+        assert_eq!(a.bounds, b.bounds);
+        assert_eq!(a.fitted_chars, b.fitted_chars);
+    }
+
+    /// #4944: measuring texts for their bounds never pushes a drawn
+    /// outline out of the cache: with the budget full, the boxes are kept
+    /// apart from the outlines.
+    #[test]
+    fn measuring_texts_keeps_the_drawn_outlines() {
+        let f = system_with(&[SELAWIK]);
+        let family = f.families().first().cloned().expect("family");
+        let para = ParagraphStyle::default();
+        let drawn = [TextSpan::new("Drawn", &family, 10.0)];
+        fn mk<'a>(s: &'a [TextSpan], para: &'a ParagraphStyle) -> TextRequest<'a> {
+            TextRequest { spans: s, frame: None, align: TextAlign::Left, para, on_path: None }
+        }
+        let req = |s| mk(s, &para);
+        let kept = f.outline_cached(&req(&drawn));
+        // As if the outlines kept had filled the budget.
+        f.cached_points.store(OUTLINE_POINTS_KEPT, Ordering::Relaxed);
+        let points = OUTLINE_POINTS_KEPT;
+        let measured: Vec<[TextSpan; 1]> =
+            (0..2000).map(|k| [TextSpan::new(&format!("M{k}"), &family, 10.0)]).collect();
+        for m in &measured {
+            assert!(f.bounds_cached(&req(m)).is_some());
+        }
+        assert_eq!(f.cached_points.load(Ordering::Relaxed), points);
+        let measures: usize = f.cache.iter().map(|c| c.read().expect("cache").measures.len()).sum();
+        assert_eq!(measures, measured.len());
+        let key = FontSystem::cache_key(&req(&drawn));
+        let again = f.shard(key).read().expect("cache").outlines.get(&key).map(|e| e.0.clone());
+        assert!(again.is_some_and(|p| Arc::ptr_eq(&p, &kept)));
+    }
+
+    /// #4946: glyph outlines read once from the font give the same text
+    /// as outlines read afresh.
+    #[test]
+    fn kept_glyph_outlines_draw_the_same_text() {
+        let f = system_with(&[SELAWIK]);
+        let family = f.families().first().cloned().expect("family");
+        let para = ParagraphStyle::default();
+        let spans = [TextSpan::new("abc abc ABC 123", &family, 12.0)];
+        let req = TextRequest {
+            spans: &spans,
+            frame: None,
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        let first = f.layout(&req).path.clone();
+        let held: usize = f.raw_glyphs.iter().map(|s| s.lock().expect("glyphs").map.len()).sum();
+        // a, b, c, A, B, C, 1, 2, 3, and at most the space and the
+        // hyphen kept for breaking words.
+        assert!((9..=11).contains(&held), "{held}");
+        f.fonts_changed();
+        assert!(f.raw_glyphs.iter().all(|s| s.lock().expect("glyphs").map.is_empty()));
+        let spans2 = [TextSpan::new("abc abc ABC 123", &family, 12.0)];
+        let fresh = f.layout(&TextRequest { spans: &spans2, ..req }).path.clone();
+        assert_eq!(first.elements(), fresh.elements());
+    }
+
     /// The bounding box of each subpath of `path`, in order.
     fn subpath_boxes(path: &BezPath) -> Vec<Rect> {
         let mut out = Vec::new();
@@ -10394,6 +11353,32 @@ mod tests {
         // Two spans alike but for all caps are shaped apart.
         let plain = TextSpan::new("ab", "Selawik", 30.0);
         assert!(!shapes_alike(&plain, &caps));
+    }
+
+    /// #2171: a letter given tracking of its own (the letter spacing keys
+    /// at the caret) is shaped with its neighbours, so it keeps the
+    /// kerning with the letter before it and stays in place; only the
+    /// letters after it move, by the tracking.
+    #[test]
+    fn a_letter_with_its_own_tracking_keeps_its_kerning() {
+        let f = system_with(&[SELAWIK]);
+        let whole = f.outline(&[TextSpan::new("WAVAVAW", "Selawik", 30.0)]);
+        let mut v = TextSpan::new("V", "Selawik", 30.0);
+        v.tracking_pct = 10.0;
+        let split = f.outline(&[
+            TextSpan::new("WA", "Selawik", 30.0),
+            v,
+            TextSpan::new("AVAW", "Selawik", 30.0),
+        ]);
+        let (a, b) = (&whole.lines[0].edges, &split.lines[0].edges);
+        assert_eq!(a.len(), b.len());
+        for i in 0..3 {
+            assert!((a[i] - b[i]).abs() < 1e-9, "edge {i}: {a:?} {b:?}");
+        }
+        let shift = 10.0 / 100.0 * 30.0 * PT_MM;
+        for i in 3..a.len() {
+            assert!((b[i] - a[i] - shift).abs() < 1e-6, "edge {i}: {a:?} {b:?}");
+        }
     }
 
     /// Enclosed characters (#1209) in a font without enclosed forms: a

@@ -38,6 +38,50 @@ pub fn page_preview(bytes: &[u8], container: &Container) -> Option<crate::spot::
     None
 }
 
+/// Whether the package's preview of the second page is a spread, twice
+/// as wide as the first page's at the same height: the program that
+/// wrote it draws a book on facing pages so, its first page alone. It
+/// tells facing pages in files whose `mcfg` flag is not known (version
+/// 20, #5057: page 1 previewed 128 x 180, page 2 256 x 180).
+pub fn previews_show_spreads(bytes: &[u8], container: &Container) -> bool {
+    if container.kind == ContainerKind::Riff {
+        return false;
+    }
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return false;
+    };
+    let mut size = |name: &str| -> Option<(u32, u32)> {
+        let f = archive.by_name(name).ok()?;
+        let mut head = [0u8; 24];
+        f.take(24).read_exact(&mut head).ok()?;
+        png_size(&head)
+    };
+    match (size("previews/page1.png"), size("previews/page2.png")) {
+        (Some((w1, h1)), Some((w2, h2))) => spread_of(w1, h1, w2, h2),
+        _ => false,
+    }
+}
+
+/// Width and height from the start of a PNG file (its `IHDR`).
+fn png_size(head: &[u8; 24]) -> Option<(u32, u32)> {
+    if &head[..8] != b"\x89PNG\r\n\x1a\n" || &head[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(head[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(head[20..24].try_into().ok()?);
+    Some((w, h))
+}
+
+/// A second page's preview `w2` x `h2` is the spread of two pages
+/// previewed `w1` x `h1` each.
+fn spread_of(w1: u32, h1: u32, w2: u32, h2: u32) -> bool {
+    if w1 < 8 || h1 < 8 || h1.abs_diff(h2) > 2 {
+        return false;
+    }
+    let ratio = w2 as f64 / w1 as f64;
+    (1.9..=2.1).contains(&ratio)
+}
+
 /// The document's primary colour mode, from the `ColorModel` of the
 /// `color/color.xml` member of a ZIP file (`Rgb` or `Cmyk`): what an
 /// RGB document saved its drawing as (#3425). `None` for RIFF files and
@@ -275,14 +319,69 @@ pub fn parse_palette_xml(xml: &str) -> Vec<(String, Color)> {
                 q: *q,
             },
             ("REGISTRATION", _) => Color::Registration,
-            _ => {
-                log::warn!("document palette colour {name:?} in {cs:?} skipped");
-                continue;
-            }
+            // A colour of a named library or ink (#4229): `cs` is then the
+            // ink's name ("PANTONE 443 C") or a written value
+            // ("C:61 M:0 Y:51 K:0", "R:255 G:0 B:0"). The written value
+            // gives the colour; otherwise four tints are CMYK and three RGB.
+            _ => match spec_color(&cs)
+                .or_else(|| spec_color(&name.to_ascii_uppercase()))
+                .or(match tints.as_slice() {
+                    [c, m, y, k] => Some(Color::Cmyk {
+                        c: *c,
+                        m: *m,
+                        y: *y,
+                        k: *k,
+                    }),
+                    [r, g, b] => Some(Color::Rgb {
+                        r: *r,
+                        g: *g,
+                        b: *b,
+                    }),
+                    // A single value is the ink's tint, not its colour.
+                    _ => None,
+                }) {
+                Some(c) => c,
+                None => {
+                    log::warn!("document palette colour {name:?} in {cs:?} skipped");
+                    continue;
+                }
+            },
         };
         out.push((name, color));
     }
     out
+}
+
+/// A colour written out as its values, `C:61 M:0 Y:51 K:0` (percent) or
+/// `R:255 G:0 B:0` (0 to 255), upper case; `None` for anything else.
+fn spec_color(spec: &str) -> Option<Color> {
+    let mut vals = std::collections::BTreeMap::new();
+    for part in spec.split(|c: char| c.is_whitespace() || c == ',') {
+        let Some((k, v)) = part.split_once(':') else {
+            continue;
+        };
+        let v = v.trim().parse::<f32>().ok().filter(|v| v.is_finite())?;
+        let k = k.trim();
+        if k.len() != 1 {
+            return None;
+        }
+        vals.insert(k.chars().next()?, v);
+    }
+    let get = |k: char, full: f32| vals.get(&k).map(|v| (v / full).clamp(0.0, 1.0));
+    match vals.len() {
+        4 => Some(Color::Cmyk {
+            c: get('C', 100.0)?,
+            m: get('M', 100.0)?,
+            y: get('Y', 100.0)?,
+            k: get('K', 100.0)?,
+        }),
+        3 => Some(Color::Rgb {
+            r: get('R', 255.0)?,
+            g: get('G', 255.0)?,
+            b: get('B', 255.0)?,
+        }),
+        _ => None,
+    }
 }
 
 /// The document information a ZIP file keeps in the XMP packet of
@@ -523,6 +622,52 @@ mod tests {
     }
 
     #[test]
+    fn document_palette_reads_library_and_written_colours() {
+        let xml = r#"<color name="PANTONE 443 C" cs="PANTONE 443 C" tints="0.1,0.2,0.3,0.4"/>
+<color name="C:61 M:0 Y:51 K:0" cs="C:61 M:0 Y:51 K:0" tints=""/>
+<color name="R:255 G:0 B:0" cs="R:255 G:0 B:0"/>
+<color name="Ink" cs="Spot Ink" tints="0.5,0.25,1"/>
+<color name="Odd" cs="Something" tints="0.5,0.5"/>"#;
+        let p = parse_palette_xml(xml);
+        assert_eq!(p.len(), 4);
+        assert_eq!(p[0].0, "PANTONE 443 C");
+        assert_eq!(
+            p[0].1,
+            Color::Cmyk {
+                c: 0.1,
+                m: 0.2,
+                y: 0.3,
+                k: 0.4
+            }
+        );
+        assert_eq!(
+            p[1].1,
+            Color::Cmyk {
+                c: 0.61,
+                m: 0.0,
+                y: 0.51,
+                k: 0.0
+            }
+        );
+        assert_eq!(
+            p[2].1,
+            Color::Rgb {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0
+            }
+        );
+        assert_eq!(
+            p[3].1,
+            Color::Rgb {
+                r: 0.5,
+                g: 0.25,
+                b: 1.0
+            }
+        );
+    }
+
+    #[test]
     fn broken_palette_xml_yields_what_it_can() {
         assert!(parse_palette_xml("").is_empty());
         assert!(parse_palette_xml("<color cs=\"CMYK\" tints=\"a,b,c,d\"").is_empty());
@@ -600,6 +745,41 @@ mod tests {
             .0
             .cmyk_profile
             .is_none());
+    }
+
+    /// #5057: a version 20 book on facing pages has no known flag; its
+    /// package previews the second page as a spread, twice as wide as
+    /// the first page alone at the same height.
+    #[test]
+    fn previews_of_a_spread_tell_facing_pages() {
+        let png = |w: u32, h: u32| {
+            let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&[8, 6, 0, 0, 0]);
+            b
+        };
+        let spreads = |members: &[(&str, Vec<u8>)]| {
+            let bytes = zip_file(members);
+            let c = detect(&bytes).expect("container");
+            previews_show_spreads(&bytes, &c)
+        };
+        assert!(spreads(&[
+            ("previews/page1.png", png(128, 180)),
+            ("previews/page2.png", png(256, 180)),
+        ]));
+        // Pages previewed alone, a single page, and no previews.
+        assert!(!spreads(&[
+            ("previews/page1.png", png(128, 180)),
+            ("previews/page2.png", png(128, 180)),
+        ]));
+        assert!(!spreads(&[("previews/page1.png", png(128, 180))]));
+        assert!(!spreads(&[]));
+        // A wide second page of another height is a page of its own size.
+        assert!(!spreads(&[
+            ("previews/page1.png", png(128, 180)),
+            ("previews/page2.png", png(256, 90)),
+        ]));
     }
 
     #[test]

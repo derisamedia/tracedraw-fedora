@@ -5,6 +5,7 @@
 //! the one being edited from the Properties docker's FX section. The
 //! Tone Curve filter shows its curves instead of sliders.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::fx::{new_effect, ParamKind, ParamSpec};
 use crate::i18n::tr;
@@ -350,6 +351,75 @@ fn channel_color(ch: &str) -> Color32 {
     }
 }
 
+/// The Tone Curve's curve where there is no dialog round it (the image
+/// editor's Effects panel and a Tone Curve adjustment layer, #4451): the
+/// channel list, the curve with its nodes (click to add, drag to move,
+/// drag off to remove) over `hist`, and Reset Active Channel. True when
+/// the curve changed.
+pub(crate) fn tone_curve_compact(
+    ui: &mut Ui,
+    salt: &str,
+    params: &mut std::collections::BTreeMap<String, f64>,
+    hist: Option<&[u32; 256]>,
+) -> bool {
+    use crate::fx::adjust::{curve_from, curve_into, curve_style, set_curve_style};
+    let ch_id = egui::Id::new(("tone_curve_compact_channel", salt));
+    let mut idx = ui.data(|d| d.get_temp::<usize>(ch_id)).unwrap_or(0).min(3);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(tr("fxp.channel"));
+        crate::ui::keynav::ComboBox::from_id_salt(("tone_curve_compact", salt))
+            .selected_text(tr(CURVE_CHANNELS[idx].1))
+            .width(110.0)
+            .show_ui(ui, |ui| {
+                for (i, (_, key)) in CURVE_CHANNELS.iter().enumerate() {
+                    ui.selectable_value(&mut idx, i, tr(key));
+                }
+            })
+            .response
+            .rich_tip(crate::ui::tips::pair(
+                "fxp.channel",
+                "dialog.curve_channel_desc",
+            ));
+    });
+    ui.data_mut(|d| d.insert_temp(ch_id, idx));
+    let (ch, _) = CURVE_CHANNELS[idx];
+    // Freehand and gamma curves are edited in the full dialog; here the
+    // curve's nodes (a smooth curve, or straight lines kept as they are).
+    let style = curve_style(params, ch).min(1);
+    let others: Vec<(crate::bitmap_modes::ToneCurve, Color32)> = CURVE_CHANNELS
+        .iter()
+        .filter(|(c, _)| *c != ch)
+        .map(|(c, _)| (curve_from(params, c), channel_color(c).gamma_multiply(0.4)))
+        .collect();
+    let others_ref: Vec<(&crate::bitmap_modes::ToneCurve, Color32)> =
+        others.iter().map(|(c, col)| (c, *col)).collect();
+    let mut c = curve_from(params, ch);
+    let size = ui.available_width().clamp(120.0, 220.0);
+    if crate::ui::curve_edit::curve_editor(
+        ui,
+        egui::Id::new(("tone_curve_compact_curve", salt, ch)),
+        &mut c,
+        size,
+        channel_color(ch),
+        &others_ref,
+        hist,
+    ) {
+        curve_into(params, ch, &c);
+        set_curve_style(params, ch, style);
+        changed = true;
+    }
+    if ui
+        .ibutton("dialog.reset_active_channel")
+        .rich_tip(crate::ui::tips::keyed("dialog.reset_active_channel"))
+        .clicked()
+    {
+        params.retain(|k, _| !(k.starts_with(ch) && channel_key_of(k, ch)));
+        changed = true;
+    }
+    changed
+}
+
 /// The Tone Curve dialog's controls: channel and style lists, the curve
 /// (drawn as its style edits), the eyedropper that adds nodes, Smooth,
 /// Invert, Reset Active Channel, Reset, Auto Balance Tone and Display
@@ -510,7 +580,7 @@ fn tone_curve_part(
                 };
             }
             if ui
-                .add_enabled(style == 2, egui::Button::new(tr("dialog.smooth")))
+                .add_enabled(style == 2, crate::ui::btn_icons::Ib::new("dialog.smooth"))
                 .rich_tip(crate::ui::tips::keyed("dialog.smooth"))
                 .rich_disabled_tip(crate::ui::tips::keyed("dialog.smooth"))
                 .clicked()
@@ -527,7 +597,7 @@ fn tone_curve_part(
                 set_curve_style(params, ch, 2);
             }
             if ui
-                .add_enabled(style != 3, egui::Button::new(tr("dialog.invert")))
+                .add_enabled(style != 3, crate::ui::btn_icons::Ib::new("dialog.invert"))
                 .rich_tip(crate::ui::tips::keyed("dialog.invert"))
                 .rich_disabled_tip(crate::ui::tips::keyed("dialog.invert"))
                 .clicked()
@@ -545,14 +615,14 @@ fn tone_curve_part(
                 set_curve_style(params, ch, style);
             }
             if ui
-                .button(tr("dialog.reset_active_channel"))
+                .ibutton("dialog.reset_active_channel")
                 .rich_tip(crate::ui::tips::keyed("dialog.reset_active_channel"))
                 .clicked()
             {
                 params.retain(|k, _| !(k.starts_with(ch) && channel_key_of(k, ch)));
             }
             if ui
-                .button(tr("dialog.reset"))
+                .ibutton("dialog.reset")
                 .rich_tip(crate::ui::tips::keyed("dialog.reset"))
                 .clicked()
             {
@@ -561,7 +631,7 @@ fn tone_curve_part(
             if ui
                 .add_enabled(
                     image.is_some(),
-                    egui::Button::new(tr("dialog.auto_balance_tone")),
+                    crate::ui::btn_icons::Ib::new("dialog.auto_balance_tone"),
                 )
                 .rich_tip(tr("dialog.auto_balance_tone_tip"))
                 .clicked()
@@ -585,7 +655,7 @@ fn tone_curve_part(
             // Presets: the curves of every channel in a JSON file.
             ui.horizontal(|ui| {
                 if ui
-                    .button(tr("dialog.load"))
+                    .ibutton("dialog.load")
                     .rich_tip(crate::ui::tips::pair(
                         "dialog.load",
                         "dialog.curve_load_desc",
@@ -597,7 +667,7 @@ fn tone_curve_part(
                         .pick_into(PRESET_PICK);
                 }
                 if ui
-                    .button(tr("dialog.save"))
+                    .ibutton("dialog.save")
                     .rich_tip(crate::ui::tips::pair(
                         "dialog.save",
                         "dialog.curve_save_desc",
@@ -832,7 +902,7 @@ fn levels_part(
         if ui
             .add_enabled(
                 image.is_some(),
-                egui::Button::new(tr("dialog.lab_auto_adjust")),
+                crate::ui::btn_icons::Ib::new("dialog.lab_auto_adjust"),
             )
             .rich_tip(crate::ui::tips::pair(
                 "dialog.lab_auto_adjust",
@@ -897,6 +967,12 @@ pub fn effect_dialog(app: &mut App, ctx: &Context, st: &mut EffectState, close: 
         crate::ui::lab_dialog::lab_dialog(app, ctx, st, close);
         return;
     }
+    // Settings in the Effects panel (#4253): the docker takes the effect
+    // and the dialog closes, leaving the drawing in view.
+    if crate::ui::fx_panel::take_over(app, st) {
+        *close = true;
+        return;
+    }
     if spec.id == "tone_curve" {
         if let Some(path) = crate::files::take_picked(PRESET_PICK) {
             match crate::files::read_to_string(&path)
@@ -910,16 +986,26 @@ pub fn effect_dialog(app: &mut App, ctx: &Context, st: &mut EffectState, close: 
     }
     let title = tr(&format!("fx.{}", spec.id));
     let mut ok = false;
-    if app.settings.fx_settings_only {
+    // Gaussian Blur has one value: its settings alone in a compact
+    // window, the blur seen on the drawing, with no large preview panes
+    // covering it (#4091).
+    // Its Values only box unticked brings the panes back (#4484).
+    let compact = compact_effect(spec.id) && !app.settings.fx_blur_previews;
+    if app.settings.fx_settings_only || compact {
         // The settings alone in a small window: the effect is seen on the
         // drawing (#2799), which the wheel zooms meanwhile.
         st.pick = None;
+        let (size, min, body_min) = if compact {
+            (COMPACT_SIZE, COMPACT_MIN, 120.0)
+        } else {
+            (SETTINGS_ONLY_SIZE, SETTINGS_ONLY_MIN, 200.0)
+        };
         crate::ui::dialogs::window(ctx, title)
-            .id_salt("fx_settings_only")
-            .resizable(SETTINGS_ONLY_SIZE, SETTINGS_ONLY_MIN)
+            .id_salt(if compact { "fx_compact" } else { "fx_settings_only" })
+            .resizable(size, min)
             .show(ctx, |ui| {
                 let total = ui.available_rect_before_wrap();
-                let body_h = (total.height() - BOTTOM_H).max(200.0);
+                let body_h = (total.height() - BOTTOM_H).max(body_min);
                 let r = Rect::from_min_size(total.min, Vec2::new(total.width(), body_h));
                 let mut col = ui.new_child(
                     egui::UiBuilder::new()
@@ -994,6 +1080,16 @@ pub fn effect_dialog(app: &mut App, ctx: &Context, st: &mut EffectState, close: 
 /// The settings-only window's first size and its smallest.
 pub const SETTINGS_ONLY_SIZE: Vec2 = Vec2::new(380.0, 600.0);
 pub const SETTINGS_ONLY_MIN: Vec2 = Vec2::new(320.0, 380.0);
+
+/// The compact window of an effect with a single value (#4091): its first
+/// size and its smallest.
+pub const COMPACT_SIZE: Vec2 = Vec2::new(360.0, 330.0);
+pub const COMPACT_MIN: Vec2 = Vec2::new(300.0, 260.0);
+
+/// Effects whose dialog opens as the compact settings window (#4091).
+pub fn compact_effect(id: &str) -> bool {
+    id == "gaussian_blur"
+}
 
 /// After the dialog's frame: OK keeps the effect, a close takes the
 /// preview back, otherwise the drawing shows the values.
@@ -1099,7 +1195,7 @@ fn effect_settings(
 
 /// The effect's presets (#1129): a list that puts a saved preset's
 /// settings in the dialog, the name for a new one, Save and Delete.
-fn presets_row(ui: &mut Ui, app: &mut App, st: &mut EffectState) {
+pub(crate) fn presets_row(ui: &mut Ui, app: &mut App, st: &mut EffectState) {
     let presets: Vec<(usize, FxPreset)> = presets_of(&app.settings.fx_presets, &st.effect.id)
         .into_iter()
         .map(|(i, p)| (i, p.clone()))
@@ -1152,7 +1248,7 @@ fn presets_row(ui: &mut Ui, app: &mut App, st: &mut EffectState) {
         )
         .rich_tip(tr("dialog.fx_preset_name"));
         if ui
-            .button(tr("dialog.fx_preset_save"))
+            .ibutton("dialog.fx_preset_save")
             .rich_tip(crate::ui::tips::pair(
                 "dialog.fx_preset_save",
                 "dialog.fx_preset_save_desc",
@@ -1184,7 +1280,7 @@ fn presets_row(ui: &mut Ui, app: &mut App, st: &mut EffectState) {
 fn original_row(ui: &mut Ui, app: &mut App, st: &mut EffectState) {
     ui.horizontal(|ui| {
         let held = ui
-            .add_enabled(st.preview, egui::Button::new(tr("dialog.fx_show_original")))
+            .add_enabled(st.preview, crate::ui::btn_icons::Ib::new("dialog.fx_show_original"))
             .rich_tip(crate::ui::tips::pair(
                 "dialog.fx_show_original",
                 "dialog.fx_show_original_desc",
@@ -1194,7 +1290,12 @@ fn original_row(ui: &mut Ui, app: &mut App, st: &mut EffectState) {
                 "dialog.fx_show_original_desc",
             ));
         st.show_original = st.preview && held.is_pointer_button_down_on();
-        let mut only = app.settings.fx_settings_only;
+        // Gaussian Blur's small window counts as Values only, and its box
+        // turns the small window on and off for it alone (#4484): ticked
+        // while the window was small, unticking it did nothing.
+        let blur = compact_effect(&st.effect.id);
+        let mut only =
+            app.settings.fx_settings_only || (blur && !app.settings.fx_blur_previews);
         if ui
             .checkbox(&mut only, tr("dialog.fx_settings_only"))
             .rich_tip(crate::ui::tips::pair(
@@ -1203,12 +1304,32 @@ fn original_row(ui: &mut Ui, app: &mut App, st: &mut EffectState) {
             ))
             .changed()
         {
-            app.settings.fx_settings_only = only;
+            if blur {
+                app.settings.fx_blur_previews = !only;
+                if !only {
+                    app.settings.fx_settings_only = false;
+                }
+            } else {
+                app.settings.fx_settings_only = only;
+            }
             // The drawing is where the effect is seen now.
             if only {
                 st.preview = true;
             }
             app.settings.save();
+        }
+        // The settings beside the drawing in the Effects docker instead
+        // (#4253): the next frame moves them there.
+        if crate::ui::fx_panel::fits(&st.effect.id) {
+            let mut panel = app.settings.fx_in_panel;
+            if ui
+                .checkbox(&mut panel, tr("dialog.fx_in_panel"))
+                .rich_tip(crate::ui::tips::keyed("dialog.fx_in_panel"))
+                .changed()
+            {
+                app.settings.fx_in_panel = panel;
+                app.settings.save();
+            }
         }
     });
 }
@@ -1264,7 +1385,12 @@ pub fn choose_effect(app: &mut App, id: &str) {
 /// show/hide, edit, move up and down and delete, and Add effect.
 pub fn fx_section(app: &mut App, ui: &mut Ui, id: ShapeId) {
     let effects = app.bitmap_effects(id);
-    if effects.is_empty() {
+    // Live effects listed above it count as effects too (#4231).
+    let live = app
+        .doc()
+        .find_shape(id)
+        .is_some_and(|s| !s.effect_stack().is_empty());
+    if effects.is_empty() && !live {
         ui.label(
             egui::RichText::new(tr("docker.no_effects"))
                 .color(crate::theme::Tokens::text_dim())
@@ -1274,11 +1400,12 @@ pub fn fx_section(app: &mut App, ui: &mut Ui, id: ShapeId) {
     let n = effects.len();
     for (i, e) in effects.iter().enumerate() {
         ui.horizontal(|ui| {
-            let mut vis = e.visible;
-            if ui
-                .checkbox(&mut vis, "")
+            // An eye, as the stack's effects above and the objects in
+            // the Objects docker (#4231).
+            let vis = !e.visible;
+            if crate::ui::effects_docker::eye_button(ui, e.visible)
                 .rich_tip(tr("docker.show_hide_effect"))
-                .changed()
+                .clicked()
             {
                 app.edit_bitmap_effects(id, "Show or Hide Effect", move |l| {
                     if let Some(x) = l.get_mut(i) {
@@ -1332,7 +1459,7 @@ pub fn fx_section(app: &mut App, ui: &mut Ui, id: ShapeId) {
         });
     }
     let resp = ui
-        .button(tr("docker.add_effect"))
+        .ibutton("docker.add_effect")
         .rich_tip(crate::ui::tips::keyed("docker.add_effect"));
     egui::Popup::menu(&resp)
         .id(egui::Id::new("fx_add_menu"))

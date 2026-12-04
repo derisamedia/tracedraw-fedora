@@ -574,6 +574,7 @@ pub fn create(app: &mut App, st: &NewDocState) {
     });
     doc.cmyk_profile = cmyk_profile_file(&st.settings.cmyk_profile, &found);
     app.settings.document_defaults.apply(&mut doc);
+    crate::styles::start_with_library(&mut doc, &app.settings.object_style_library);
     // The name shown was the next Untitled-N: use it up.
     app.untitled_counter += 1;
     app.open_document(doc, None);
@@ -607,7 +608,7 @@ fn preset_row(ui: &mut Ui, st: &mut NewDocState, rect: egui::Rect, menu_at: egui
         }
         ui.add_enabled(
             false,
-            egui::Button::selectable(st.settings.preset == CUSTOM, tr("newdoc.preset_custom")),
+            crate::ui::btn_icons::Ib::selectable(st.settings.preset == CUSTOM, "newdoc.preset_custom"),
         );
     });
     if let Some(name) = chosen {

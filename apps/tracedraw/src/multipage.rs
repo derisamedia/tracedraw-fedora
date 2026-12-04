@@ -268,7 +268,13 @@ impl App {
     /// page's own box without facing pages); `None` when the page is not
     /// shown.
     pub fn shown_spread_rect(&self, page: PageId) -> Option<Rect> {
-        let shown = self.shown_pages();
+        self.spread_rect_in(&self.shown_pages(), page)
+    }
+
+    /// [`App::shown_spread_rect`] in `shown`, the pages [`App::shown_pages`]
+    /// gave: made once for all the pages a frame draws, not again for
+    /// each (#4772).
+    pub fn spread_rect_in(&self, shown: &[(PageId, Rect)], page: PageId) -> Option<Rect> {
         let doc = self.doc();
         let index = doc.pages.iter().position(|p| p.id == page)?;
         let spread = doc.spread_at(index);
@@ -278,7 +284,8 @@ impl App {
             .collect();
         bounds(
             &shown
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|(id, _)| ids.contains(id) || *id == page)
                 .collect::<Vec<_>>(),
         )
@@ -416,12 +423,51 @@ impl App {
         self.fit_pending = true;
     }
 
+    /// The page at `index` made current: the layer picked in the Objects
+    /// panel stays picked when it is a master or range layer showing on
+    /// that page too, so what is drawn there still goes into it; a page's
+    /// own layer is let go (#4450: a click on another page of a range
+    /// layer's range sent new objects to that page's top layer).
+    fn keep_picked_master_layer(&mut self, index: usize) {
+        let keep = self.picked_layer.filter(|id| {
+            self.doc()
+                .master
+                .iter()
+                .any(|l| l.id == *id && self.doc().layer_shows_on(l, index))
+        });
+        self.picked_layer = keep;
+        self.selected_layers = keep.into_iter().collect();
+    }
+
     /// Make `page` the current page and keep every page where it is on
     /// screen: the view moves by the page's place in the grid.
+    /// The pictures already drawn change places when another shown page
+    /// becomes current: the current page's goes to it as a page beside,
+    /// and the new current page's own picture becomes the canvas's, each
+    /// shown where it was until its next render. Before, the canvas
+    /// showed the old page's picture over the new page for a moment and
+    /// the old page stayed blank until drawn, so a click on the facing
+    /// page made both flicker (#4527).
+    fn swap_page_pictures(&mut self, old: PageId, new: PageId) {
+        if old == new {
+            return;
+        }
+        let mut rasters = self.page_rasters.borrow_mut();
+        let mut main = self.raster.borrow_mut();
+        let mut incoming = rasters.remove(&new).unwrap_or_default();
+        incoming.follows_zoom = false;
+        let outgoing = std::mem::replace(&mut *main, incoming);
+        rasters.insert(old, outgoing);
+    }
+
     pub fn multipage_activate(&mut self, page: PageId) {
         if page == self.page {
             return;
         }
+        let Some(index) = self.doc().pages.iter().position(|p| p.id == page) else {
+            return;
+        };
+        let restricted = self.prepare_range_page_change(index);
         let Some(r) = self
             .shown_pages()
             .into_iter()
@@ -434,6 +480,7 @@ impl App {
             if self.multipage && self.doc().pages.iter().any(|p| p.id == page) {
                 let before = self.page;
                 self.page = page;
+                self.swap_page_pictures(before, page);
                 match self.shown_pages().into_iter().find(|(id, _)| *id == before) {
                     Some((_, old)) => {
                         let z = self.view.zoom;
@@ -443,19 +490,36 @@ impl App {
                 }
                 self.selection.clear();
                 self.focus.clear();
-                self.picked_layer = None;
-                self.selected_layers.clear();
+                self.keep_picked_master_layer(index);
+            }
+            if restricted {
+                self.sync_layer_ranges(None);
             }
             return;
         };
         self.view.origin = self
             .view
             .to_screen(tracedraw_core::geometry::Point::new(r.x0, r.y0));
+        let before = self.page;
         self.page = page;
+        self.swap_page_pictures(before, page);
         self.selection.clear();
         self.focus.clear();
-        self.picked_layer = None;
-        self.selected_layers.clear();
+        self.keep_picked_master_layer(index);
+        if restricted {
+            self.sync_layer_ranges(None);
+        }
+    }
+
+    /// A line, curve or measure being drawn click by click (or a drag
+    /// under way): a press goes on with it on the current page, also over
+    /// the facing page, and never makes another page current, which
+    /// dropped the line and started again where the click was (#4527).
+    pub fn drawing_under_way(&self) -> bool {
+        self.curve.as_ref().is_some_and(|c| !c.nodes.is_empty())
+            || self.three_point_base.is_some()
+            || !self.dimension_points.is_empty()
+            || !matches!(self.drag, crate::app::Drag::None)
     }
 
     /// In the Multipage View and a spread of facing pages, a press on
@@ -466,7 +530,7 @@ impl App {
     /// current page where only an object of another page of the spread
     /// lies makes that page current.
     pub fn multipage_press(&mut self, s: Pos2) -> bool {
-        if !self.shows_other_pages() {
+        if !self.shows_other_pages() || self.drawing_under_way() {
             return false;
         }
         let p = self.view.to_page(s);
@@ -1003,12 +1067,15 @@ pub fn draw_other_pages(
     let mut rasters = app.page_rasters.borrow_mut();
     rasters.retain(|id, _| doc.pages.iter().any(|p| p.id == *id));
     let mut rendered = rendered;
+    // Where the pages are, made once for the frame, not for each page
+    // (#4772).
+    let shown = if facing { app.shown_pages() } else { Vec::new() };
     for (index, id, _, paper) in placed.iter().copied() {
         if id != app.page {
             // The part of the desktop the page's objects show on: the
             // page, or its spread.
             let area = if facing {
-                app.shown_spread_rect(id)
+                app.spread_rect_in(&shown, id)
                     .map(|r| {
                         let r = app.view.rect_to_screen(r);
                         ERect::from_min_max(r.min.round(), r.max.round())
@@ -1096,21 +1163,26 @@ pub fn draw_other_pages(
                 }
             }
             if app.show_page_border {
-                painter.rect_stroke(
-                    paper,
-                    0.0,
+                crate::canvas::page_frame(
+                    painter,
+                    crate::canvas::snap_to_pixels(painter, paper),
                     crate::canvas::page_border_stroke(app),
-                    egui::StrokeKind::Outside,
                 );
             }
         }
-        let name = doc
-            .pages
-            .get(index)
-            .map(|p| p.name.clone())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| crate::i18n::trf("doc.page_n", &[("n", &(index + 1).to_string())]));
-        let color = if id == app.page {
+        // With facing pages one name under each spread, not one a page
+        // (#4527).
+        let Some(label) = page_label(doc, index) else {
+            continue;
+        };
+        let current = if facing {
+            doc.spread_at(index)
+                .pages()
+                .any(|i| doc.pages.get(i).is_some_and(|p| p.id == app.page))
+        } else {
+            id == app.page
+        };
+        let color = if current {
             crate::theme::Tokens::text()
         } else {
             crate::theme::Tokens::text_dim()
@@ -1118,10 +1190,34 @@ pub fn draw_other_pages(
         painter.text(
             paper.left_bottom() + egui::vec2(0.0, 6.0),
             egui::Align2::LEFT_TOP,
-            format!("{}: {name}", index + 1),
+            label,
             egui::FontId::proportional(12.0),
             color,
         );
+    }
+}
+
+/// The name shown under page `index`: its number and name; with facing
+/// pages, under the first page of a spread, the numbers and names of
+/// both its pages ("2-3: Page 2 / Page 3"), and none under the second
+/// (#4527).
+pub fn page_label(doc: &tracedraw_core::Document, index: usize) -> Option<String> {
+    let name = |i: usize| {
+        doc.pages
+            .get(i)
+            .map(|p| p.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| crate::i18n::trf("doc.page_n", &[("n", &(i + 1).to_string())]))
+    };
+    let pages: Vec<usize> = if doc.facing().is_some() {
+        doc.spread_at(index).pages().filter(|i| *i < doc.pages.len()).collect()
+    } else {
+        vec![index]
+    };
+    match pages.as_slice() {
+        [a, b] if *a == index => Some(format!("{}-{}: {} / {}", a + 1, b + 1, name(*a), name(*b))),
+        [_, _] => None,
+        _ => Some(format!("{}: {}", index + 1, name(index))),
     }
 }
 
@@ -1129,14 +1225,34 @@ pub fn draw_other_pages(
 mod tests {
     use super::*;
 
-    /// #3434: going to another page keeps the zoom (the page centred at
-    /// it the first time), going back shows a page as it was left, and
+    /// #4527: with facing pages a spread shows one name, both pages'
+    /// numbers and names, under its first page.
+    #[test]
+    fn a_spread_shows_one_page_name() {
+        let mut app = App::headless();
+        for _ in 0..3 {
+            app.add_page();
+        }
+        let doc = app.doc().clone();
+        assert_eq!(page_label(&doc, 1).as_deref(), Some("2: Page 2"));
+        app.set_facing_pages(true, tracedraw_core::spreads::PageSide::Right);
+        let doc = app.doc().clone();
+        assert_eq!(page_label(&doc, 0).as_deref(), Some("1: Page 1"));
+        assert_eq!(page_label(&doc, 1).as_deref(), Some("2-3: Page 2 / Page 3"));
+        assert_eq!(page_label(&doc, 2), None);
+        assert_eq!(page_label(&doc, 3).as_deref(), Some("4: Page 4"));
+    }
+
+    /// #3434: going to another page keeps the zoom (the first time at the
+    /// same place from its centre as the page left, #4538), going back
+    /// shows a page as it was left, and
     /// turning the page keeps the zoom and its centre on screen; each
     /// was fitted to the window.
     #[test]
     fn pages_keep_the_zoom_when_gone_to_and_turned() {
         let mut app = App::headless();
         app.show_welcome = false;
+        app.settings.same_view_on_every_page = false;
         app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         app.add_page();
         app.page = app.doc().pages[0].id;
@@ -1147,8 +1263,8 @@ mod tests {
         app.goto_page(1);
         assert!(!app.fit_pending);
         assert_eq!(app.view.zoom, 0.7);
-        let centre = app.view.to_screen(app.page_rect().center());
-        assert!((centre - app.canvas_rect.center()).length() < 1e-3);
+        // A page of the same size: the same view.
+        assert_eq!(app.view.origin, first_view.origin);
         // Panned on the second page, then back and forth.
         app.view.origin += egui::vec2(25.0, -10.0);
         let second_view = app.view;
@@ -1168,6 +1284,129 @@ mod tests {
         assert_eq!(app.view.zoom, 0.7);
         let after = app.view.to_screen(app.page_rect().center());
         assert!((after - before).length() < 1e-3);
+    }
+
+    /// #4241: every page shows at the zoom in use. A page left at
+    /// another zoom comes back at the zoom in use, the point that was in
+    /// the middle of the window there still in the middle; in the
+    /// Multipage View a page gone to that is out of sight comes into
+    /// view at the same zoom.
+    #[test]
+    fn pages_gone_to_show_at_the_zoom_in_use() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.settings.same_view_on_every_page = false;
+        app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        app.add_page();
+        app.add_page();
+        app.page = app.doc().pages[0].id;
+        app.fit_pending = false;
+        app.view.zoom = 0.7;
+        app.view.origin = egui::pos2(-40.0, 900.0);
+        let mid = app.view.to_page(app.canvas_rect.center());
+        app.goto_page(1);
+        app.view.zoom = 1.9;
+        app.goto_page(0);
+        assert_eq!(app.view.zoom, 1.9);
+        let back = app.view.to_page(app.canvas_rect.center());
+        assert!((back.x - mid.x).abs() < 1e-3 && (back.y - mid.y).abs() < 1e-3);
+        // The Multipage View, the view far from the third page.
+        app.set_multipage(true);
+        app.fit_pending = false;
+        app.view.zoom = 2.0;
+        app.view.origin = egui::pos2(-5000.0, 500.0);
+        let third = app.doc().pages[2].id;
+        app.goto_page(2);
+        assert_eq!(app.page, third);
+        assert_eq!(app.view.zoom, 2.0);
+        assert!(app.page_on_screen(), "the page gone to is in view");
+        let centre = app.view.to_screen(app.page_rect().center());
+        assert!((centre - app.canvas_rect.center()).length() < 1e-3);
+        // A page already in view stays where it is.
+        let first = app.doc().pages[0].id;
+        let pr = app
+            .shown_pages()
+            .into_iter()
+            .find(|(id, _)| *id == first)
+            .map(|(_, r)| r)
+            .expect("shown");
+        let at = app.view.to_screen(tracedraw_core::geometry::Point::new(pr.x0, pr.y0));
+        app.view.origin += app.canvas_rect.center() - at;
+        let before = app.view;
+        app.goto_page(0);
+        assert_eq!(app.page, first);
+        assert_eq!(app.view.zoom, before.zoom);
+        assert!(app.page_on_screen());
+    }
+
+    /// Options > Zoom, Pan, Same view on every page: going to another
+    /// page shows the same part of it at the same zoom, even when that
+    /// page was left elsewhere; off, each page comes back as it was left.
+    #[test]
+    fn the_same_view_shows_on_every_page_when_asked() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        app.add_page();
+        app.page = app.doc().pages[0].id;
+        app.fit_pending = false;
+        assert!(app.settings.same_view_on_every_page, "on by default (#4878)");
+        // The second page left somewhere else at another zoom.
+        app.goto_page(1);
+        app.view.zoom = 0.5;
+        app.view.origin = egui::pos2(300.0, 200.0);
+        app.goto_page(0);
+        // The top right corner of the first page, at 3x.
+        app.view.zoom = 3.0;
+        app.view.origin = egui::pos2(-1200.0, 700.0);
+        let before = app.view;
+        let corner = app.view.to_page(egui::pos2(700.0, 100.0));
+        app.goto_page(1);
+        assert_eq!(app.view.zoom, 3.0);
+        let there = app.view.to_page(egui::pos2(700.0, 100.0));
+        assert!((there.x - corner.x).abs() < 1e-3 && (there.y - corner.y).abs() < 1e-3);
+        assert_eq!(app.view.origin, before.origin);
+    }
+
+    /// #4538: a page not shown yet opens with the view at the same place
+    /// from its centre as on the page left, at the same zoom, also when
+    /// the pages differ in size (the reporter's numbers: an A4 page and
+    /// a 300 mm square).
+    #[test]
+    fn a_new_page_opens_at_the_same_place_from_its_centre() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        // Off: a page not shown yet still opens at the same place (on,
+        // every page does).
+        app.settings.same_view_on_every_page = false;
+        app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        app.add_page();
+        let second = app.doc().pages[1].id;
+        app.run(tracedraw_core::Command::ResizePage {
+            page: second,
+            size: Size::new(300.0, 300.0),
+        });
+        app.page = app.doc().pages[0].id;
+        app.fit_pending = false;
+        let r0 = app.page_rect();
+        app.view.zoom = 2.0;
+        // The window's middle on (75, 100) from the A4 page's bottom left.
+        let want = Point::new(r0.x0 + 75.0, r0.y0 + 100.0);
+        let c = app.canvas_rect.center();
+        app.view.origin = egui::pos2(c.x - want.x as f32 * 2.0, c.y + want.y as f32 * 2.0);
+        let off = {
+            let m = app.view.to_page(c);
+            (m.x - r0.center().x, m.y - r0.center().y)
+        };
+        app.goto_page(1);
+        assert_eq!(app.page, second);
+        assert_eq!(app.view.zoom, 2.0);
+        let r1 = app.page_rect();
+        let m = app.view.to_page(c);
+        let now = (m.x - r1.center().x, m.y - r1.center().y);
+        assert!((now.0 - off.0).abs() < 1e-2 && (now.1 - off.1).abs() < 1e-2, "{off:?} {now:?}");
+        // On the 300 mm page that is about (120, 101.5) from its corner.
+        assert!((m.x - r1.x0 - 120.0).abs() < 0.1 && (m.y - r1.y0 - 101.5).abs() < 0.1, "{m:?} {r1:?}");
     }
 
     /// The space between pages of a drawing that sets none.
@@ -1550,6 +1789,11 @@ mod tests {
         assert!((shown[1].1.x0 - w).abs() < 1e-9, "page 3 at the spine");
         assert!((app.fit_rect().width() - 2.0 * w).abs() < 1e-9);
         assert_eq!(app.shown_spread_rect(p3), Some(app.fit_rect()));
+        // #4772: the same box from the pages made once for a frame.
+        let once = app.shown_pages();
+        for id in [p2, p3] {
+            assert_eq!(app.spread_rect_in(&once, id), app.shown_spread_rect(id));
+        }
         // Page 1 stands alone.
         app.goto_page(0);
         assert_eq!(app.shown_pages().len(), 1);
@@ -1607,6 +1851,9 @@ mod tests {
     #[test]
     fn the_facing_page_becomes_current_where_it_is() {
         let mut app = facing_app();
+        // Going to another spread fits it when each page keeps its own
+        // view (Same view on every page off).
+        app.settings.same_view_on_every_page = false;
         app.set_facing_pages(true, PageSide::Right);
         app.fit_pending = false;
         let (p2, p3) = (app.doc().pages[1].id, app.doc().pages[2].id);
@@ -1643,6 +1890,32 @@ mod tests {
         app.set_facing_pages(false, PageSide::Right);
         assert!(!app.multipage_press(on_p3));
         assert_eq!(app.fit_rect(), app.page_rect());
+    }
+
+    /// A click on the facing page swaps the pictures already drawn: the
+    /// page that was current keeps its picture as a page beside, and the
+    /// new current page shows its own until redrawn, so neither flickers
+    /// (#4527).
+    #[test]
+    fn the_facing_page_keeps_its_picture_when_it_becomes_current() {
+        let mut app = facing_app();
+        app.set_facing_pages(true, PageSide::Right);
+        app.fit_pending = false;
+        let (p2, p3) = (app.doc().pages[1].id, app.doc().pages[2].id);
+        // Marks telling the two pictures apart.
+        app.raster.borrow_mut().light_zoom = true;
+        let mut beside = crate::raster::Raster::default();
+        beside.defer = true;
+        beside.follows_zoom = true;
+        app.page_rasters.borrow_mut().insert(p3, beside);
+        app.multipage_activate(p3);
+        assert_eq!(app.page, p3);
+        let main = app.raster.borrow();
+        assert!(main.defer, "page 3's own picture on the canvas");
+        assert!(!main.follows_zoom);
+        let rasters = app.page_rasters.borrow();
+        assert!(rasters.get(&p2).is_some_and(|r| r.light_zoom), "page 2's beside it");
+        assert!(!rasters.contains_key(&p3));
     }
 
     /// Objects of both pages of a spread selected together (#3488): a
@@ -1917,6 +2190,29 @@ mod tests {
         assert!(app.set_page_spacing(-3.0));
         assert_eq!(app.page_spacing(), 0.0);
         assert!(!app.set_page_spacing(f64::INFINITY));
+    }
+
+    /// #4527: a line drawn click by click goes on over another page; the
+    /// press does not make that page current.
+    #[test]
+    fn a_line_being_drawn_goes_on_over_another_page() {
+        let mut app = App::headless();
+        app.add_page();
+        let first = app.doc().pages[0].id;
+        app.page = first;
+        app.set_multipage(true);
+        app.fit_pending = false;
+        let r = app.multipage_layout()[1].1;
+        let on_second = app.view.to_screen(Point::new(r.x0 + 5.0, r.y0 + 5.0));
+        app.curve = Some(crate::app::CurveInProgress {
+            nodes: vec![(Point::new(5.0, 5.0), None)],
+            ..Default::default()
+        });
+        assert!(!app.multipage_press(on_second));
+        assert_eq!(app.page, first);
+        assert_eq!(app.curve.as_ref().map(|c| c.nodes.len()), Some(1));
+        app.curve = None;
+        assert!(app.multipage_press(on_second));
     }
 
     #[test]

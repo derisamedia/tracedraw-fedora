@@ -153,7 +153,7 @@ With the [[tool.shape]] tool, text shows a node at each character: drag nodes
 to move characters, and drag the arrows at the corners of the text to change
 the character, word and line spacing. The character offsets and angle can also
 be typed in the [[docker.text]] panel.
-[[menu.text > menu.text.straighten_text]] puts characters back in line, and
+[[menu.text > menu.text.baseline > menu.text.straighten_text]] puts characters back in line, and
 [[menu.text.align_to_baseline]] (<kbd>Alt+F12</kbd>) removes their vertical
 offsets.
 
@@ -161,6 +161,13 @@ offsets.
 
 1. Select a text and a curve or shape.
 2. Choose [[menu.text > menu.text.fit_text_to_path]].
+
+With the [[tool.pick]] tool, you can also drag a single text onto a path
+with the right mouse button. When the outline highlights, release and
+choose [[menu.text.fit_text_to_path]].
+On a closed path, the release point locates the centre of the text along it.
+The text follows later edits to the outline, including after reopening a
+native drawing.
 
 Or click the outline of a path with the [[tool.text]] tool and type. Text on a
 closed shape stands on its outside, centered on its top; clicked on the bottom
@@ -217,6 +224,6 @@ from it.
 - [[menu.text.make_web_compatible]] prepares text for web pages.
 - [[menu.text > menu.text.convert]] switches between artistic and paragraph
   text.
-- Converting text to curves ([[menu.object > menu.object.convert_to_curves]])
+- Converting text to curves ([[menu.object > menu.object.convert > menu.object.convert_to_curves]])
   keeps its look without the font.
 - Text files can be imported; see [Importing files](../file-formats/import.md).

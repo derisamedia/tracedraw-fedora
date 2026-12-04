@@ -4,7 +4,7 @@
 use crate::geometry::{self, Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use crate::id::{IdSource, LayerId, PageId, ShapeId};
 use crate::style::{Fill, Stroke};
-use crate::{Error, Result};
+use crate::{Error, PageRanges, Result};
 use serde::{Deserialize, Serialize};
 
 /// Hook for the text engine. The core cannot depend on fonts, so the app
@@ -50,6 +50,13 @@ pub mod text_outline {
     /// for an empty outline.
     pub fn bounds(req: &TextRequest) -> Option<crate::geometry::Rect> {
         BOUNDER.get().and_then(|f| f(req))
+    }
+
+    /// The text engine's box of the outline: `Some(None)` for an empty
+    /// outline, `None` without a text engine, so an empty text is not
+    /// asked for its outline a second time (#4952).
+    pub fn measured_bounds(req: &TextRequest) -> Option<Option<crate::geometry::Rect>> {
+        BOUNDER.get().map(|f| f(req))
     }
 
     /// One laid-out line: the characters it holds (indexes in the
@@ -2842,6 +2849,15 @@ pub struct Table {
     /// boxes, mm; `None` = cells share their borders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spacing: Option<[f64; 2]>,
+    /// The spreadsheet workbook (`.xlsx` bytes) the table was imported
+    /// from, or last edited in with the spreadsheet app (#4143): saved
+    /// with the drawing so the sheet can be opened again as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_xlsx: Option<crate::SharedBytes>,
+    /// Rounded corners: the table's outer corners, its top two or bottom
+    /// two, or every cell's box (#4688); `None` = square corners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounding: Option<crate::table::TableRounding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2864,6 +2880,10 @@ pub struct TableCell {
     /// Where the text sits in the cell from top to bottom (#3859).
     #[serde(default, skip_serializing_if = "crate::table::is_top")]
     pub valign: VerticalAlign,
+    /// A picture or drawing in the cell (#4919), behind its text, placed
+    /// in the cell's margins by the cell's alignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphic: Option<Box<crate::table::CellGraphic>>,
 }
 
 fn one_u32() -> u32 {
@@ -2891,6 +2911,8 @@ impl Table {
             padding: 1.0,
             margins: None,
             spacing: None,
+            source_xlsx: None,
+            rounding: None,
         }
     }
 
@@ -2985,6 +3007,9 @@ pub enum PathTextVertical {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct TextOnPath {
     pub path: BezPath,
+    /// The editable outline, if the text was attached by dropping onto it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::text_path::PathSource>,
     /// Start offset along the baseline, mm (with centred or right-aligned
     /// text, added to the alignment's own start).
     #[serde(default)]
@@ -3392,7 +3417,10 @@ impl FillLook {
             });
         }
         if self.blur > 1e-9 {
-            out.push(Effect::GaussianBlur { radius: self.blur });
+            out.push(Effect::GaussianBlur {
+                radius: self.blur,
+                pins: Vec::new(),
+            });
         }
         out
     }
@@ -3406,6 +3434,10 @@ pub struct Shape {
     /// Local-to-page transform.
     pub transform: Affine,
     pub fill: Fill,
+    /// Paint a bitmap with its fill, using the original pixels as an alpha
+    /// mask. Used by detached shadows to retain their feathered silhouette.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bitmap_alpha_fill: bool,
     pub stroke: Option<Stroke>,
     pub visible: bool,
     pub locked: bool,
@@ -3570,10 +3602,14 @@ pub enum QrKind {
     Contact,
     Text,
     Location,
+    /// A Brazilian instant payment (Pix): the receiver's key, name and
+    /// city, and an optional amount, reference and message, written as
+    /// the payment code banks' apps read (see [`pix_payload`]).
+    Pix,
 }
 
 impl QrKind {
-    pub const ALL: [QrKind; 7] = [
+    pub const ALL: [QrKind; 8] = [
         QrKind::Url,
         QrKind::Email,
         QrKind::Phone,
@@ -3581,6 +3617,7 @@ impl QrKind {
         QrKind::Contact,
         QrKind::Text,
         QrKind::Location,
+        QrKind::Pix,
     ];
 
     /// The names of the kind's fields (keys of the interface's strings),
@@ -3602,6 +3639,14 @@ impl QrKind {
             ],
             QrKind::Text => &["qr.field_text"],
             QrKind::Location => &["qr.field_latitude", "qr.field_longitude"],
+            QrKind::Pix => &[
+                "qr.field_pix_key",
+                "qr.field_receiver",
+                "qr.field_city",
+                "qr.field_amount",
+                "qr.field_reference",
+                "qr.field_message",
+            ],
         }
     }
 
@@ -3621,10 +3666,136 @@ impl QrKind {
     }
 }
 
+/// The kind of 2D code a QR code object draws (#4228): a QR code, a
+/// Data Matrix (square, for small parts and labels) or a rectangular
+/// micro QR code (rMQR, for narrow spaces).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QrSymbol {
+    #[default]
+    Qr,
+    DataMatrix,
+    Rmqr,
+}
+
+impl QrSymbol {
+    pub const ALL: [QrSymbol; 3] = [QrSymbol::Qr, QrSymbol::DataMatrix, QrSymbol::Rmqr];
+}
+
+/// How a code's pixels are drawn (#4511).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QrModuleStyle {
+    #[default]
+    Square,
+    Rounded,
+    Dots,
+    Diamond,
+}
+
+impl QrModuleStyle {
+    pub const ALL: [QrModuleStyle; 4] = [
+        QrModuleStyle::Square,
+        QrModuleStyle::Rounded,
+        QrModuleStyle::Dots,
+        QrModuleStyle::Diamond,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            QrModuleStyle::Square => "qr.style_square",
+            QrModuleStyle::Rounded => "qr.style_rounded",
+            QrModuleStyle::Dots => "qr.style_dots",
+            QrModuleStyle::Diamond => "qr.style_diamond",
+        }
+    }
+}
+
+/// How the three corner squares of a QR code (its finder patterns) are
+/// drawn (#4511).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QrEyeStyle {
+    #[default]
+    Square,
+    Rounded,
+    Circle,
+}
+
+impl QrEyeStyle {
+    pub const ALL: [QrEyeStyle; 3] = [QrEyeStyle::Square, QrEyeStyle::Rounded, QrEyeStyle::Circle];
+    pub fn key(self) -> &'static str {
+        match self {
+            QrEyeStyle::Square => "qr.style_square",
+            QrEyeStyle::Rounded => "qr.style_rounded",
+            QrEyeStyle::Circle => "qr.style_circle",
+        }
+    }
+}
+
+/// A frame round a code (#4511).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QrFrame {
+    #[default]
+    None,
+    /// A border round the code and its quiet zone.
+    Border,
+    /// A border with a band under the code holding a line of text, such
+    /// as "SCAN ME".
+    Label,
+}
+
+impl QrFrame {
+    pub const ALL: [QrFrame; 3] = [QrFrame::None, QrFrame::Border, QrFrame::Label];
+    pub fn key(self) -> &'static str {
+        match self {
+            QrFrame::None => "qr.frame_none",
+            QrFrame::Border => "qr.frame_border",
+            QrFrame::Label => "qr.frame_label",
+        }
+    }
+}
+
+/// A picture in the middle of a code, such as a logo (#4511).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QrLogo {
+    pub png: crate::SharedBytes,
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
+/// How much of a QR code can be lost and still read (#4637): Auto takes
+/// medium, or high when room is kept for a logo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QrEc {
+    #[default]
+    Auto,
+    /// About 7 % restored: the smallest code.
+    Low,
+    /// About 15 %.
+    Medium,
+    /// About 25 %.
+    Quartile,
+    /// About 30 %: the largest code.
+    High,
+}
+
+impl QrEc {
+    pub const ALL: [QrEc; 5] = [QrEc::Auto, QrEc::Low, QrEc::Medium, QrEc::Quartile, QrEc::High];
+    pub fn key(self) -> &'static str {
+        match self {
+            QrEc::Auto => "qr.ec_auto",
+            QrEc::Low => "qr.ec_low",
+            QrEc::Medium => "qr.ec_medium",
+            QrEc::Quartile => "qr.ec_quartile",
+            QrEc::High => "qr.ec_high",
+        }
+    }
+}
+
 /// A QR code object's settings (see [`Shape::qr`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QrCode {
+    /// The kind of code drawn; a QR code in drawings that don't say.
+    #[serde(skip_serializing_if = "is_qr_symbol")]
+    pub symbol: QrSymbol,
     pub kind: QrKind,
     /// The kind's fields, in the order [`QrKind::fields`] names them.
     pub fields: Vec<String>,
@@ -3636,19 +3807,82 @@ pub struct QrCode {
     pub light: Fill,
     /// The outline of the dark pixels.
     pub outline: Option<Stroke>,
+    /// How the pixels are drawn (#4511).
+    #[serde(skip_serializing_if = "is_default")]
+    pub module_style: QrModuleStyle,
+    /// How the corner squares of a QR code are drawn (#4511).
+    #[serde(skip_serializing_if = "is_default")]
+    pub eye_style: QrEyeStyle,
+    /// The share of the code's width kept clear in its middle for a logo,
+    /// 0 to 0.3; with room kept the code takes the highest error
+    /// correction so it still reads (#4511).
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub logo_space: f64,
+    /// The picture shown in that room.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<QrLogo>,
+    /// A frame round the code (#4511).
+    #[serde(skip_serializing_if = "is_default")]
+    pub frame: QrFrame,
+    /// The text in the band of a [`QrFrame::Label`] frame.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub frame_text: String,
+    /// The smallest QR code version (1 to 40) drawn, 0 for the smallest
+    /// that holds the text: a merge gives every record's code the same
+    /// size and pattern (#4585).
+    #[serde(skip_serializing_if = "is_zero_u8")]
+    pub min_version: u8,
+    /// The error correction level (#4637).
+    #[serde(skip_serializing_if = "is_default")]
+    pub ec: QrEc,
+    /// The light margin (quiet zone) round the code, mm; `None`: two
+    /// pixels (#4637).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_mm: Option<f64>,
+    /// The width of the frame's line, mm; `None`: 0.6 of a pixel (#4637).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_width_mm: Option<f64>,
+    /// The size of the frame band's text, points; `None`: to fit the
+    /// band (#4637).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_text_pt: Option<f64>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
 }
 
 impl Default for QrCode {
     fn default() -> Self {
         QrCode {
+            symbol: QrSymbol::Qr,
             kind: QrKind::Url,
             fields: vec!["https://github.com/tracedraw/tracedraw".into()],
             pixel_mm: 2.5,
             dark: Fill::Solid(crate::Color::BLACK),
             light: Fill::Solid(crate::Color::WHITE),
             outline: None,
+            module_style: QrModuleStyle::Square,
+            eye_style: QrEyeStyle::Square,
+            logo_space: 0.0,
+            logo: None,
+            frame: QrFrame::None,
+            frame_text: String::new(),
+            min_version: 0,
+            ec: QrEc::Auto,
+            margin_mm: None,
+            frame_width_mm: None,
+            frame_text_pt: None,
         }
     }
+}
+
+fn is_qr_symbol(s: &QrSymbol) -> bool {
+    *s == QrSymbol::Qr
 }
 
 impl QrCode {
@@ -3690,8 +3924,138 @@ impl QrCode {
             }
             QrKind::Location if f(0).is_empty() || f(1).is_empty() => String::new(),
             QrKind::Location => format!("geo:{},{}", f(0), f(1)),
+            QrKind::Pix => pix_payload(f(0), f(1), f(2), f(3), f(4), f(5)),
         }
     }
+}
+
+/// A Pix payment code: the fields as tag, two-digit length and value
+/// (the merchant-presented code layout), ending with the CRC-16 (CCITT,
+/// start 0xFFFF) of everything before it. Empty while the key, the
+/// receiver's name or the city is missing.
+///
+/// Names and cities are written in plain ASCII (accents
+/// taken off) and cut to the lengths the layout allows (25 and 15); a
+/// key made of a tax number's digits and dots, dashes or slashes keeps
+/// only its digits; the amount takes a comma or a point and is written
+/// with two decimals (left out when empty or not above zero); the
+/// reference keeps letters and digits, up to 25, `***` when empty.
+pub fn pix_payload(
+    key: &str,
+    name: &str,
+    city: &str,
+    amount: &str,
+    reference: &str,
+    message: &str,
+) -> String {
+    let key = pix_key(key);
+    let name = pix_text(name, 25);
+    let city = pix_text(city, 15);
+    if key.is_empty() || name.is_empty() || city.is_empty() {
+        return String::new();
+    }
+    let tlv = |tag: &str, v: &str| format!("{tag}{:02}{v}", v.len());
+    let mut account = tlv("00", "br.gov.bcb.pix") + &tlv("01", &key);
+    let message = pix_text(message, 99);
+    // The account field holds 99 characters at most.
+    let room = 99usize.saturating_sub(account.len() + 4);
+    let message: String = message.chars().take(room).collect();
+    if !message.is_empty() {
+        account += &tlv("02", &message);
+    }
+    if account.len() > 99 {
+        return String::new();
+    }
+    let mut out = tlv("00", "01") + &tlv("26", &account) + &tlv("52", "0000") + &tlv("53", "986");
+    let amount = amount.trim().replace(',', ".");
+    if let Ok(v) = amount.parse::<f64>() {
+        if v.is_finite() && v > 0.0 && v < 1e10 {
+            out += &tlv("54", &format!("{v:.2}"));
+        }
+    }
+    out += &tlv("58", "BR");
+    out += &tlv("59", &name);
+    out += &tlv("60", &city);
+    let mut reference: String = reference
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(25)
+        .collect();
+    if reference.is_empty() {
+        reference = "***".into();
+    }
+    out += &tlv("62", &tlv("05", &reference));
+    out += "6304";
+    let crc = crc16_ccitt(out.as_bytes());
+    out + &format!("{crc:04X}")
+}
+
+/// A Pix key as written in the code: an email or random key as typed, a
+/// phone number with its `+` and digits, a tax number as its digits.
+fn pix_key(key: &str) -> String {
+    let key = key.trim();
+    let digits_only = |s: &str| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
+    if let Some(rest) = key.strip_prefix('+') {
+        if rest.chars().all(|c| c.is_ascii_digit() || " ()-.".contains(c)) {
+            return format!("+{}", digits_only(rest));
+        }
+    }
+    if !key.is_empty()
+        && key.chars().any(|c| c.is_ascii_digit())
+        && key.chars().all(|c| c.is_ascii_digit() || " .-/".contains(c))
+    {
+        return digits_only(key);
+    }
+    key.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Text for a Pix code: accents taken off, other characters outside
+/// printable ASCII left out, spaces run together, cut to `max`.
+fn pix_text(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        let plain = match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'Á' | 'À' | 'Â' | 'Ã' | 'Ä' => 'A',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'É' | 'È' | 'Ê' | 'Ë' => 'E',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'Í' | 'Ì' | 'Î' | 'Ï' => 'I',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => 'O',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'Ú' | 'Ù' | 'Û' | 'Ü' => 'U',
+            'ç' => 'c',
+            'Ç' => 'C',
+            'ñ' => 'n',
+            'Ñ' => 'N',
+            c if c.is_ascii_graphic() => c,
+            c if c.is_whitespace() => ' ',
+            _ => continue,
+        };
+        if plain == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        out.push(plain);
+    }
+    let out = out.trim_end();
+    out.chars().take(max).collect::<String>().trim_end().to_string()
+}
+
+/// CRC-16/CCITT with start value 0xFFFF and no final change.
+fn crc16_ccitt(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
 }
 
 /// Bitmap effects on a vector object, and the picture they make of it.
@@ -3892,6 +4256,7 @@ impl Shape {
             kind,
             transform: Affine::IDENTITY,
             fill: Fill::None,
+            bitmap_alpha_fill: false,
             stroke: Some(Stroke::default()),
             visible: true,
             locked: false,
@@ -4330,6 +4695,16 @@ impl Shape {
         self.opacity = (self.opacity * parent).clamp(0.0, 1.0);
     }
 
+    /// A clip frame whose transparency fades only the frame's fill and
+    /// outline, the objects inside keeping their own (#4360).
+    pub fn clip_contents_opaque(&self) -> bool {
+        matches!(self.kind, ShapeKind::ClipFrame { .. })
+            && self
+                .data
+                .iter()
+                .any(|(k, v)| k == CLIP_CONTENTS_OPAQUE && v == "1")
+    }
+
     /// A clip frame whose frame is a group: Ungroup takes it apart into
     /// the group's objects, each a clip frame holding the contents (#1605).
     pub fn is_clip_frame_of_group(&self) -> bool {
@@ -4399,7 +4774,15 @@ impl Shape {
                     right: n.right * scale,
                 })
                 .collect();
-            crate::shaping::variable_band_within(&page, st.width * scale, &nodes, 0.005, st.cap)
+            crate::shaping::variable_band_joined(
+                &page,
+                st.width * scale,
+                &nodes,
+                0.005,
+                st.cap,
+                st.join,
+                st.miter_ratio(),
+            )
         };
         let band = crate::fit::fit_path(&band, 0.01);
         // The contours come outer first, then its holes, which wind the
@@ -4439,6 +4822,7 @@ impl Shape {
         c.id = next();
         c.uid = None;
         match &mut c.kind {
+            ShapeKind::Text { on_path: Some(tp), .. } => tp.source = None,
             ShapeKind::Group { children } => {
                 let copies: Vec<Shape> =
                     children.iter().map(|ch| ch.with_fresh_ids(next)).collect();
@@ -4672,17 +5056,30 @@ impl Shape {
                     let r = t.cell_box(cell);
                     let fill = cell.fill.clone().unwrap_or_else(|| t.cell_fill.clone());
                     if !matches!(fill, Fill::None) {
+                        // A rounded table rounds the fills at its corners,
+                        // or of every cell (#4688).
+                        let radii = t.cell_corner_radii(cell);
+                        let corners = radii.iter().any(|v| *v > 0.0).then(|| Corners {
+                            radii,
+                            ..Corners::default()
+                        });
                         let mut bg = Shape::new(
                             placeholder,
                             ShapeKind::Rect {
                                 rect: r,
                                 radius: 0.0,
-                                corners: None,
+                                corners,
                             },
                         );
                         bg.fill = fill;
                         bg.stroke = None;
                         out.push(bg);
+                    }
+                    if let Some(g) = cell.graphic.as_deref() {
+                        if let Some(mut s) = g.placed(t.cell_inner(cell), cell.align, cell.valign) {
+                            s.id = placeholder;
+                            out.push(s);
+                        }
                     }
                     if !cell.text.is_empty() {
                         let inner = t.cell_inner(cell);
@@ -4713,16 +5110,42 @@ impl Shape {
                     }
                 }
                 for (border, path) in t.border_paths() {
-                    let mut b = Shape::new(
-                        placeholder,
-                        ShapeKind::Path {
-                            path,
-                            closed: false,
-                        },
-                    );
-                    b.fill = Fill::None;
-                    b.stroke = Some(border);
-                    out.push(b);
+                    // The closed boxes of separated borders become closed
+                    // curves of their own, one a cell; the lines stay
+                    // together as one open curve (#4687).
+                    let mut lines = BezPath::new();
+                    let mut boxes: Vec<BezPath> = Vec::new();
+                    let mut sub = BezPath::new();
+                    let flush = |sub: &mut BezPath, lines: &mut BezPath| {
+                        for el in sub.elements() {
+                            lines.push(*el);
+                        }
+                        *sub = BezPath::new();
+                    };
+                    for el in path.elements() {
+                        match el {
+                            crate::geometry::PathEl::MoveTo(_) => {
+                                flush(&mut sub, &mut lines);
+                                sub.push(*el);
+                            }
+                            crate::geometry::PathEl::ClosePath => {
+                                sub.push(*el);
+                                boxes.push(std::mem::take(&mut sub));
+                            }
+                            _ => sub.push(*el),
+                        }
+                    }
+                    flush(&mut sub, &mut lines);
+                    let parts = boxes
+                        .into_iter()
+                        .map(|p| (p, true))
+                        .chain((!lines.elements().is_empty()).then_some((lines, false)));
+                    for (path, closed) in parts {
+                        let mut b = Shape::new(placeholder, ShapeKind::Path { path, closed });
+                        b.fill = Fill::None;
+                        b.stroke = Some(border.clone());
+                        out.push(b);
+                    }
                 }
                 out
             }
@@ -5278,6 +5701,38 @@ impl Shape {
                     .unwrap_or_else(|| self.local_path().bounding_box())
             }
             ShapeKind::ClipFrame { frame, .. } => frame.bounds(),
+            // A text's box from the engine's cached outline box, moved as
+            // `local_path` moves the outline (a plain shift): copying the
+            // outline of every letter only to measure it cost most of the
+            // time on drawings with thousands of labels (#4192).
+            ShapeKind::Text {
+                spans,
+                origin,
+                frame,
+                align,
+                para,
+                on_path,
+            } => {
+                let req = text_outline::TextRequest {
+                    spans,
+                    frame: *frame,
+                    align: *align,
+                    para,
+                    on_path: on_path.as_ref(),
+                };
+                let shift = if on_path.is_some() {
+                    Affine::translate(origin.to_vec2())
+                } else {
+                    text_layout_shift(*origin, *frame, false, para.columns_from_right())
+                };
+                match text_outline::measured_bounds(&req) {
+                    Some(Some(r)) => shift.transform_rect_bbox(r),
+                    // Laid out empty: the box of an empty outline, without
+                    // asking for the outline again (#4952).
+                    Some(None) => BezPath::new().bounding_box(),
+                    None => self.local_path().bounding_box(),
+                }
+            }
             _ => match self.kind.known_box() {
                 Some(r) => r,
                 None => self.local_path().bounding_box(),
@@ -5409,6 +5864,9 @@ pub struct Layer {
     /// For master layers: which pages show this layer.
     #[serde(default)]
     pub scope: MasterScope,
+    /// For master layers: the document positions where the layer appears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_range: Option<PageRanges>,
     /// For master layers: drawn in front of the page's own layers
     /// instead of behind them (#1132).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -5442,6 +5900,37 @@ impl MasterScope {
     }
 }
 
+/// A master page (#4733): a named set of master layers ("A-Master",
+/// "B-Master", ...) that shows only on the pages it is applied to. The
+/// master layers of no master page show on every page, as they always
+/// did. A master page with facing pages has a layer for the left pages
+/// and one for the right pages (their [`MasterScope`]), drawn together
+/// as a spread in the Master Pages panel. Pages keep their master page
+/// when they are moved; a page added after one takes its master page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MasterPage {
+    /// The short letter or word that names it on the pages ("A").
+    pub prefix: String,
+    /// Its name after the prefix ("Master").
+    pub name: String,
+    /// Its master layers, bottom to top as in the master layers.
+    pub layers: Vec<LayerId>,
+    /// The pages it is applied to.
+    pub pages: Vec<PageId>,
+}
+
+impl MasterPage {
+    /// "A-Master".
+    pub fn title(&self) -> String {
+        if self.name.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}-{}", self.prefix, self.name)
+        }
+    }
+}
+
 /// A named set of object properties (Object Styles panel). Objects it is
 /// applied to keep a link to it ([`Shape::style`]), so changing the style
 /// changes them; the parts it leaves out stay as each object has them.
@@ -5460,6 +5949,64 @@ pub struct ObjectStyle {
     /// The transparency part: opacity, 1 being opaque.
     #[serde(default = "one")]
     pub opacity: f64,
+    /// The text parts (#4235): the characters' look and the paragraphs'
+    /// layout, taken from a text object. Not in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<Box<StyleText>>,
+}
+
+/// What an object style holds for text (#4235).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StyleText {
+    /// The character part: font, size, bold and italic, spacing, width,
+    /// lines, capitals and the characters' own colour; its text unused.
+    pub character: TextSpan,
+    /// The paragraph part: the alignment and the paragraph settings
+    /// (spacing, indents, tabs, bullets, columns).
+    pub align: TextAlign,
+    pub para: ParagraphStyle,
+}
+
+impl StyleText {
+    /// The text parts of a text object: its first run's character look,
+    /// its alignment and paragraph settings.
+    pub fn of(shape: &Shape) -> Option<StyleText> {
+        let ShapeKind::Text {
+            spans, align, para, ..
+        } = &shape.kind
+        else {
+            return None;
+        };
+        let mut character = spans.first()?.clone();
+        character.text.clear();
+        character.paragraph = None;
+        Some(StyleText {
+            character,
+            align: *align,
+            para: para.clone(),
+        })
+    }
+
+    /// Give every run of `spans` the character part, keeping its text.
+    fn apply_character(&self, spans: &mut [TextSpan]) {
+        let c = &self.character;
+        for s in spans {
+            s.font_family = c.font_family.clone();
+            s.size_pt = c.size_pt;
+            s.bold = c.bold;
+            s.italic = c.italic;
+            s.tracking_pct = c.tracking_pct;
+            s.width_pct = c.width_pct;
+            s.underline = c.underline;
+            s.strikethrough = c.strikethrough;
+            s.all_caps = c.all_caps;
+            s.fill = c.fill.clone();
+            s.outline = c.outline.clone();
+            s.background = c.background.clone();
+            s.features = c.features.clone();
+            s.variations = c.variations.clone();
+        }
+    }
 }
 
 /// Which properties an object style sets.
@@ -5469,6 +6016,10 @@ pub struct StyleParts {
     pub fill: bool,
     pub outline: bool,
     pub transparency: bool,
+    /// The text parts (#4235): the characters' look, and the paragraphs'
+    /// alignment and settings. Off in older files.
+    pub character: bool,
+    pub paragraph: bool,
 }
 
 impl Default for StyleParts {
@@ -5478,14 +6029,18 @@ impl Default for StyleParts {
             fill: true,
             outline: true,
             transparency: false,
+            character: false,
+            paragraph: false,
         }
     }
 }
 
 impl ObjectStyle {
-    /// A style named `name` with the fill and outline of `shape`, and its
-    /// transparency when it has some.
+    /// A style named `name` with the fill and outline of `shape`, its
+    /// transparency when it has some, and of a text object its character
+    /// and paragraph parts (#4235).
     pub fn from_shape(name: impl Into<String>, shape: &Shape) -> ObjectStyle {
+        let text = StyleText::of(shape);
         ObjectStyle {
             name: name.into(),
             fill: shape.fill.clone(),
@@ -5495,8 +6050,22 @@ impl ObjectStyle {
                 fill: true,
                 outline: true,
                 transparency: shape.opacity < 1.0,
+                character: text.is_some(),
+                paragraph: text.is_some(),
             },
             opacity: shape.opacity,
+            text: text.map(Box::new),
+        }
+    }
+
+    /// Take the parts' values from `shape` (Update from selection): its
+    /// fill, outline and opacity, and of a text object its text parts.
+    pub fn update_from(&mut self, shape: &Shape) {
+        self.fill = shape.fill.clone();
+        self.stroke = shape.stroke.clone();
+        self.opacity = shape.opacity;
+        if let Some(t) = StyleText::of(shape) {
+            self.text = Some(Box::new(t));
         }
     }
 
@@ -5510,6 +6079,18 @@ impl ObjectStyle {
         }
         if self.parts.transparency {
             shape.opacity = self.opacity.clamp(0.0, 1.0);
+        }
+        // The text parts reach text objects only.
+        if let (Some(t), ShapeKind::Text { spans, align, para, .. }) =
+            (self.text.as_deref(), &mut shape.kind)
+        {
+            if self.parts.character {
+                t.apply_character(spans);
+            }
+            if self.parts.paragraph {
+                *align = t.align;
+                *para = t.para.clone();
+            }
         }
     }
 }
@@ -5782,6 +6363,11 @@ pub struct ColorStyle {
     pub harmony: Option<String>,
 }
 
+/// The data key of a clip frame whose transparency fades the frame's own
+/// fill and outline only, the objects inside keeping their own opacity
+/// (#4360: as `.cdr` files draw a see-through container).
+pub const CLIP_CONTENTS_OPAQUE: &str = "clip.contents_opaque";
+
 /// A symbol definition; instances reference it by index.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Symbol {
@@ -5903,6 +6489,10 @@ pub struct Metadata {
     /// The drawing's language (a language tag such as "en-US"; empty: not
     /// set).
     pub language: String,
+    /// The master pages and the pages each is applied to (#4733). Left
+    /// out of the file while there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub master_pages: Vec<MasterPage>,
     pub author: String,
     pub subject: String,
     pub keywords: String,
@@ -5956,6 +6546,24 @@ pub struct Metadata {
     /// of the file while unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub margins: Option<PageMargins>,
+    /// How Object Data shows the values of its fields, by field name
+    /// (#4506). Left out of the file while empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub data_formats: Vec<crate::data_format::DataFieldFormat>,
+    /// Files kept inside the drawing (Insert Object > Embed File, #4491),
+    /// each shown by an object of its own and opened with the system's
+    /// program for its kind. Left out of the file while empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub embedded_files: Vec<EmbeddedFile>,
+}
+
+/// A file kept inside the drawing (#4491): its name, its bytes and the
+/// object that shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddedFile {
+    pub shape: ShapeId,
+    pub name: String,
+    pub data: crate::SharedBytes,
 }
 
 /// Page margins, mm (#1660). With facing pages the inside margin lies at
@@ -6067,6 +6675,19 @@ pub const DEFAULT_PAGE_SPACING: f64 = 30.0;
 pub const MAX_PAGE_SPACING: f64 = 1000.0;
 
 impl Metadata {
+    /// The file kept inside the drawing that object `shape` shows (#4491).
+    pub fn embedded_file(&self, shape: ShapeId) -> Option<&EmbeddedFile> {
+        self.embedded_files.iter().find(|f| f.shape == shape)
+    }
+
+    /// The format Object Data shows field `field` with, when it has one
+    /// other than as typed (#4506).
+    pub fn data_format(&self, field: &str) -> Option<&crate::data_format::DataFieldFormat> {
+        self.data_formats
+            .iter()
+            .find(|f| f.field == field && f.kind != crate::data_format::DataKind::Text)
+    }
+
     /// The space between the pages of the Multipage View, mm: the
     /// drawing's own, kept between 0 and [`MAX_PAGE_SPACING`], else the
     /// default (also for a value that is not a number).
@@ -6308,6 +6929,15 @@ impl Shape {
 }
 
 impl Layer {
+    /// Whether this master layer appears at the 0-based page position.
+    pub fn applies_to(&self, index: usize) -> bool {
+        self.scope.applies(index)
+            && self
+                .page_range
+                .as_ref()
+                .is_none_or(|range| range.contains(index))
+    }
+
     pub fn master(id: LayerId, name: impl Into<String>, scope: MasterScope) -> Self {
         let mut l = Layer::new(id, name);
         l.scope = scope;
@@ -6323,6 +6953,7 @@ impl Layer {
             locked: false,
             shapes: Vec::new(),
             scope: MasterScope::All,
+            page_range: None,
             in_front: false,
             desktop: false,
         }
@@ -6466,6 +7097,56 @@ pub struct Guide {
     /// instead of where the guideline is (#3574).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// A margin or bleed guideline of a preset: the page edge it keeps
+    /// its distance from, so it follows that edge when the page is
+    /// resized (#4268).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<GuideAnchor>,
+}
+
+/// The page edge a preset guideline keeps its distance from (#4268).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuideEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// A guideline's distance from a page edge, mm, inward (negative:
+/// outside the page, as bleed guidelines are).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GuideAnchor {
+    pub edge: GuideEdge,
+    pub distance: f64,
+}
+
+impl GuideAnchor {
+    /// The line at this distance from the edge of a page of `size`.
+    pub fn line(&self, size: crate::geometry::Size) -> GuideLine {
+        match self.edge {
+            GuideEdge::Left => GuideLine::Vertical { x: self.distance },
+            GuideEdge::Right => GuideLine::Vertical {
+                x: size.width - self.distance,
+            },
+            GuideEdge::Bottom => GuideLine::Horizontal { y: self.distance },
+            GuideEdge::Top => GuideLine::Horizontal {
+                y: size.height - self.distance,
+            },
+        }
+    }
+
+    /// The same distance from the opposite side edge: the left and right
+    /// margins of a page facing the other way.
+    pub fn mirrored(&self) -> GuideAnchor {
+        let edge = match self.edge {
+            GuideEdge::Left => GuideEdge::Right,
+            GuideEdge::Right => GuideEdge::Left,
+            e => e,
+        };
+        GuideAnchor { edge, ..*self }
+    }
 }
 
 impl From<GuideLine> for Guide {
@@ -6477,6 +7158,7 @@ impl From<GuideLine> for Guide {
             locked: false,
             hidden: false,
             name: None,
+            anchor: None,
         }
     }
 }
@@ -6515,6 +7197,14 @@ impl Guide {
             ..self.clone()
         }
     }
+
+    /// An anchored guideline put back at its distance from its edge on a
+    /// page of `size` (#4268); others stay.
+    pub fn refit(&mut self, size: crate::geometry::Size) {
+        if let Some(a) = self.anchor {
+            self.line = a.line(size);
+        }
+    }
 }
 
 /// How the document grid is drawn.
@@ -6544,6 +7234,164 @@ pub struct GridSettings {
     pub pixel_color: crate::Color,
     /// Opacity of the pixel grid, 0 to 1.
     pub pixel_opacity: f64,
+    /// How the document grid finds its spacing (#4395): fixed (Basic, as
+    /// before), from the zoom (Automatic) or per axis (Advanced).
+    #[serde(skip_serializing_if = "GridMode::is_basic")]
+    pub mode: GridMode,
+    /// Subdivisions of each cell along the first and second axis (1:
+    /// none). Basic mode uses `divisions_x` for both.
+    #[serde(skip_serializing_if = "is_one")]
+    pub divisions_x: u32,
+    #[serde(skip_serializing_if = "is_one")]
+    pub divisions_y: u32,
+    /// The grid's geometry in Advanced mode (#4395).
+    #[serde(skip_serializing_if = "GridKind::is_standard")]
+    pub kind: GridKind,
+    /// The two axes' angles in degrees from the horizontal, counter
+    /// clockwise, for the angled kinds (#4395).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub angle_x: f64,
+    #[serde(skip_serializing_if = "is_ninety")]
+    pub angle_y: f64,
+    /// Empty room between two cells along each axis, in mm (#4395).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub gutter_x: f64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub gutter_y: f64,
+    /// Both axes take the first axis's spacing, divisions and gutter.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uniform: bool,
+    /// Changing one axis's spacing scales the other in proportion.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_ratio: bool,
+    /// Angled grids: lines along the third direction (the two axes
+    /// added), for the top, front and side faces (#4395).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub third_axis: bool,
+    /// Where the grid starts, in mm from the ruler origin (#4395).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub offset_x: f64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub offset_y: f64,
+    /// The colour of the grid lines (dots); none: the usual grey.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_color: Option<crate::Color>,
+    /// Opacity of the grid lines, 0 to 1.
+    #[serde(skip_serializing_if = "is_one_f")]
+    pub line_opacity: f64,
+    /// The colour of the subdivision lines when not linked to the grid
+    /// lines' colour; none: the grid lines' colour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_color: Option<crate::Color>,
+    /// Opacity of the subdivision lines, 0 to 1.
+    #[serde(skip_serializing_if = "is_half")]
+    pub sub_opacity: f64,
+    /// Subdivision lines take the grid lines' colour (their own opacity).
+    #[serde(skip_serializing_if = "is_true")]
+    pub link_colors: bool,
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn is_one(v: &u32) -> bool {
+    *v == 1
+}
+
+fn is_one_f(v: &f64) -> bool {
+    *v == 1.0
+}
+
+fn is_half(v: &f64) -> bool {
+    *v == 0.5
+}
+
+fn is_ninety(v: &f64) -> bool {
+    *v == 90.0
+}
+
+/// How the document grid finds its spacing (#4395).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GridMode {
+    /// Fixed spacing per axis, as typed (the grid as it was).
+    #[default]
+    Basic,
+    /// Spacing that follows the zoom: large cells zoomed out, finer ones
+    /// zoomed in, in round document units.
+    Automatic,
+    /// Each axis its own spacing, divisions, gutter and angle.
+    Advanced,
+}
+
+impl GridMode {
+    pub const ALL: [GridMode; 3] = [GridMode::Automatic, GridMode::Basic, GridMode::Advanced];
+
+    pub fn is_basic(&self) -> bool {
+        *self == GridMode::Basic
+    }
+}
+
+/// The geometry of a grid in Advanced mode (#4395).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GridKind {
+    /// Horizontal and vertical lines; rectangular cells.
+    #[default]
+    Standard,
+    /// Axes at 30 and 150 degrees.
+    Isometric,
+    /// Axes at about 26.57 degrees each side (2:1, as pixel art draws).
+    Dimetric,
+    /// Axes at 15 and 135 degrees.
+    Trimetric,
+    /// A horizontal axis and one at 45 degrees.
+    Oblique,
+    /// Two axes at angles of one's own.
+    Custom,
+}
+
+impl GridKind {
+    pub const ALL: [GridKind; 6] = [
+        GridKind::Standard,
+        GridKind::Isometric,
+        GridKind::Dimetric,
+        GridKind::Trimetric,
+        GridKind::Oblique,
+        GridKind::Custom,
+    ];
+
+    pub fn is_standard(&self) -> bool {
+        *self == GridKind::Standard
+    }
+
+    /// The two axes' angles (degrees) of the kind; none for Custom, whose
+    /// angles are the grid's own.
+    pub fn angles(&self) -> Option<(f64, f64)> {
+        match self {
+            GridKind::Standard => Some((0.0, 90.0)),
+            GridKind::Isometric => Some((30.0, 150.0)),
+            GridKind::Dimetric => {
+                let a = 0.5f64.atan().to_degrees();
+                Some((a, 180.0 - a))
+            }
+            GridKind::Trimetric => Some((15.0, 135.0)),
+            GridKind::Oblique => Some((0.0, 45.0)),
+            GridKind::Custom => None,
+        }
+    }
+}
+
+impl GridSettings {
+    /// The first and second axis's angles (degrees) the grid draws with:
+    /// horizontal and vertical outside Advanced mode.
+    pub fn axis_angles(&self) -> (f64, f64) {
+        if self.mode != GridMode::Advanced {
+            return (0.0, 90.0);
+        }
+        self.kind.angles().unwrap_or((self.angle_x, self.angle_y))
+    }
 }
 
 impl Default for GridSettings {
@@ -6557,6 +7405,24 @@ impl Default for GridSettings {
             baseline_color: crate::Color::rgb8(0x8F, 0xC7, 0xF0),
             pixel_color: crate::Color::rgb8(0xD9, 0xD9, 0xD9),
             pixel_opacity: 1.0,
+            mode: GridMode::Basic,
+            divisions_x: 1,
+            divisions_y: 1,
+            kind: GridKind::Standard,
+            angle_x: 0.0,
+            angle_y: 90.0,
+            gutter_x: 0.0,
+            gutter_y: 0.0,
+            uniform: false,
+            fixed_ratio: false,
+            third_axis: false,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            line_color: None,
+            line_opacity: 1.0,
+            sub_color: None,
+            sub_opacity: 0.5,
+            link_colors: true,
         }
     }
 }
@@ -6738,6 +7604,10 @@ pub struct Document {
     /// Review comments pinned to the pages (never printed or exported).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comments: Vec<Comment>,
+    /// Name and value pairs scripts and plugins keep with the drawing
+    /// (`ActiveDocument.Data`, #4137), like an object's own data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data: Vec<(String, String)>,
     /// Where the object found last by its id lay, so looking up the
     /// objects of a selection one after the other does not walk the
     /// whole drawing for each (never saved, never compared).
@@ -7149,6 +8019,7 @@ impl Document {
             cmyk_profile: None,
             inks: Vec::new(),
             comments: Vec::new(),
+            data: Vec::new(),
             find_hint: FindHint::default(),
         }
     }
@@ -7353,12 +8224,134 @@ impl Document {
         }
     }
 
+    /// The master page master layer `layer` belongs to, if any (#4733).
+    pub fn master_page_of(&self, layer: LayerId) -> Option<&MasterPage> {
+        self.metadata
+            .master_pages
+            .iter()
+            .find(|m| m.layers.contains(&layer))
+    }
+
+    /// The master page applied to `page`, if any (#4733).
+    pub fn master_page_on(&self, page: PageId) -> Option<&MasterPage> {
+        self.metadata
+            .master_pages
+            .iter()
+            .find(|m| m.pages.contains(&page))
+    }
+
+    /// Whether master layer `layer` shows on the page at 0-based position
+    /// `index`: its scope and page range allow it, and a layer of a master
+    /// page shows only on the pages that master page is applied to
+    /// (#4733).
+    pub fn layer_shows_on(&self, layer: &Layer, index: usize) -> bool {
+        if !layer.applies_to(index) {
+            return false;
+        }
+        if self.metadata.master_pages.is_empty() {
+            return true;
+        }
+        match self.master_page_of(layer.id) {
+            None => true,
+            Some(m) => self.pages.get(index).is_some_and(|p| m.pages.contains(&p.id)),
+        }
+    }
+
+    /// Whether master layer `layer` is one that pages can lack (a page
+    /// range or a master page) and the page at `index` lacks it: its
+    /// objects are not picked or listed there.
+    pub fn layer_hidden_on(&self, layer: &Layer, index: usize) -> bool {
+        (layer.page_range.is_some() || self.master_page_of(layer.id).is_some())
+            && !self.layer_shows_on(layer, index)
+    }
+
+    /// The objects of `page`'s own layers that differ from `before`'s, each
+    /// as it was and as it is now, when they are all that differs in what
+    /// the page draws (#4556): the same layers holding the same objects in
+    /// the same order, at the same place among as many pages, the master
+    /// layers, symbols, styles, fonts, inks and document settings as they
+    /// were (other pages are not drawn on it). `None` when
+    /// anything else changed (or nothing did) and the page must be drawn
+    /// again whole. Objects are compared whole, so a text that reflows
+    /// around a moved object counts as changed too.
+    pub fn drawn_changes_on_page<'a>(
+        &'a self,
+        before: &'a Document,
+        page: PageId,
+    ) -> Option<Vec<(&'a Shape, &'a Shape)>> {
+        if self.pages.len() != before.pages.len()
+            || self.master != before.master
+            || self.symbols != before.symbols
+            || self.object_styles != before.object_styles
+            || self.color_styles != before.color_styles
+            || self.fonts != before.fonts
+            || self.cmyk_profile != before.cmyk_profile
+            || self.inks != before.inks
+            || self.metadata != before.metadata
+        {
+            return None;
+        }
+        let at = self.page_index(page).ok()?;
+        let (now, was) = (&self.pages[at], before.pages.get(at)?);
+        if was.id != page {
+            return None;
+        }
+        let mut changed = Vec::new();
+        {
+            let Page {
+                id: _,
+                name: _,
+                size,
+                layers,
+                guides: _,
+                background,
+            } = now;
+            if *size != was.size || *background != was.background || layers.len() != was.layers.len() {
+                return None;
+            }
+            for (l, w) in layers.iter().zip(&was.layers) {
+                let Layer {
+                    id,
+                    name: _,
+                    visible,
+                    printable,
+                    locked: _,
+                    shapes,
+                    scope,
+                    page_range,
+                    in_front,
+                    desktop,
+                } = l;
+                if *id != w.id
+                    || *visible != w.visible
+                    || *printable != w.printable
+                    || *scope != w.scope
+                    || *page_range != w.page_range
+                    || *in_front != w.in_front
+                    || *desktop != w.desktop
+                    || shapes.len() != w.shapes.len()
+                {
+                    return None;
+                }
+                for (a, b) in w.shapes.iter().zip(shapes) {
+                    if a.id != b.id {
+                        return None;
+                    }
+                    if a != b {
+                        changed.push((a, b));
+                    }
+                }
+            }
+        }
+        (!changed.is_empty()).then_some(changed)
+    }
+
     pub fn layers_for_page(&self, page: PageId) -> Result<Vec<&Layer>> {
         let idx = self.page_index(page)?;
         let masters = |front: bool| {
             self.master
                 .iter()
-                .filter(move |l| l.scope.applies(idx) && l.in_front == front)
+                .filter(move |l| self.layer_shows_on(l, idx) && l.in_front == front)
         };
         let mut out: Vec<&Layer> = masters(false).collect();
         out.extend(self.pages[idx].layers.iter());
@@ -8126,17 +9119,29 @@ const SHALLOW_JSON_DEPTH: usize = 96;
 const DEEP_STACK: usize = 512 * 1024 * 1024;
 
 /// `f` run on a thread of its own with a [`DEEP_STACK`], its result (or
-/// its panic) passed back.
+/// its panic) passed back. Where the address space has no room for that
+/// stack (a 32-bit build), a smaller one, and failing that the caller's
+/// thread: a drawing deep enough to need more fails to read rather than
+/// the program stopping (#5081).
 pub fn on_deep_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("deep-drawing".into())
-            .stack_size(DEEP_STACK)
-            .spawn_scoped(scope, f)
-            .expect("a thread to read a deeply nested drawing")
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+    let slot = std::sync::Mutex::new(Some(f));
+    let take = || slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    for stack in [DEEP_STACK, DEEP_STACK / 8] {
+        let run = std::thread::scope(|scope| {
+            let started = std::thread::Builder::new()
+                .name("deep-drawing".into())
+                .stack_size(stack)
+                .spawn_scoped(scope, || take().map(|f| f()));
+            started.ok().map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        });
+        if let Some(Some(out)) = run {
+            return out;
+        }
+    }
+    match take() {
+        Some(f) => f(),
+        None => unreachable!("the task runs once"),
+    }
 }
 
 /// The JSON of a `.tdraw` text as a value, with the reader's nesting
@@ -8452,6 +9457,52 @@ mod index_keys {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pix_codes_are_written_as_banks_read_them() {
+        use super::{crc16_ccitt, pix_payload, QrCode, QrKind};
+        // The example of the payment code's published layout.
+        let p = pix_payload(
+            "123e4567-e12b-12d1-a456-426655440000",
+            "Fulano de Tal",
+            "BRASILIA",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(
+            p,
+            "00020126580014br.gov.bcb.pix0136123e4567-e12b-12d1-a456-426655440000\
+             5204000053039865802BR5913Fulano de Tal6008BRASILIA62070503***63041D3D"
+        );
+        // Accents off, tax number digits, amount with a comma, a
+        // reference and a message, names cut to their room.
+        let p = pix_payload(
+            "123.456.789-09",
+            "Gráfica São João Comunicação Visual Ltda",
+            "São José dos Campos",
+            "15,5",
+            "PED-0042",
+            "Pedido 42",
+        );
+        assert!(p.contains("0111123456789090209Pedido 42"), "{p}");
+        assert!(p.contains("540515.50"), "{p}");
+        assert!(p.contains("5925Grafica Sao Joao Comunica"), "{p}");
+        assert!(p.contains("6015Sao Jose dos Ca"), "{p}");
+        assert!(p.contains("62110507PED0042"), "{p}");
+        let crc = crc16_ccitt(p[..p.len() - 4].as_bytes());
+        assert!(p.ends_with(&format!("{crc:04X}")));
+        // A phone key keeps its plus; missing city: no code.
+        assert!(pix_payload("+55 (11) 91234-5678", "A", "B", "", "", "").contains("0114+5511912345678"));
+        assert_eq!(pix_payload("k", "A", " ", "", "", ""), "");
+        assert!(pix_payload("k", "A", "B", "0", "", "").contains("9865802BR"));
+        let q = QrCode {
+            kind: QrKind::Pix,
+            fields: vec!["k@x.br".into(), "Ana".into(), "Rio".into()],
+            ..QrCode::default()
+        };
+        assert!(q.payload().starts_with("000201"));
+    }
+
     /// #3559: a curve's box is measured from its own segments, without
     /// copying the curve; it is the box of the placed curve, turned,
     /// slanted and inside a turned group too, and empty for no segments.
@@ -9019,6 +10070,8 @@ mod tests {
                     padding: 0.0,
                     margins: None,
                     spacing: None,
+                    source_xlsx: None,
+                    rounding: None,
                 }),
             ),
         ];
@@ -9905,6 +10958,7 @@ mod tests {
             offset: crate::geometry::Vec2::new(2.0, -2.0),
             color: crate::Color::BLACK,
             gap: 0.0,
+            expand: 0.0,
         }];
         let clip = Shape::new(
             ShapeId(5),
@@ -10418,6 +11472,7 @@ mod tests {
             locked: true,
             hidden: true,
             name: Some("Fold".into()),
+            anchor: None,
         };
         let json = serde_json::to_string(&g).unwrap();
         assert!(json.contains("\"dir\":\"vertical\""));

@@ -218,6 +218,8 @@ struct Gen<'a> {
     lnames: Vec<String>,
     tmp: u32,
     statics: String,
+    /// [`crate::Options::keep_going`].
+    keep_going: bool,
 }
 
 pub fn generate(modules: &[Module], asts: &[ModuleAst], opts: &crate::Options) -> R<Program> {
@@ -238,6 +240,7 @@ pub fn generate(modules: &[Module], asts: &[ModuleAst], opts: &crate::Options) -
         lnames: modules.iter().map(|m| low(&m.name)).collect(),
         tmp: 0,
         statics: String::new(),
+        keep_going: opts.keep_going,
     };
     let mut out = String::from("\"use strict\";\n");
     let mut procedures = Vec::new();
@@ -476,6 +479,8 @@ impl<'a> Gen<'a> {
         match key.as_str() {
             "collection" => "new __v.Collection()".into(),
             "dictionary" => "new __v.Dictionary()".into(),
+            "filesystemobject" => "new __v.Fso()".into(),
+            "wshshell" | "iwshshell_class" => "new __v.WshShell()".into(),
             _ => {
                 let last = name.rsplit('.').next().unwrap_or(name);
                 let value = if is_js_ident(last) && !JS_BLOCK.contains(&last) {
@@ -1063,8 +1068,7 @@ impl<'a> Gen<'a> {
             return Ok(String::new());
         }
         let line = format!("__f.l={};", st.line);
-        let wrap = cx.onerror
-            && !matches!(
+        let wrappable = !matches!(
                 st.kind,
                 StmtKind::Label(_)
                     | StmtKind::OnErrorResumeNext
@@ -1077,8 +1081,21 @@ impl<'a> Gen<'a> {
                     | StmtKind::End
                     | StmtKind::Nop
             );
-        if !wrap {
+        if !wrappable || !(cx.onerror || self.keep_going) {
             return Ok(format!("{line}{code}\n"));
+        }
+        // Keep going: a statement that stops on what TraceDraw cannot do
+        // is skipped (and listed) when no handler of the procedure takes
+        // the error.
+        let skip = if self.keep_going {
+            "else if(__v.skip(__e,__f)){}"
+        } else {
+            ""
+        };
+        if !cx.onerror {
+            return Ok(format!(
+                "{line}try{{{code}\n}}catch(__e){{if(__e===__v.END||!__v.skip(__e,__f))throw __e;}}\n"
+            ));
         }
         let goto = if cx.sm {
             format!(
@@ -1089,7 +1106,7 @@ impl<'a> Gen<'a> {
             String::new()
         };
         Ok(format!(
-            "{line}try{{{code}\n}}catch(__e){{if(__e===__v.END)throw __e;__v.seterr(__e,__f);if(__oe===1){{}}{goto}else throw __e;}}\n"
+            "{line}try{{{code}\n}}catch(__e){{if(__e===__v.END)throw __e;__v.seterr(__e,__f);if(__oe===1){{}}{goto}{skip}else throw __e;}}\n"
         ))
     }
 
@@ -1378,6 +1395,11 @@ impl<'a> Gen<'a> {
             StmtKind::OnErrorResumeNext => "__oe=1;__v.Err.Clear();".into(),
             StmtKind::OnErrorGoTo0 => "__oe=0;__v.Err.Clear();".into(),
             StmtKind::OnErrorGoToMinus1 => "__inh=false;__v.Err.Clear();".into(),
+            // A handler inside a block cannot be jumped to from the error:
+            // errors are passed over, as with On Error Resume Next.
+            StmtKind::OnErrorGoTo(l) if !cx.labels.contains_key(&low(l)) => {
+                "__oe=1;__v.Err.Clear();".into()
+            }
             StmtKind::OnErrorGoTo(l) => {
                 let i = self.label_index(cx, l)?;
                 format!("__oe=2;__oeh={i};__v.Err.Clear();")
@@ -1385,6 +1407,14 @@ impl<'a> Gen<'a> {
             StmtKind::Resume(k) => {
                 if !cx.onerror {
                     return self.err(cx, "Resume without error handling");
+                }
+                if let ResumeKind::Label(l) = k {
+                    if !cx.labels.contains_key(&low(l)) {
+                        return Ok(format!(
+                            "__v.unsupported({});",
+                            js_string(&format!("Resume {l} (a label inside a block)"))
+                        ));
+                    }
                 }
                 let target = match k {
                     ResumeKind::Here => "__rs".to_string(),
@@ -1456,6 +1486,42 @@ impl<'a> Gen<'a> {
                 let e = self.expr(cx, e)?;
                 format!("__v.load({e});")
             }
+            StmtKind::File {
+                op,
+                args,
+                items,
+                targets,
+            } => {
+                let mut a = Vec::new();
+                for x in args {
+                    a.push(self.expr(cx, x)?);
+                }
+                let f = op.runtime();
+                match op {
+                    FileOp::Print | FileOp::Write => {
+                        let mut parts = Vec::new();
+                        for (e, sep) in items {
+                            let e = self.expr(cx, e)?;
+                            let sep = match sep {
+                                Some(';') => "\";\"",
+                                Some(',') => "\",\"",
+                                _ => "\"\"",
+                            };
+                            parts.push(format!("[{e},{sep}]"));
+                        }
+                        format!("__v.{f}({},[{}]);", a.join(","), parts.join(","))
+                    }
+                    FileOp::Input | FileOp::LineInput => {
+                        let mut s = String::new();
+                        for t in targets {
+                            s.push_str(&self.assign(cx, t, format!("__v.{f}({})", a.join(",")), false)?);
+                        }
+                        s
+                    }
+                    FileOp::Close => format!("__v.{f}([{}]);", a.join(",")),
+                    _ => format!("__v.{f}({});", a.join(",")),
+                }
+            }
             StmtKind::Unsupported(what) => format!("__v.unsupported({});", js_string(what)),
         })
     }
@@ -1524,6 +1590,13 @@ impl<'a> Gen<'a> {
             Expr::Bang(base, name) => {
                 let b = self.expr(cx, base)?;
                 Ok(format!("__v.setIdx({b},[{}],{value});", js_string(name)))
+            }
+            // `List() = Split(...)`: the whole array of a variable (#4512).
+            Expr::Call(callee, args)
+                if args.is_empty()
+                    && matches!(callee.as_ref(), Expr::Ident(n) if matches!(self.resolve(cx, n), Res::Var { .. })) =>
+            {
+                self.assign(cx, callee, value, set)
             }
             Expr::Call(callee, args) => {
                 let a = self.plain_args(cx, args)?;
@@ -2189,8 +2262,8 @@ fn uses_jumps(stmts: &[Stmt]) -> bool {
 }
 
 /// Every GoTo target is a label of the procedure's top level or of a
-/// statement list the GoTo is in; On Error GoTo and Resume go to labels
-/// of the top level.
+/// statement list the GoTo is in; On Error GoTo and Resume to a label of
+/// a block they are in compile too (see `stmt_kind`).
 fn check_jumps(
     stmts: &[Stmt],
     labels: &HashMap<String, usize>,
@@ -2205,15 +2278,18 @@ fn check_jumps(
         .collect();
     inner.push(here);
     for s in stmts {
-        let (target, any) = match &s.kind {
-            StmtKind::GoTo(l) => (Some(l), true),
-            StmtKind::OnErrorGoTo(l) => (Some(l), false),
-            StmtKind::Resume(ResumeKind::Label(l)) => (Some(l), false),
-            _ => (None, false),
+        let target = match &s.kind {
+            StmtKind::GoTo(l) | StmtKind::OnErrorGoTo(l) | StmtKind::Resume(ResumeKind::Label(l)) => {
+                Some(l)
+            }
+            _ => None,
         };
         if let Some(l) = target {
             let k = low(l);
-            let found = labels.contains_key(&k) || (any && inner.iter().any(|ls| ls.contains(&k)));
+            // On Error GoTo and Resume to a label of a block they are in
+            // (#4315: a macro whose handler and label sit inside an If):
+            // compiled, see `stmt_kind`.
+            let found = labels.contains_key(&k) || inner.iter().any(|ls| ls.contains(&k));
             if !found {
                 inner.pop();
                 return Err((s.line, l.clone()));
@@ -2246,15 +2322,18 @@ fn check_jumps(
     Ok(())
 }
 
-/// Whether declared function `api` writes into a string argument.
+/// Whether declared function `api` writes into an argument (a string
+/// buffer, or a number passed by reference).
 fn writes_back(api: &str) -> bool {
-    api.starts_with("urldownloadtocachefile")
+    api.starts_with("urldownloadtocachefile") || api.starts_with("getvolumeinformation")
 }
 
 /// A call of a declared Windows API procedure (`api` the library's name
 /// for it, lowercase) with the arguments `args`: ShellExecute opens a web
 /// address with the system (`__v.shellexecute`, #2165), as macros do to
-/// show their makers' pages; the others are not supported here.
+/// show their makers' pages; GetVolumeInformation gives the volume's
+/// serial number (`__v.volumeinfo`, #4512), which licensed macros show
+/// and check; the others are not supported here.
 fn declared_call(name: &str, api: &str, args: &str) -> String {
     match api {
         "shellexecute" | "shellexecutea" | "shellexecutew" => {
@@ -2265,6 +2344,9 @@ fn declared_call(name: &str, api: &str, args: &str) -> String {
         }
         "urldownloadtocachefile" | "urldownloadtocachefilea" | "urldownloadtocachefilew" => {
             format!("__v.urldownload([{args}],true)")
+        }
+        "getvolumeinformation" | "getvolumeinformationa" | "getvolumeinformationw" => {
+            format!("__v.volumeinfo([{args}])")
         }
         _ => format!(
             "__v.unsupported({})",

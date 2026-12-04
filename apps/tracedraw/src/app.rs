@@ -421,6 +421,11 @@ pub enum Drag {
         /// snapped axis alone, so the side stays on what it snapped to
         /// (#2004).
         snapped: (bool, bool),
+        /// The axes, x and y, on which the selection has no size of its
+        /// own (a perfectly vertical or horizontal line: its box is only
+        /// as wide as its outline). They are kept at 100 %: scaled about
+        /// the box's edge, the line was flung sideways ever faster (#4173).
+        flat: (bool, bool),
         /// Where the selection stood when the handle was grabbed, built
         /// once the handle has left the snapping radius of its start: the
         /// handle then snaps to the selection's own nodes and edges as
@@ -667,6 +672,15 @@ pub enum Drag {
     /// The mirror lines of the symmetry being edited, dragged with the
     /// Pick tool: moved (the centre follows the pointer) or, from a
     /// turning handle, turned about the centre.
+    /// One of the document grid's axis controls dragged with the Pick
+    /// tool from `from` (page space), the grid as it was, an arrow
+    /// spanning `cells` cells (#4395).
+    GridAxis {
+        part: crate::grid_axis::AxisPart,
+        from: Point,
+        start: tracedraw_core::document::GridSettings,
+        cells: f64,
+    },
     /// A handle of the selected object's Grid effect dragged with the
     /// Pick tool, from `from` (page space), the grid as it was.
     GridHandle {
@@ -996,6 +1010,9 @@ pub struct Clipboard {
     /// Guidelines copied with no objects selected: pasted where they were
     /// (#376).
     pub guides: Vec<tracedraw_core::document::Guide>,
+    /// The centre of the page copied from: pasted on a page of another
+    /// size, the objects keep their place from the page's centre (#4755).
+    pub page_center: Option<Point>,
 }
 
 /// Centres of rotation the user moved. One object's is kept in the
@@ -1029,12 +1046,32 @@ pub const IMPORT_EXTENSIONS: &[&str] = &[
     "tsv", "pmd", "pm6", "p65", "png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "jxl",
 ];
 
-/// The memory the undo steps of one drawing may hold before the oldest
-/// go (the newest always stays), next to Undo levels' step count.
+/// The least memory the undo steps of one drawing may hold before the
+/// oldest go (the newest always stays), next to Undo levels' step count.
 #[cfg(not(target_arch = "wasm32"))]
 pub const UNDO_MEMORY: usize = 1 << 30;
 #[cfg(target_arch = "wasm32")]
 pub const UNDO_MEMORY: usize = 256 << 20;
+
+/// The memory the undo steps of one drawing may hold: a third of the
+/// machine's memory, and never less than [`UNDO_MEMORY`]. Each step keeps
+/// a copy of the drawing, so with 1 GB a drawing of half a million
+/// objects (about 2 KB each) had room for its newest step only, and Undo
+/// went back one step and no further (#4845).
+pub fn undo_memory() -> usize {
+    #[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
+    {
+        UNDO_MEMORY
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
+    {
+        static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *BYTES.get_or_init(|| {
+            let third = crate::opening::total_ram() / 3;
+            usize::try_from(third).unwrap_or(usize::MAX).max(UNDO_MEMORY)
+        })
+    }
+}
 
 /// Auto-backups being written on a thread: the folder, and each file's
 /// name and the drawing's state it holds with how its write went.
@@ -1151,6 +1188,9 @@ pub struct App {
     pub drop_frame: Option<ShapeId>,
     /// W and K held during that move.
     pub drop_keys: (bool, bool),
+    /// The W key itself held during that move: a closed object under the
+    /// pointer becomes a new clip frame holding the selection (#4227).
+    pub drop_new_frame: bool,
     /// Alt (the fill) or Alt+Shift (the outline) held while the selection
     /// is moved with the left button: a release over another object
     /// copies that onto it, as the right-button drop menu does, and the
@@ -1164,6 +1204,11 @@ pub struct App {
     /// A paste event or paste shortcut press came and its key is still
     /// down (see `interaction::paste_without_text`).
     pub paste_seen: bool,
+    /// A system clipboard read and picture preparation running in the background.
+    pub clipboard_paste: Option<crate::clipboard::PendingPaste>,
+    /// The clipboard's text being read off the window's thread for the
+    /// text being edited, and that text (#4636).
+    pub text_paste_read: Option<(std::sync::mpsc::Receiver<Option<String>>, ShapeId)>,
     pub curve: Option<CurveInProgress>,
     /// Undo and redo steps of `curve`, node by node.
     pub curve_steps: CurveSteps,
@@ -1262,6 +1307,15 @@ pub struct App {
     /// The view each page of the drawing was last shown with in this
     /// window, so going back to a page shows it as it was left (#3434).
     pub page_views: std::collections::HashMap<PageId, crate::view::View>,
+    /// A bitmap effect whose settings the Effects docker holds instead of
+    /// its dialog (#4253), and the selection it was opened for.
+    pub fx_panel: Option<crate::ui::effect_dialog::EffectState>,
+    pub fx_panel_sel: Vec<ShapeId>,
+    /// The values each Layer Effects entry was last given, so an effect
+    /// taken away with its × (or a new object's) starts again from them
+    /// instead of the defaults (#4242).
+    pub layer_fx_last:
+        std::collections::HashMap<crate::ui::layer_effects::Kind, tracedraw_core::live::Effect>,
     /// Set the view of Options > Display > View when a drawing opens
     /// with the next fit (a drawing just opened or made, #1134).
     pub open_view_pending: bool,
@@ -1269,6 +1323,15 @@ pub struct App {
     pub nudge_mm: f64,
     pub show_rulers: bool,
     pub show_grid: bool,
+    /// The grid's axis controls on the canvas: its origin and the ends of
+    /// its two axes drag with the Pick tool (Grid panel, #4395).
+    pub grid_axis_controls: bool,
+    /// The grid while its axis controls are dragged (#4395): drawn and
+    /// snapped to in place of the document's, which takes it at the
+    /// release in one step.
+    pub grid_live: Option<tracedraw_core::document::GridSettings>,
+    /// The Grid panel's name field for a new preset (#4395).
+    pub grid_preset_name: String,
     pub show_status_bar: bool,
     pub show_dockers: bool,
     /// Shift, Ctrl and Alt held from the keys on the drawing, for a
@@ -1307,6 +1370,10 @@ pub struct App {
     pub duplicate_offset: Vec2,
     /// Q held down on its own: all snapping off while it is held (#3072).
     pub snap_held_off: bool,
+    /// When the last press or repeat of Q held on its own came (input
+    /// time, seconds); a hold whose release never reached the window
+    /// ends when the repeats stop (#4466).
+    pub snap_hold_seen: Option<f64>,
     /// The last Duplicate: each original and its copy. While the copies
     /// are the selection, the next Duplicate repeats what was done to
     /// them since (moved, scaled, turned), as the reference program's
@@ -1394,6 +1461,8 @@ pub struct App {
     /// Block shadow colour and gap for the next drag.
     pub block_shadow_color: Color,
     pub block_shadow_gap: f64,
+    /// How far the Block Shadow tool grows a new shadow all round (#4378).
+    pub block_shadow_expand: f64,
     /// Inner shadow colour, opacity (0..1), feathering (mm) and merge
     /// mode for the next drag (#2473).
     pub inner_shadow: InnerShadowStyle,
@@ -1437,6 +1506,18 @@ pub struct App {
     pub last_transform_each: crate::ui::transform_each::TransformEach,
     /// The Light Flare settings used last.
     pub last_flare: crate::ui::flare::Flare,
+    /// Object > Insert > Calendar's settings, for the next one (#4662).
+    pub last_calendar: crate::ui::calendar::Calendar,
+    /// Object > Insert > Impact Lines' settings (#4850).
+    pub last_impact: crate::ui::impact::Impact,
+    /// File > Import as Contact Sheet's settings (#4977).
+    pub last_contact_sheet: crate::ui::contact_sheet::ContactSheet,
+    /// Object > Clip Frame > Photo Collage's settings (#4903).
+    pub last_collage: crate::ui::collage::Collage,
+    /// The Serial Numbers settings used last.
+    pub last_serials: crate::ui::serials::Serials,
+    /// The settings of the chart inserted last.
+    pub last_chart: Option<crate::chart::ChartSpec>,
     pub blend_steps: u32,
     /// The Blend docker's options for the next blend (and the shown one).
     pub blend_options: tracedraw_core::live::BlendOptions,
@@ -1495,11 +1576,18 @@ pub struct App {
     pub eyedropper_groups: crate::eyedropper::AttrGroups,
     /// Apply mode (after a sample) versus Select mode.
     pub eyedropper_apply: bool,
+    /// Shift held alone with the Colour Eyedropper since it went down
+    /// (no click or other key yet): let go, it switches Select and Apply
+    /// (#4723). `None` while Shift is up.
+    pub eyedropper_shift_tap: Option<bool>,
     /// Bitmap sample box side in pixels: 1, 2 or 5.
     pub eyedropper_sample: u32,
     /// Sample from Screen: the next click anywhere in the window samples
     /// the colour shown there (#3040).
     pub eyedropper_screen: bool,
+    /// The colour eyedropper started from the status bar's outline part
+    /// (#4671): the colour goes to the outline without Shift.
+    pub eyedropper_to_outline: bool,
     /// The Shape tool's Bulge, percent: 100 bows a segment into a quarter
     /// circle, negative the other way (#3335).
     pub segment_bulge: f64,
@@ -1542,6 +1630,9 @@ pub struct App {
     /// All colours of a palette at once (the expand button): which row.
     pub palette_expanded: Option<crate::ui::palette::Row>,
     pub raster: std::cell::RefCell<crate::raster::Raster>,
+    /// The low-resolution picture of an object whose contour or shadow
+    /// is dragged (D#4226).
+    pub effect_preview: std::cell::RefCell<Option<crate::effect_drag_preview::EffectPreview>>,
     /// The page's picture while nodes or a segment are dragged with the
     /// Shape tool (#1259): the drawing as it was before the drag is
     /// what the page shows, the edited curve following the pointer as
@@ -1554,6 +1645,11 @@ pub struct App {
     /// plain objects' geometric bounds measured once per change of the
     /// drawing share it (see [`App::plain_bounds_cached`], #3559).
     pub visual_cache: std::cell::RefCell<(u64, std::collections::HashMap<ShapeId, Rect>)>,
+    /// The letters of each text clicked at, as curves in page space,
+    /// for "Pick text only on its letters" (#4956); kept until the
+    /// drawing changes.
+    pub letters_cache:
+        std::cell::RefCell<(u64, std::collections::HashMap<ShapeId, tracedraw_core::geometry::BezPath>)>,
     /// The Edit Fill dialog's fill is shown on the selection as an engine
     /// preview (#436).
     pub fill_preview: bool,
@@ -1569,6 +1665,10 @@ pub struct App {
     /// and the selection they were gathered for (see
     /// [`App::selected_rc`]).
     pub selected_cache: std::cell::RefCell<Option<SelectedCache>>,
+    /// Where the page's paragraph text frames and empty clip frames
+    /// are, for the frames and marks drawn over the canvas, kept while
+    /// the drawing and page stay the same.
+    pub(crate) canvas_markers: std::cell::RefCell<crate::canvas::CanvasMarkers>,
     /// Mesh guides flattened at the current zoom, reused while panning
     /// and between frames; only changed edges need new subdivision.
     pub mesh_grid_cache: std::cell::RefCell<crate::canvas::MeshGridCache>,
@@ -1651,6 +1751,11 @@ pub struct App {
     /// with no preview (#1136).
     pub fit_path_for: Option<(Option<u64>, Vec<ShapeId>)>,
     pub fit_path_edited: bool,
+    /// Local state of the reusable sprayer preset controls.
+    pub sprayer_preset_pick: Option<usize>,
+    pub sprayer_preset_name: String,
+    pub(crate) sprayer_library: crate::sprayer_presets::LibraryBrowser,
+    pub(crate) sprayer_preset_pictures: Vec<Option<crate::sprayer_presets::Thumbnail>>,
     /// The Fit Objects to Path preview and what it was worked out for.
     pub fit_path_preview: Option<(crate::ops2::FitPreviewKey, Vec<tracedraw_core::BezPath>)>,
     /// Outlines a docker previews on the canvas this frame (page space).
@@ -1660,6 +1765,10 @@ pub struct App {
     pub docker_preview_point: Option<Point>,
     /// The point the pointer snapped to this frame, for its mark.
     pub snap_mark: std::cell::Cell<Option<crate::snap_points::Target>>,
+    /// The outline points of the selection a move snaps to slanted
+    /// guidelines with, for the drawing revision and selection they were
+    /// taken at (#4383).
+    pub snap_outline: std::cell::RefCell<Option<((u64, Vec<ShapeId>), std::rc::Rc<Vec<Point>>)>>,
     /// The alignment and dynamic guides to draw this frame.
     pub live_guides: std::cell::RefCell<crate::live_guides::Overlay>,
     /// The snap points the pointer acquired, newest first: dynamic guides
@@ -1668,6 +1777,9 @@ pub struct App {
     /// The other objects' boxes for alignment guides, kept while the
     /// drawing, the page, the view and the objects left out stay the same.
     pub align_cache: std::cell::RefCell<Option<crate::snap::AlignCache>>,
+    /// The snapping geometry of the page's objects in pieces with their
+    /// boxes, kept for the drawing's revision (#4905).
+    pub snap_pieces: std::cell::RefCell<crate::snap::SnapPieces>,
     pub dialog: crate::ui::dialogs::Dialog,
     /// The Help page of the dialog being drawn, for its "?" button
     /// (`help.rs`).
@@ -1699,6 +1811,11 @@ pub struct App {
     pub dialog_return: Option<Box<crate::ui::dialogs::Dialog>>,
     /// The Import PDF question was answered for the file about to be read.
     pub pdf_text_chosen: bool,
+    /// Files picked together in File > Open still to open, each once the
+    /// dialog the one before asked (a PDF's text question) is answered
+    /// (#4954: the second PDF's question took the place of the first's,
+    /// so only one of several PDFs opened).
+    pub open_queue: std::collections::VecDeque<PathBuf>,
     /// The PDF about to be opened comes in as pictures (#2570).
     pub pdf_open_picture: Option<crate::ui::pdf_import_dialog::PdfOpenPicture>,
     /// The pictures of the PDF just opened that came in smaller than the
@@ -1721,6 +1838,9 @@ pub struct App {
     /// Where the pointer was (page) when a selection box was last moved
     /// with the right button held during its drag (#2050).
     pub marquee_moved_from: Option<Point>,
+    /// The right button went down while a node or handle was dragged
+    /// (#4541): the drag then runs until the left button goes up.
+    pub right_in_node_drag: bool,
     /// An indent marker of the tab ruler being dragged (#1993).
     pub indent_drag: Option<crate::tab_ruler::IndentDrag>,
     /// The right click that opened the context menu was on the tab ruler:
@@ -1761,6 +1881,9 @@ pub struct App {
     pub pixel_edit: Option<Box<crate::pixel_edit_app::PixelEdit>>,
     /// The brush settings of picture editing, kept between pictures.
     pub pixel_opts: crate::pixel_edit::BrushOpts,
+    /// The layers of pictures edited inside, kept after Finish while the
+    /// drawings are open (#4112).
+    pub pixel_kept: crate::pixel_keep::KeptLayers,
     pub show_guides: bool,
     /// Selected guidelines of the active page (indices).
     pub selected_guides: Vec<usize>,
@@ -1801,6 +1924,11 @@ pub struct App {
     pub preview_session: Option<crate::ui::preview::PreviewSession>,
     /// File > Print Preview, while it is open.
     pub print_preview: Option<crate::ui::print_preview::PrintPreview>,
+    /// The Print dialog's own preview, while it shows (#4837).
+    pub print_inline: Option<crate::ui::print_preview::InlinePreview>,
+    /// The poster's tiles shown on the page, set in the Print dialog:
+    /// the tiling and the print scale (#4562).
+    pub print_tiles: Option<(crate::imposition::Tiling, f64)>,
     /// The printer list being read off the interface's thread for the
     /// Print dialog, and the last list read (#614).
     pub printer_fetch: Option<std::sync::mpsc::Receiver<Vec<crate::printers::Printer>>>,
@@ -1813,6 +1941,8 @@ pub struct App {
     /// A large `.tdraw` being read off the interface's thread, with its
     /// progress window (#2849).
     pub opening: Option<crate::opening::Opening>,
+    /// More drawings to read that way after it, in their order (#4496).
+    pub opening_next: Vec<(PathBuf, String)>,
     /// A large drawing being written off the interface's thread (#4011):
     /// while it is, nothing typed or clicked reaches the drawing.
     pub saving: Option<crate::saving::Saving>,
@@ -1834,6 +1964,9 @@ pub struct App {
     pub(crate) open_noticed: Option<PathBuf>,
     /// What that read gave, for the open it finishes.
     pub opened_read: Option<(PathBuf, crate::opening::OpenRead)>,
+    /// The next `.cdr` file opened is read even where it is damaged: the
+    /// user asked to open it anyway (#4332).
+    pub open_damaged_anyway: bool,
     /// Manual two-sided printing: the settings of a print whose fronts
     /// went out, while the prompt to turn the stack over shows.
     pub duplex_backs: Option<crate::ui::dialogs::PrintState>,
@@ -1843,6 +1976,10 @@ pub struct App {
     /// start on the system's default again unless Printing remembers the
     /// last choices (#2056).
     pub printer_last: Option<String>,
+    /// The Print dialog's range set when Apply was pressed (range, pages,
+    /// odd or even, copies), which the next Print dialog of this session
+    /// starts with; not kept across runs (#4531).
+    pub print_range_applied: Option<(usize, String, usize, u32)>,
     pub preview_selected_only: bool,
     pub page_sorter: bool,
     /// View > Multipage View: every page laid out beside the current one.
@@ -1948,6 +2085,12 @@ pub struct App {
     /// handed to programs, with their time stamps when handed over; one
     /// that is saved comes into the drawing.
     pub object_files: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
+    /// Tables' workbooks open in the spreadsheet program (#4145): saved
+    /// there, they give their tables the cells again.
+    pub table_files: Vec<crate::table_external::TableFile>,
+    /// Embedded files out for editing (#4491), watched with the linked
+    /// pictures.
+    pub embedded_out: Vec<crate::embed_file::EmbeddedOut>,
     /// Session recovery: this session's marker in the auto-backup folder
     /// (made on the first frame; in a browser once its storage is read).
     pub session: Option<crate::recovery::Session>,
@@ -2010,6 +2153,13 @@ pub struct App {
     pub pending_copy_effect: Option<crate::copy_effect::CopyKind>,
     /// Copy Envelope Properties waits for the object to copy from.
     pub pending_copy_envelope: bool,
+    /// Replace with Object (false) or with Clones (true) waits for the
+    /// object to replace the selection with (#4220).
+    pub pending_replace: Option<bool>,
+    /// Copy Contents From waits for the clip frame to copy from (D#4221).
+    pub pending_copy_clip: bool,
+    /// Scale to Known Size's last choices (#4215).
+    pub scale_known: crate::scale_known::ScaleKnown,
     /// Copy Fill on the Interactive Fill bar: the next click picks the
     /// object whose fill the selection takes (#2471).
     pub pending_copy_fill: bool,
@@ -2057,12 +2207,19 @@ pub struct App {
     pub drop_menu: Option<crate::drop_menu::DropMenu>,
     /// Objects docker: layers shown closed, groups shown open.
     pub objects_collapsed: std::collections::HashSet<tracedraw_core::LayerId>,
+    /// The layers the Objects panel has listed, so a new one can start
+    /// collapsed (#4640).
+    pub objects_seen_layers: std::collections::HashSet<(u64, tracedraw_core::LayerId)>,
     pub objects_open_groups: std::collections::HashSet<ShapeId>,
     /// Objects docker: the pages and the Master Page nodes shown closed.
     pub objects_closed_pages: std::collections::HashSet<tracedraw_core::PageId>,
     pub objects_master_closed: bool,
+    pub objects_ranges_closed: bool,
     /// Objects docker: the cached thumbnails of the objects.
     pub object_thumbs: crate::object_thumbs::ObjectThumbs,
+    /// The frame the pointer was last over the Objects panel's list: F2
+    /// there renames the selected row in place instead of zooming (#4472).
+    pub objects_hover_frame: Option<u64>,
     /// Symbols docker: the cached pictures of the symbols (#3249).
     pub symbol_thumbs: crate::object_thumbs::ObjectThumbs,
     /// The last Symbolize Similar / Replace Symbol result, shown under
@@ -2118,6 +2275,11 @@ pub struct App {
     /// after the number of commands recorded before it.
     pub recorded_lines: Vec<(usize, String)>,
     pub workspace: Workspace,
+    /// Window > Workspace > Custom: the layout kept and whether it is the
+    /// one in use (kept here as well as in the settings, which Options
+    /// replaces with its own copy on OK).
+    pub custom_workspace: Option<crate::workspace_file::WorkspaceFile>,
+    pub custom_workspace_on: bool,
     pub palettes: Vec<crate::palette::Palette>,
     pub visible_palettes: Vec<usize>,
     /// The palettes locked in the Palette Manager (indices into
@@ -2160,6 +2322,8 @@ pub struct App {
     #[cfg(not(target_arch = "wasm32"))]
     pub mcp_link: Option<crate::mcp_link::Link>,
     pub find_state: crate::ui::dialogs::FindReplaceState,
+    /// Combined criteria for the Select Same docker.
+    pub select_same: crate::select_same::SelectSameState,
     pub step_repeat: crate::ops2::StepRepeat,
     /// Repeat Copies' preview of the copies (#1197): the cached
     /// outlines, whether the panel asked for it this frame, and whether
@@ -2211,6 +2375,10 @@ pub struct App {
     /// frame (screen space), for the tests (#1202).
     pub crop_button_rects: Option<(egui::Rect, egui::Rect)>,
     pub transparency_default: crate::effects_ui::TransparencySettings,
+    /// The Transparency tool's way of working, picked on its bar: a click
+    /// makes the whole object evenly transparent (Uniform), or a drag
+    /// lays a gradient across it (the default).
+    pub transparency_uniform_mode: bool,
     /// The Glyphs docker's font and character range.
     pub glyph_font: String,
     pub glyph_range: usize,
@@ -2225,8 +2393,20 @@ pub struct App {
     /// they came out: its envelope and other effects, shadow, opacity and
     /// name go back onto it when the editing ends (#4070).
     pub clip_edit_shell: Option<tracedraw_core::Shape>,
+    /// The clip frames being edited round the one edited now, outermost
+    /// first, when a clip frame inside another is edited (#4110): each
+    /// with what was outside it and its look kept aside. Finishing the
+    /// inner one goes back to editing the one round it.
+    pub clip_edit_outer: Vec<(
+        ShapeId,
+        std::collections::HashSet<ShapeId>,
+        Option<tracedraw_core::Shape>,
+    )>,
     /// The Table tool's drag and bar choices.
     pub table_ui: crate::table_tool::TableUi,
+    /// Pages chosen together in the Multipage View and the Pages panel
+    /// (#4739).
+    pub page_batch: crate::page_batch::PageBatch,
     pub missing_fonts: Vec<String>,
     /// Ask which font draws each missing family after a drawing opens
     /// (the Missing Fonts dialog, #936): the windowed application only;
@@ -2239,6 +2419,8 @@ pub struct App {
     pub shelf: crate::shelf::Shelf,
     /// The Export docker's assets.
     pub export_assets: crate::export_assets::ExportAssets,
+    /// The compact Quick Export docker's choices.
+    pub quick_export: crate::quick_export::QuickExportState,
     /// A colour dragged from a palette (`Some(None)`: No Color).
     pub palette_drag: Option<Option<Color>>,
     /// The fill being dragged from the status bar onto an object.
@@ -2248,6 +2430,14 @@ pub struct App {
     /// Where the Color Styles docker is this frame, for objects let go
     /// on it (#2625).
     pub color_styles_rect: Option<egui::Rect>,
+    /// The layer rows of the Objects docker this frame and where they
+    /// are, for objects dragged from the drawing and let go on one
+    /// (#4838).
+    pub objects_layer_rows: Vec<(tracedraw_core::LayerId, egui::Rect)>,
+    /// Where the Objects docker's list is this frame: objects dragged
+    /// from the drawing over it are bound for a layer row, so the view
+    /// does not scroll at the window's edge meanwhile (#4838).
+    pub objects_docker_rect: Option<egui::Rect>,
     /// The styles picked in the Color Styles docker (#778).
     pub color_styles_sel: Vec<usize>,
     /// Where the bars of the user's own palettes were last drawn, by
@@ -2321,6 +2511,9 @@ pub struct App {
     pub left_inner_dockers: DockerColumn,
     /// Dockers floating over the window, each in a window of its own.
     pub floating_dockers: Vec<FloatingDocker>,
+    /// A floating docker chosen again in Window > Panels, brought in
+    /// front of the others on the next frame (#4352).
+    pub raise_docker: Option<DockerTab>,
     /// Panels whose window of their own was closed: opened again, each
     /// comes back in that window, where it was (#3950).
     pub closed_own_windows: Vec<FloatingDocker>,
@@ -2331,6 +2524,9 @@ pub struct App {
     /// [`DockerPlace::column_index`]), the two stacked in the column's
     /// height (#2312).
     pub docker_stacks: [DockerStack; 4],
+    /// Dockers locked in front of their column (#3953): a docker opened
+    /// there goes under a locked one instead of taking its place.
+    pub locked_dockers: Vec<DockerTab>,
     /// A docker being moved by its tab or its title (see ui/dockers.rs).
     pub docker_drag: Option<DockerDrag>,
     /// The default column's front tab and whether it was open, as the
@@ -2383,6 +2579,14 @@ pub struct App {
     /// The document revision blends were last brought up to date with
     /// their end objects (see [`App::refresh_blends`]).
     pub blends_checked: u64,
+    /// The drawing's revision when the patterns along paths last
+    /// followed their pattern objects (see
+    /// [`App::refresh_path_patterns`]), and the object and revision of the
+    /// last settings change made in the panel (#4586).
+    pub path_patterns_checked: u64,
+    pub path_pattern_step: Option<(ShapeId, u64)>,
+    /// The Palette Generator panel's palette (#4564).
+    pub palette_gen: crate::palette_gen::Generator,
     /// The drawing's revision when the live fits last followed their
     /// paths and objects (see [`App::refresh_live_fits`]).
     pub live_fits_checked: u64,
@@ -2405,6 +2609,9 @@ pub struct App {
     /// Shape Recognition's levels and Sketch's settings (their bars).
     pub recognize: crate::recognize::RecognizeSettings,
     pub sketch: crate::recognize::SketchSettings,
+    /// The curve the Sketch tool drew last since it was chosen: only it is
+    /// continued by a stroke started at its end (#4679).
+    pub sketch_last: Option<ShapeId>,
     /// The revision, objects and effect kind of the last effect edit from
     /// a panel or bar, so a slider drag is one undo step.
     pub effect_edit_step: Option<(u64, Vec<ShapeId>, String)>,
@@ -2425,6 +2632,9 @@ pub struct App {
     pub fill_node: Option<usize>,
     /// A font shown in the drawing while a font list points at it.
     pub live_font: Option<crate::ui::font_list::LiveFont>,
+    /// A transparency merge mode shown on the selection while the list
+    /// points at it, and the one in use before (#4469).
+    pub live_merge: Option<(tracedraw_core::live::MergeMode, tracedraw_core::live::MergeMode, egui::Id)>,
     /// A variable font axis slider is being dragged: the text shows its
     /// value as a preview the history does not keep (#870).
     pub live_axis: bool,
@@ -2454,6 +2664,9 @@ pub struct App {
     /// group close off as a live fill of the group, which follows its
     /// lines when they move ([`tracedraw_core::live_paint`]).
     pub area_fill_live: bool,
+    /// The live fill a Ctrl+click chose (#4300): its group and its index
+    /// among the group's fills ([`crate::live_fill_pick`]).
+    pub live_fill_pick: Option<(ShapeId, usize)>,
     /// Smart Fill with Use Guidelines on: the guidelines the page shows
     /// close off areas too, as in the Shape Builder (#3863).
     pub area_fill_guides: bool,
@@ -2485,8 +2698,19 @@ pub struct App {
     pub vector_mosaic: crate::vector_mosaic::VectorMosaicSettings,
     /// The Symbol Scatter docker's settings (and picked symbols).
     pub symbol_scatter: crate::symbol_scatter::ScatterSettings,
+    /// The symbol brush's stroke: where the nib was last, and whether the
+    /// stroke has made its undo step yet.
+    pub symbol_brush_last: Option<Point>,
+    pub symbol_brush_stepped: bool,
+    /// The Export docker's Add Slices grid: rows and columns each
+    /// selected object's area is cut into.
+    pub slice_grid: (u32, u32),
     /// The Frame Generator docker's settings.
     pub frame_gen: crate::frame_gen::FrameSettings,
+    /// The Mockup docker's settings (Effects > Mockup).
+    pub mockup: crate::mockup::MockupSettings,
+    /// The Math Shapes docker's settings (Window > Panels > Math Shapes).
+    pub math: crate::math_shapes::MathSettings,
     /// The 3D Revolve and Inflate docker's settings (and picked art).
     pub shape_3d: crate::shape3d::Settings3d,
     /// The Picture Mosaic docker's settings and indexed library.
@@ -2661,8 +2885,11 @@ pub enum DockerTab {
     ColorStyles,
     ObjectStyles,
     FindReplace,
+    SelectSame,
     Scripts,
     Palettes,
+    /// Fills kept for later (#4508).
+    FillGallery,
     Lens,
     Blend,
     Contour,
@@ -2676,6 +2903,7 @@ pub enum DockerTab {
     Symbols,
     Pages,
     Guidelines,
+    Grid,
     Fonts,
     FontSampler,
     Corners,
@@ -2685,11 +2913,18 @@ pub enum DockerTab {
     VectorMosaic,
     PictureMosaic,
     ShapeGenerator,
+    /// Pattern Along Path (#4586).
+    PathPattern,
+    /// Palette Generator (#4564).
+    PaletteGenerator,
+    MathShapes,
     SymbolScatter,
     FrameGenerator,
+    Mockup,
     Shape3d,
     Shelf,
     Export,
+    QuickExport,
     Comments,
     AiGenerate,
     Effects,
@@ -2705,6 +2940,10 @@ pub enum DockerTab {
     PixelImage,
     PixelHistogram,
     PixelHints,
+    /// A window of another program docked as a panel
+    /// (external_panel.rs): kept out of [`DockerTab::ALL`] and the menus,
+    /// opened only by that program.
+    External,
 }
 
 impl DockerTab {
@@ -2720,7 +2959,7 @@ impl DockerTab {
         DockerTab::PixelHistogram,
     ];
 
-    pub const ALL: [DockerTab; 48] = [
+    pub const ALL: [DockerTab; 56] = [
         DockerTab::Properties,
         DockerTab::Objects,
         DockerTab::Hints,
@@ -2733,16 +2972,21 @@ impl DockerTab {
         DockerTab::Glyphs,
         DockerTab::Color,
         DockerTab::ColorStyles,
+        DockerTab::FillGallery,
         DockerTab::ObjectStyles,
         DockerTab::FindReplace,
+        DockerTab::SelectSame,
         DockerTab::AiGenerate,
         DockerTab::Export,
+        DockerTab::QuickExport,
         DockerTab::Comments,
         DockerTab::Scripts,
         DockerTab::Palettes,
+        DockerTab::PaletteGenerator,
         DockerTab::Lens,
         DockerTab::Blend,
         DockerTab::Contour,
+        DockerTab::PathPattern,
         DockerTab::Envelope,
         DockerTab::Extrude,
         DockerTab::Bevel,
@@ -2753,6 +2997,7 @@ impl DockerTab {
         DockerTab::Symbols,
         DockerTab::Pages,
         DockerTab::Guidelines,
+        DockerTab::Grid,
         DockerTab::Fonts,
         DockerTab::FontSampler,
         DockerTab::Corners,
@@ -2762,8 +3007,10 @@ impl DockerTab {
         DockerTab::VectorMosaic,
         DockerTab::PictureMosaic,
         DockerTab::ShapeGenerator,
+        DockerTab::MathShapes,
         DockerTab::SymbolScatter,
         DockerTab::FrameGenerator,
+        DockerTab::Mockup,
         DockerTab::Shape3d,
         DockerTab::Shelf,
         DockerTab::Effects,
@@ -2784,17 +3031,20 @@ impl DockerTab {
             DockerTab::ObjectStyles,
             DockerTab::Symbols,
             DockerTab::FindReplace,
+            DockerTab::SelectSame,
             DockerTab::Export,
+            DockerTab::QuickExport,
             DockerTab::PrintMerge,
             DockerTab::AiGenerate,
         ],
         &[DockerTab::Transformations, DockerTab::Coordinates],
-        &[DockerTab::Guidelines],
+        &[DockerTab::Guidelines, DockerTab::Grid],
         &[
             DockerTab::AlignDistribute,
             DockerTab::StepAndRepeat,
             DockerTab::FitToPath,
             DockerTab::ShapeGenerator,
+            DockerTab::MathShapes,
         ],
         &[
             DockerTab::Shaping,
@@ -2810,7 +3060,9 @@ impl DockerTab {
         &[
             DockerTab::Color,
             DockerTab::Palettes,
+            DockerTab::PaletteGenerator,
             DockerTab::ColorStyles,
+            DockerTab::FillGallery,
         ],
         &[DockerTab::Shelf, DockerTab::Links],
         &[
@@ -2822,10 +3074,11 @@ impl DockerTab {
     ];
 
     /// Window > Panels > Effects.
-    pub const EFFECTS_MENU: [DockerTab; 14] = [
+    pub const EFFECTS_MENU: [DockerTab; 16] = [
         DockerTab::Effects,
         DockerTab::Blend,
         DockerTab::Contour,
+        DockerTab::PathPattern,
         DockerTab::Envelope,
         DockerTab::Extrude,
         DockerTab::Bevel,
@@ -2836,6 +3089,7 @@ impl DockerTab {
         DockerTab::PictureMosaic,
         DockerTab::SymbolScatter,
         DockerTab::FrameGenerator,
+        DockerTab::Mockup,
         DockerTab::Shape3d,
     ];
 
@@ -2856,8 +3110,10 @@ impl DockerTab {
             DockerTab::ColorStyles => "docker.color_styles",
             DockerTab::ObjectStyles => "docker.object_styles",
             DockerTab::FindReplace => "docker.find_replace",
+            DockerTab::SelectSame => "docker.select_same",
             DockerTab::Scripts => "docker.scripts",
             DockerTab::Palettes => "docker.palettes",
+            DockerTab::FillGallery => "docker.fill_gallery",
             DockerTab::Lens => "docker.lens",
             DockerTab::Blend => "docker.blend",
             DockerTab::Contour => "docker.contour",
@@ -2871,6 +3127,7 @@ impl DockerTab {
             DockerTab::Symbols => "docker.symbols",
             DockerTab::Pages => "docker.pages",
             DockerTab::Guidelines => "docker.guidelines",
+            DockerTab::Grid => "docker.grid",
             DockerTab::Fonts => "docker.fonts",
             DockerTab::FontSampler => "docker.font_sampler",
             DockerTab::Corners => "docker.corners_docker",
@@ -2880,11 +3137,16 @@ impl DockerTab {
             DockerTab::VectorMosaic => "docker.vector_mosaic",
             DockerTab::PictureMosaic => "docker.picture_mosaic",
             DockerTab::ShapeGenerator => "docker.shape_generator",
+            DockerTab::PathPattern => "docker.path_pattern",
+            DockerTab::PaletteGenerator => "docker.palette_generator",
+            DockerTab::MathShapes => "docker.math_shapes",
             DockerTab::SymbolScatter => "docker.symbol_scatter",
             DockerTab::FrameGenerator => "docker.frame_generator",
+            DockerTab::Mockup => "docker.mockup",
             DockerTab::Shape3d => "docker.shape3d",
             DockerTab::Shelf => "docker.shelf",
             DockerTab::Export => "docker.export",
+            DockerTab::QuickExport => "docker.quick_export",
             DockerTab::Comments => "docker.comments",
             DockerTab::AiGenerate => "docker.ai_generate",
             DockerTab::Macros => "docker.macros",
@@ -2898,6 +3160,7 @@ impl DockerTab {
             DockerTab::PixelImage => "pixel.section.picture",
             DockerTab::PixelHistogram => "pixel.section.histogram",
             DockerTab::PixelHints => "pixel.section.hints",
+            DockerTab::External => "docker.external_panel",
         }
     }
 
@@ -3058,14 +3321,38 @@ impl DockerPlace {
 
 /// A docker shown in the lower part of a column, under the docker in
 /// front, and the share of the column's height the upper docker takes
-/// (#2312). The lower docker is one of the column's tabs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// (#2312). The lower docker is one of the column's tabs. The lower part
+/// holds a group of its own (#4372): `group` lists the column's tabs
+/// that belong to it, in the order the strip shows them, and `below` is
+/// the one in sight there; the other tabs make the upper group.
+#[derive(Debug, Clone, PartialEq)]
 pub struct DockerStack {
     pub below: Option<DockerTab>,
     pub split: f32,
+    pub group: Vec<DockerTab>,
 }
 
 impl DockerStack {
+    /// Show `tab` in the lower part, joining the lower group (#4372).
+    pub fn show_in_lower(&mut self, tab: DockerTab) {
+        if !self.group.contains(&tab) {
+            self.group.push(tab);
+        }
+        self.below = Some(tab);
+    }
+
+    /// Take `tab` out of the lower group, the next one of the group in
+    /// sight when it was (#4372).
+    pub fn leave_lower(&mut self, tab: DockerTab) {
+        let at = self.group.iter().position(|t| *t == tab);
+        self.group.retain(|t| *t != tab);
+        if self.below == Some(tab) {
+            self.below = at
+                .and_then(|i| self.group.get(i.min(self.group.len().saturating_sub(1))))
+                .copied();
+        }
+    }
+
     /// The upper docker's share at first: 60 %.
     pub const DEFAULT_SPLIT: f32 = 0.6;
     /// The least share either docker keeps when the divider is dragged.
@@ -3086,6 +3373,7 @@ impl Default for DockerStack {
         DockerStack {
             below: None,
             split: Self::DEFAULT_SPLIT,
+            group: Vec::new(),
         }
     }
 }
@@ -3298,6 +3586,12 @@ impl App {
         app.show_welcome = false;
         // Tests read PDFs without the question in between.
         app.settings.formats.pdf_ask_text = false;
+        // The window tests place their clicks for a property bar of one
+        // row; the tests of the wrapping bar turn it back on (#4566).
+        #[cfg(test)]
+        {
+            app.settings.bars.property_scroll = true;
+        }
         // Nor the fonts: automated opens are never stopped by a question.
         app.ask_missing_fonts = false;
         app
@@ -3323,11 +3617,14 @@ impl App {
             ctrl_copy: false,
             glyph_scale: false,
             drop_frame: None,
+            drop_new_frame: false,
             drop_keys: (false, false),
             drop_colour: None,
             drop_colour_target: None,
             pen_editing: false,
             paste_seen: false,
+            clipboard_paste: None,
+            text_paste_read: None,
             curve: None,
             text_edit: None,
             ime_preedit: String::new(),
@@ -3358,11 +3655,17 @@ impl App {
             status_opens_options: None,
             fit_pending: true,
             page_views: Default::default(),
+            fx_panel: None,
+            fx_panel_sel: Vec::new(),
+            layer_fx_last: Default::default(),
             open_view_pending: true,
             units: Units::Millimeters,
             nudge_mm: 2.54,
             show_rulers: true,
             show_grid: false,
+            grid_axis_controls: false,
+            grid_live: None,
+            grid_preset_name: String::new(),
             show_status_bar: true,
             show_dockers: true,
             touch_mods: Default::default(),
@@ -3384,6 +3687,7 @@ impl App {
             last_duplicate: Vec::new(),
             last_duplicate_in_place: false,
             snap_held_off: false,
+            snap_hold_seen: None,
             forgotten_duplicate: None,
             selection_steps: Default::default(),
             last_guide_duplicate: None,
@@ -3419,6 +3723,7 @@ impl App {
             table_fill: Fill::None,
             block_shadow_color: Color::cmyk_pct(0.0, 0.0, 0.0, 60.0),
             block_shadow_gap: 0.0,
+            block_shadow_expand: 0.0,
             inner_shadow: InnerShadowStyle::default(),
             table_border: Some(Stroke::hairline(Color::BLACK)),
             graph_rows: 4,
@@ -3443,6 +3748,12 @@ impl App {
             last_formula: None,
             last_transform_each: Default::default(),
             last_flare: Default::default(),
+            last_calendar: Default::default(),
+            last_impact: Default::default(),
+            last_contact_sheet: Default::default(),
+            last_collage: Default::default(),
+            last_serials: Default::default(),
+            last_chart: None,
             blend_steps: 20,
             blend_options: Default::default(),
             blend_spacing_mm: 5.0,
@@ -3475,8 +3786,10 @@ impl App {
             eyedropper_attrs: None,
             eyedropper_groups: Default::default(),
             eyedropper_apply: false,
+            eyedropper_shift_tap: None,
             eyedropper_sample: 1,
             eyedropper_screen: false,
+            eyedropper_to_outline: false,
             segment_bulge: 50.0,
             screen_sample: None,
             screen_sample_frames: 0,
@@ -3497,13 +3810,16 @@ impl App {
             palette_shades: None,
             palette_expanded: None,
             raster: std::cell::RefCell::new(crate::raster::Raster::default()),
+            effect_preview: Default::default(),
             node_drag_shown: None,
             visual_cache: std::cell::RefCell::new((u64::MAX, Default::default())),
+            letters_cache: std::cell::RefCell::new((u64::MAX, Default::default())),
             fill_preview: false,
             outline_preview: false,
             recolor_preview: false,
             fx_preview: Default::default(),
             selected_cache: std::cell::RefCell::new(None),
+            canvas_markers: Default::default(),
             mesh_grid_cache: Default::default(),
             outline_cache: std::cell::RefCell::new(None),
             view_anchor: None,
@@ -3530,15 +3846,21 @@ impl App {
             pen_curve_steps: std::collections::HashMap::new(),
             snap: crate::snap::SnapSettings::default(),
             snap_mark: std::cell::Cell::new(None),
+            snap_outline: Default::default(),
             live_guides: Default::default(),
             guide_anchors: Default::default(),
             align_cache: Default::default(),
+            snap_pieces: Default::default(),
             corners: Default::default(),
             corner_bar_op: Default::default(),
             join_settings: Default::default(),
             fit_path: Default::default(),
             fit_path_for: None,
             fit_path_edited: false,
+            sprayer_preset_pick: None,
+            sprayer_preset_name: String::new(),
+            sprayer_library: Default::default(),
+            sprayer_preset_pictures: Vec::new(),
             fit_path_preview: None,
             docker_preview: Vec::new(),
             docker_preview_point: None,
@@ -3557,6 +3879,7 @@ impl App {
             pending_text_link: None,
             dialog_return: None,
             pdf_text_chosen: false,
+            open_queue: Default::default(),
             pdf_open_picture: None,
             pdf_shrunk: Vec::new(),
             open_limits: None,
@@ -3566,6 +3889,7 @@ impl App {
             tab_drag: None,
             indent_drag: None,
             marquee_moved_from: None,
+            right_in_node_drag: false,
             tab_ruler_menu: None,
             clip_frame_edit: None,
             symbol_edit: None,
@@ -3579,6 +3903,7 @@ impl App {
             symmetry_doc: Default::default(),
             pixel_edit: None,
             pixel_opts: Default::default(),
+            pixel_kept: Default::default(),
             show_guides: true,
             selected_guides: Vec::new(),
             edit_master_guides: true,
@@ -3596,10 +3921,13 @@ impl App {
             fullscreen_preview: false,
             preview_session: None,
             print_preview: None,
+            print_inline: None,
+            print_tiles: None,
             printer_fetch: None,
             print_job: None,
             print_progress: Default::default(),
             opening: None,
+            opening_next: Vec::new(),
             saving: None,
             save_on_worker: !crate::files::WEB && !cfg!(test),
             exporting: None,
@@ -3607,9 +3935,11 @@ impl App {
             open_notice_next: Vec::new(),
             open_noticed: None,
             opened_read: None,
+            open_damaged_anyway: false,
             duplex_backs: None,
             printers_seen: Vec::new(),
             printer_last: None,
+            print_range_applied: None,
             preview_selected_only: false,
             page_sorter: false,
             multipage: false,
@@ -3654,6 +3984,8 @@ impl App {
             linked_mtimes: Default::default(),
             linked_checked: None,
             object_files: Vec::new(),
+            table_files: Vec::new(),
+            embedded_out: Vec::new(),
             session: None,
             recovery_offer: Vec::new(),
             highlight_whats_new: false,
@@ -3664,10 +3996,13 @@ impl App {
             recent_thumbs: Default::default(),
             shelf: Default::default(),
             export_assets: crate::export_assets::ExportAssets::new(),
+            quick_export: Default::default(),
             palette_drag: None,
             fill_drag: None,
             doc_palette_rect: None,
             color_styles_rect: None,
+            objects_layer_rows: Vec::new(),
+            objects_docker_rect: None,
             color_styles_sel: Vec::new(),
             palette_drop_rects: Vec::new(),
             palette_strip_rects: Vec::new(),
@@ -3691,6 +4026,9 @@ impl App {
             export_by_format: Vec::new(),
             pending_copy_effect: None,
             pending_copy_envelope: false,
+            pending_replace: None,
+            pending_copy_clip: false,
+            scale_known: Default::default(),
             pending_copy_fill: false,
             fill_swatch_drag: None,
             pending_clone_effect: None,
@@ -3709,6 +4047,7 @@ impl App {
             tracker: Default::default(),
             drop_menu: None,
             objects_collapsed: Default::default(),
+            objects_seen_layers: Default::default(),
             objects_open_groups: Default::default(),
             settings_written: None,
             settings_saved: None,
@@ -3716,11 +4055,13 @@ impl App {
             settings_pending: false,
             objects_closed_pages: Default::default(),
             object_thumbs: Default::default(),
+            objects_hover_frame: None,
             symbol_thumbs: Default::default(),
             symbolize_report: None,
             symbol_replace_source: None,
             symbol_rename: None,
             objects_master_closed: false,
+            objects_ranges_closed: false,
             picked_layer: None,
             selected_layers: Vec::new(),
             navigator_tex: None,
@@ -3736,6 +4077,8 @@ impl App {
             recording: None,
             recorded_lines: Vec::new(),
             workspace: Workspace::Default,
+            custom_workspace: None,
+            custom_workspace_on: false,
             palettes: crate::palette::builtin_palettes(),
             visible_palettes: vec![0],
             locked_palettes: Vec::new(),
@@ -3762,6 +4105,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             mcp_link: None,
             find_state: Default::default(),
+            select_same: Default::default(),
             step_repeat: Default::default(),
             step_preview: None,
             step_preview_shown: false,
@@ -3786,6 +4130,7 @@ impl App {
             crop_button_rects: None,
             crop_drag: None,
             transparency_default: Default::default(),
+            transparency_uniform_mode: false,
             glyph_font: String::new(),
             glyph_range: 0,
             glyph_search: String::new(),
@@ -3793,7 +4138,9 @@ impl App {
             glyph_picked: None,
             table_edit: None,
             clip_edit_shell: None,
+            clip_edit_outer: Vec::new(),
             table_ui: Default::default(),
+            page_batch: Default::default(),
             missing_fonts: Vec::new(),
             ask_missing_fonts: true,
             shaping_op: crate::ops::Shaping::Weld,
@@ -3827,9 +4174,11 @@ impl App {
             inner_dockers: DockerColumn::default(),
             left_inner_dockers: DockerColumn::default(),
             floating_dockers: Vec::new(),
+            raise_docker: None,
             closed_own_windows: Vec::new(),
             docked_before: Vec::new(),
             docker_stacks: Default::default(),
+            locked_dockers: Vec::new(),
             docker_drag: None,
             docker_last: (DockerTab::Hints, true),
             free_transform_last: Point::ZERO,
@@ -3850,6 +4199,9 @@ impl App {
             callout_style: Default::default(),
             callouts_checked: 0,
             blends_checked: 0,
+            path_patterns_checked: 0,
+            path_pattern_step: None,
+            palette_gen: crate::palette_gen::Generator::default(),
             live_fits_checked: 0,
             live_handle_cache: Default::default(),
             text_follow_checked: 0,
@@ -3858,12 +4210,14 @@ impl App {
             connector_radius_step: None,
             recognize: Default::default(),
             sketch: Default::default(),
+            sketch_last: None,
             effect_edit_step: None,
             shadow_step: None,
             deferred_keys: Vec::new(),
             blend_rotation: 0.0,
             fill_node: None,
             live_font: None,
+            live_merge: None,
             live_axis: false,
             blend_accel_objects: 0.0,
             blend_accel_colors: 0.0,
@@ -3877,6 +4231,7 @@ impl App {
             area_outline_color: Color::BLACK,
             area_fill_outline_edges: false,
             area_fill_live: false,
+            live_fill_pick: None,
             area_fill_guides: false,
             mesh_rows: 2,
             mesh_cols: 2,
@@ -3891,7 +4246,12 @@ impl App {
             coords: Default::default(),
             vector_mosaic: Default::default(),
             symbol_scatter: Default::default(),
+            symbol_brush_last: None,
+            symbol_brush_stepped: false,
+            slice_grid: (1, 1),
             frame_gen: Default::default(),
+            mockup: Default::default(),
+            math: Default::default(),
             shape_3d: Default::default(),
             picture_mosaic: Default::default(),
             picture_mosaic_job: None,
@@ -3946,10 +4306,28 @@ impl App {
                 }
             }
         }
+        app.after_update_start();
         if crate::files::WEB {
             app.show_web_notice();
         }
         app
+    }
+
+    /// Help > Mark New Features is kept across starts and updates
+    /// (#4325): with it on, the first start of a new version marks the
+    /// new menu rows and opens What's New, with the release's changes and
+    /// a link to all of them. The version is noted at every start.
+    fn after_update_start(&mut self) {
+        let version = env!("CARGO_PKG_VERSION");
+        self.highlight_whats_new = self.settings.mark_new_features;
+        let updated = whats_new_after(&self.settings.last_run_version, version);
+        if updated && self.settings.mark_new_features {
+            crate::ui::menus::open_whats_new(self);
+        }
+        if self.settings.last_run_version != version {
+            self.settings.last_run_version = version.to_string();
+            self.settings.save();
+        }
     }
 
     /// Tell the user, once per kind and session, that the browser did not
@@ -4051,7 +4429,7 @@ impl App {
         }
         self.raster.borrow_mut().invalidate();
         let levels = self.settings.undo_levels.max(1);
-        let bytes = UNDO_MEMORY;
+        let bytes = undo_memory();
         self.engine.set_max_history(levels);
         self.engine.set_max_history_bytes(bytes);
         for slot in &mut self.docs {
@@ -4249,6 +4627,8 @@ impl App {
         crate::i18n::set_language(crate::i18n::startup_language_here(&s.language));
         self.workspace = Workspace::from_id(&s.workspace);
         self.set_workspace(self.workspace);
+        self.custom_workspace = s.custom_workspace.clone();
+        self.custom_workspace_on = s.custom_workspace_on && self.custom_workspace.is_some();
         // The bars as they were left, over the workspace's own.
         if let Some(shown) = s.shown_bars {
             self.set_shown_bars(shown);
@@ -4273,6 +4653,7 @@ impl App {
         self.apply_toolbox_picks(&s.toolbox);
         self.duplicate_offset = Vec2::new(s.duplicate_offset_mm[0], s.duplicate_offset_mm[1]);
         self.units = Units::from_id(&s.units);
+        self.sprayer_preset_pictures.clear();
         self.settings = s;
         self.apply_color_settings();
         // The palettes made in TraceDraw, then the bars as they were left.
@@ -4446,6 +4827,8 @@ impl App {
     pub fn sync_settings(&mut self) {
         self.store_user_palettes();
         self.settings.workspace = self.workspace.id().into();
+        self.settings.custom_workspace = self.custom_workspace.clone();
+        self.settings.custom_workspace_on = self.custom_workspace_on;
         self.settings.snap.grid = self.snap.grid;
         self.settings.snap.guides = self.snap.guides;
         self.settings.snap.objects = self.snap.objects;
@@ -4490,6 +4873,12 @@ impl App {
             polygon_points: self.polygon_points,
             star_sharpness: self.star_sharpness,
             star_complex: self.star_complex,
+            builder_keep: self.builder.keep_originals,
+            builder_guides: self.builder.use_guides,
+            builder_grid: self.builder.use_grid,
+            builder_page: self.builder.use_page,
+            builder_leftovers: self.builder.remove_leftovers,
+            builder_segments: self.builder.segment_mode,
             complex_points: self.complex_points,
             complex_sharpness: self.complex_sharpness,
             rect_corners: self.rect_corners,
@@ -4589,7 +4978,18 @@ impl App {
         self.polygon_points = t.polygon_points.clamp(3, 500);
         // Negative: inverted stars (#1331).
         self.star_sharpness = finite(t.star_sharpness, -1.0, 1.0, 0.5);
+        // A 0 saved by an older version drew polygons with the Star tool.
+        if !tracedraw_core::geometry::is_star_sharpness(self.star_sharpness) {
+            self.star_sharpness = 0.5;
+        }
         self.star_complex = t.star_complex;
+        // The Shape Builder's options stay as they were left (#4684).
+        self.builder.keep_originals = t.builder_keep;
+        self.builder.use_guides = t.builder_guides;
+        self.builder.use_grid = t.builder_grid;
+        self.builder.use_page = t.builder_page;
+        self.builder.remove_leftovers = t.builder_leftovers;
+        self.builder.segment_mode = t.builder_segments;
         use tracedraw_core::geometry::{complex_star_max_sharpness, COMPLEX_STAR_MIN_POINTS};
         self.complex_points = t.complex_points.clamp(COMPLEX_STAR_MIN_POINTS, 500);
         self.complex_sharpness = t
@@ -4711,6 +5111,7 @@ impl App {
             rasterize_complex_effects: self.rasterize_complex_effects,
             mode: self.view_mode.id().into(),
             grid_frequency: self.grid_frequency,
+            multipage: self.multipage,
         }
     }
 
@@ -4730,6 +5131,10 @@ impl App {
         self.rasterize_complex_effects = v.rasterize_complex_effects;
         self.view_mode = ViewMode::from_id(&v.mode);
         self.grid_frequency = v.grid_frequency;
+        self.multipage = v.multipage;
+        if v.multipage {
+            self.page_sorter = false;
+        }
     }
 
     /// Dockers' own choices now (see [`crate::settings::PanelPrefs`]).
@@ -4873,9 +5278,15 @@ impl App {
                         column: column_key(*place).to_string(),
                         tab: st.below?.key().to_string(),
                         split: st.split,
+                        group: if st.group.len() > 1 {
+                            keys(&st.group)
+                        } else {
+                            Vec::new()
+                        },
                     })
                 })
                 .collect(),
+            locked: keys(&self.locked_dockers),
             floating: self
                 .floating_dockers
                 .iter()
@@ -5005,15 +5416,107 @@ impl App {
                 .find(|p| column_key(*p) == st.column);
             if let (Some(place), Some(tab)) = (place, by_key(&st.tab)) {
                 if let Some(i) = place.column_index() {
+                    let mut group: Vec<DockerTab> =
+                        st.group.iter().filter_map(|k| by_key(k)).collect();
+                    group.dedup();
+                    if !group.contains(&tab) {
+                        group.push(tab);
+                    }
                     self.docker_stacks[i] = DockerStack {
                         below: Some(tab),
                         split: DockerStack::clamp_split(st.split),
+                        group,
                     };
                 }
             }
         }
+        self.locked_dockers = setup.locked.iter().filter_map(|k| by_key(k)).collect();
+        self.locked_dockers.dedup();
         self.settle_columns();
         self.docker_last = (self.docker_tab, self.show_dockers);
+    }
+
+    /// Whether `tab` is locked in front of its column (#3953).
+    pub fn docker_locked(&self, tab: DockerTab) -> bool {
+        self.locked_dockers.contains(&tab)
+    }
+
+    /// Lock or unlock `tab` (#3953). A locked docker stays where it is
+    /// when another docker opens: that one goes under it.
+    pub fn set_docker_locked(&mut self, tab: DockerTab, locked: bool) {
+        self.locked_dockers.retain(|t| *t != tab);
+        if locked {
+            self.locked_dockers.push(tab);
+        }
+    }
+
+    /// Open `tab` in the column at `place` without moving a locked docker
+    /// (#3953): with a locked docker in front, `tab` goes under it; when
+    /// the docker under it is locked too, `tab` goes to the side's second
+    /// column (floating when that is full of locked dockers as well).
+    /// False when the front docker there is not locked, so `tab` opens
+    /// the usual way.
+    pub fn open_beside_locked(&mut self, tab: DockerTab, place: DockerPlace) -> bool {
+        let Some(i) = place.column_index() else {
+            return false;
+        };
+        let (tabs, front, shown) = self.docker_column(place);
+        if tabs.is_empty() || front == tab || !self.docker_locked(front) {
+            return false;
+        }
+        let below = self.docker_stacks[i].below;
+        if below == Some(tab) {
+            self.set_docker_column(place, true, None);
+            return true;
+        }
+        if below.is_none_or(|b| !self.docker_locked(b)) {
+            if self.docker_place(tab) != Some(place) {
+                self.take_docker(tab);
+                // Taking it may have moved the column (a side's second
+                // column becomes the edge one when that empties).
+                let Some(dest) = self.docker_place(front) else {
+                    return false;
+                };
+                if let Some(tabs) = self.column_tabs_mut(dest) {
+                    let at = tabs
+                        .iter()
+                        .position(|t| *t == front)
+                        .map_or(tabs.len(), |i| i + 1);
+                    tabs.insert(at, tab);
+                }
+                return self.stack_under_front(tab, dest);
+            }
+            if !shown {
+                self.set_docker_column(place, true, None);
+            }
+            return self.stack_under_front(tab, place);
+        }
+        // Both dockers of the column are locked: the side's second column.
+        let inner = match place {
+            DockerPlace::Right => Some(DockerPlace::RightInner),
+            DockerPlace::Left => Some(DockerPlace::LeftInner),
+            _ => None,
+        };
+        match inner {
+            Some(inner) if self.open_beside_locked(tab, inner) => {}
+            Some(inner) if self.docker_place(tab) == Some(inner) => {
+                self.set_docker_column(inner, true, Some(tab));
+            }
+            Some(inner) => self.move_docker(tab, inner, None),
+            None => self.move_docker(tab, DockerPlace::Floating, None),
+        }
+        true
+    }
+
+    /// Show `tab`, one of the column's tabs, under the column's front
+    /// docker, the column open.
+    fn stack_under_front(&mut self, tab: DockerTab, place: DockerPlace) -> bool {
+        let Some(i) = place.column_index() else {
+            return false;
+        };
+        self.docker_stacks[i].show_in_lower(tab);
+        self.set_docker_column(place, true, None);
+        true
     }
 
     /// The docker shown under the one in front of the column at `place`
@@ -5022,6 +5525,71 @@ impl App {
         place
             .column_index()
             .and_then(|i| self.docker_stacks[i].below)
+    }
+
+    /// The tabs of the lower group of the column at `place`, in order
+    /// (#4372): empty while the column shows one docker.
+    pub fn docker_lower_group(&self, place: DockerPlace) -> &[DockerTab] {
+        place
+            .column_index()
+            .map_or(&[][..], |i| &self.docker_stacks[i].group[..])
+    }
+
+    /// `tab` belongs to the lower group of the column at `place` (#4372).
+    pub fn docker_in_lower(&self, place: DockerPlace, tab: DockerTab) -> bool {
+        self.docker_lower_group(place).contains(&tab)
+    }
+
+    /// Show `tab`, one of the lower group of the column at `place`, in
+    /// the lower part, the column open (#4372).
+    pub fn show_lower_docker(&mut self, place: DockerPlace, tab: DockerTab) {
+        if let Some(i) = place.column_index() {
+            if self.docker_stacks[i].group.contains(&tab) {
+                self.docker_stacks[i].below = Some(tab);
+            }
+        }
+        self.set_docker_column(place, true, None);
+    }
+
+    /// Put `tab` in the lower group of the column at `place` at `at`
+    /// among its tabs, shown there (#4372): a tab dropped between two
+    /// tabs of the lower group in the column's strip.
+    pub fn stack_docker_at(&mut self, tab: DockerTab, place: DockerPlace, at: usize) {
+        self.stack_docker(tab, place);
+        let Some(place) = self.docker_place(tab) else {
+            return;
+        };
+        if let Some(i) = place.column_index() {
+            let g = &mut self.docker_stacks[i].group;
+            if let Some(from) = g.iter().position(|t| *t == tab) {
+                g.remove(from);
+                g.insert(at.min(g.len()), tab);
+            }
+        }
+    }
+
+    /// Put `tab` in the upper group of the column at `place`, before the
+    /// upper tab `before` (at the end of the upper group when none)
+    /// (#4372): a tab dropped among the upper tabs of the strip.
+    pub fn insert_docker_upper(
+        &mut self,
+        tab: DockerTab,
+        place: DockerPlace,
+        before: Option<DockerTab>,
+    ) {
+        if let Some(i) = place.column_index() {
+            self.docker_stacks[i].leave_lower(tab);
+        }
+        let (tabs, _, _) = self.docker_column(place);
+        let lower = self.docker_lower_group(place).to_vec();
+        let rest: Vec<DockerTab> = tabs.iter().copied().filter(|t| *t != tab).collect();
+        let at = match before {
+            Some(b) => rest.iter().position(|t| *t == b),
+            None => rest.iter().rposition(|t| !lower.contains(t)).map(|i| i + 1),
+        }
+        .unwrap_or(rest.len());
+        self.insert_docker(tab, place, at);
+        self.settle_stacks();
     }
 
     /// Show `tab` in the lower part of the column at `place`, under the
@@ -5043,8 +5611,14 @@ impl App {
         let mut place = place;
         let mut front = front;
         if front == tab {
-            // The front docker goes below: the tab next to it comes up.
-            let next = tabs.iter().copied().find(|t| *t != tab);
+            // The front docker goes below: the tab next to it comes up,
+            // one of the upper group where there is one (#4372).
+            let lower = self.docker_lower_group(place);
+            let next = tabs
+                .iter()
+                .copied()
+                .find(|t| *t != tab && !lower.contains(t))
+                .or_else(|| tabs.iter().copied().find(|t| *t != tab));
             if let Some(n) = next {
                 front = n;
             }
@@ -5062,17 +5636,31 @@ impl App {
                 tabs.insert(at, tab);
             }
         }
+        if let Some(i) = place.column_index() {
+            self.docker_stacks[i].show_in_lower(tab);
+        }
         self.set_docker_column(place, true, Some(front));
         if let Some(i) = place.column_index() {
-            self.docker_stacks[i].below = Some(tab);
+            self.docker_stacks[i].show_in_lower(tab);
         }
     }
 
     /// Take the lower docker of the column at `place` out of the lower
-    /// part: it stays among the column's tabs (#2312).
+    /// part: it stays among the column's tabs (#2312), the next tab of
+    /// the lower group shown there instead (#4372).
     pub fn unstack_docker(&mut self, place: DockerPlace) {
         if let Some(i) = place.column_index() {
-            self.docker_stacks[i].below = None;
+            if let Some(b) = self.docker_stacks[i].below {
+                self.docker_stacks[i].leave_lower(b);
+            }
+        }
+    }
+
+    /// Take `tab` out of the lower group of the column at `place`
+    /// (#4372); it stays among the column's tabs.
+    pub fn unstack_tab(&mut self, place: DockerPlace, tab: DockerTab) {
+        if let Some(i) = place.column_index() {
+            self.docker_stacks[i].leave_lower(tab);
         }
     }
 
@@ -5083,13 +5671,27 @@ impl App {
             let Some(i) = place.column_index() else {
                 continue;
             };
-            let Some(below) = self.docker_stacks[i].below else {
-                continue;
-            };
             let (tabs, front, _) = self.docker_column(place);
-            if front == below || !tabs.contains(&below) {
-                self.docker_stacks[i].below = None;
+            let tabs = tabs.to_vec();
+            let st = &mut self.docker_stacks[i];
+            // The lower group keeps the column's tabs other than the one
+            // in front (#4372); a docker brought to the front leaves it.
+            if let Some(b) = st.below {
+                if !st.group.contains(&b) {
+                    st.group.push(b);
+                }
             }
+            st.group.retain(|t| *t != front && tabs.contains(t));
+            let mut seen = Vec::with_capacity(st.group.len());
+            st.group.retain(|t| {
+                let new = !seen.contains(t);
+                seen.push(*t);
+                new
+            });
+            if st.below.is_none_or(|b| !st.group.contains(&b)) {
+                st.below = st.group.first().copied();
+            }
+
         }
     }
 
@@ -5170,6 +5772,11 @@ impl App {
     /// `tab` is on screen: in front of an open column, or floating.
     pub fn docker_shown(&self, tab: DockerTab) -> bool {
         if let Some(place) = self.docker_place(tab) {
+            if self.docker_in_lower(place, tab) && self.docker_below(place) != Some(tab) {
+                return false;
+            }
+        }
+        if let Some(place) = self.docker_place(tab) {
             if self.docker_below(place) == Some(tab) {
                 return self.docker_column(place).2;
             }
@@ -5235,12 +5842,23 @@ impl App {
     /// Bring `tab` to the front where it lies; a docker open nowhere
     /// joins the default column.
     pub fn open_docker(&mut self, tab: DockerTab) {
-        // Shown under the front docker: its column opens, both stay.
+        // Shown under the front docker: its column opens, both stay; one
+        // of the lower group comes into sight there (#4372).
         if let Some(place) = self.docker_place(tab) {
-            if self.docker_below(place) == Some(tab) {
-                self.set_docker_column(place, true, None);
+            if self.docker_in_lower(place, tab) {
+                self.show_lower_docker(place, tab);
                 return;
             }
+        }
+        // A locked docker in front of the column it opens in stays (#3953).
+        let place = match self.docker_place(tab) {
+            Some(DockerPlace::Floating) => None,
+            Some(p) => Some(p),
+            None if self.closed_own_windows.iter().any(|f| f.tab == tab) => None,
+            None => Some(DockerPlace::Right),
+        };
+        if place.is_some_and(|p| self.open_beside_locked(tab, p)) {
+            return;
         }
         match self.docker_place(tab) {
             Some(DockerPlace::Left) => {
@@ -5250,7 +5868,8 @@ impl App {
             Some(p @ (DockerPlace::RightInner | DockerPlace::LeftInner)) => {
                 self.set_docker_column(p, true, Some(tab));
             }
-            Some(DockerPlace::Floating) => {}
+            // Already floating: its window comes to the front (#4352).
+            Some(DockerPlace::Floating) => self.raise_docker = Some(tab),
             None if self.closed_own_windows.iter().any(|f| f.tab == tab) => {
                 // Its window was closed: it opens there again.
                 if let Some(i) = self.closed_own_windows.iter().position(|f| f.tab == tab) {
@@ -5414,6 +6033,36 @@ impl App {
         self.settle_columns();
     }
 
+    /// Every open panel, wherever it lies: right and left columns, the
+    /// inner columns and the floating ones.
+    pub fn open_docker_list(&self) -> Vec<DockerTab> {
+        let mut tabs: Vec<DockerTab> = Vec::new();
+        for t in self
+            .open_dockers
+            .iter()
+            .chain(self.left_dockers.iter())
+            .chain(self.inner_dockers.tabs.iter())
+            .chain(self.left_inner_dockers.tabs.iter())
+            .copied()
+            .chain(self.floating_dockers.iter().map(|f| f.tab))
+        {
+            if !tabs.contains(&t) {
+                tabs.push(t);
+            }
+        }
+        tabs
+    }
+
+    /// Close every open panel at once; a locked one keeps its place
+    /// (#4436, #3953).
+    pub fn close_all_dockers(&mut self) {
+        for tab in self.open_docker_list() {
+            if !self.docker_locked(tab) {
+                self.close_docker(tab);
+            }
+        }
+    }
+
     /// Close a docker wherever it is: its tab leaves its column and the
     /// next one comes to the front (with none left the column closes), or
     /// its window closes.
@@ -5450,6 +6099,19 @@ impl App {
     /// default column goes back to how the last frame left it; one open
     /// nowhere joins the default column.
     pub fn reconcile_dockers(&mut self) {
+        // A docker brought to the front of the default column over a
+        // locked one goes under it instead (#3953).
+        let (last, last_shown) = self.docker_last;
+        if self.show_dockers
+            && last_shown
+            && self.docker_tab != last
+            && self.docker_locked(last)
+            && self.open_dockers.contains(&last)
+        {
+            let tab = self.docker_tab;
+            self.docker_tab = last;
+            self.open_docker(tab);
+        }
         if self.show_dockers && !self.open_dockers.contains(&self.docker_tab) {
             let tab = self.docker_tab;
             match self.docker_place(tab) {
@@ -5545,13 +6207,24 @@ impl App {
         // larger).
         self.settings.workspace = ws.id().into();
         match ws {
-            Workspace::Default | Workspace::Classic => {
+            Workspace::Default => {
                 self.show_standard_toolbar = true;
                 self.show_property_bar = true;
                 self.show_toolbox = true;
                 self.show_status_bar = true;
                 self.show_dockers = true;
                 self.show_rulers = true;
+            }
+            // Compact: the panels stay, the standard toolbar and the rulers
+            // go, so the drawing gets their room (#4572); Standard shows
+            // them all and Minimal hides the panels as well.
+            Workspace::Classic => {
+                self.show_standard_toolbar = false;
+                self.show_property_bar = true;
+                self.show_toolbox = true;
+                self.show_status_bar = true;
+                self.show_dockers = true;
+                self.show_rulers = false;
             }
             Workspace::Lite => {
                 self.show_standard_toolbar = true;
@@ -5653,9 +6326,11 @@ impl App {
             return;
         }
         self.close_active_document();
-        // The last drawing gone: the kept fill pictures go with it.
+        // The last drawing gone: the kept fill pictures and picture
+        // layers go with it.
         if !self.has_document() {
             tracedraw_render::clear_procedural_cache();
+            self.pixel_kept.clear();
         }
     }
 
@@ -5677,10 +6352,17 @@ impl App {
     }
 
     pub fn save_as_template(&mut self) {
-        crate::files::Dialog::new()
+        let mut dialog = crate::files::Dialog::new()
             .add_filter(crate::i18n::tr("file.template"), &["tdt"])
-            .set_file_name("Template1.tdt")
-            .save_file(self, |app, path| app.save_template_to(path));
+            .set_file_name("Template1.tdt");
+        // The save starts in the folder My Templates lists, so a template
+        // saved with the name and folder offered shows there; it started
+        // in the last folder used, and a template saved there was never
+        // listed (#4625).
+        if let Some(dir) = crate::ui::template_dialog::templates_folder() {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.save_file(self, |app, path| app.save_template_to(path));
     }
 
     fn save_template_to(&mut self, path: PathBuf) {
@@ -5704,6 +6386,17 @@ impl App {
 
     /// The action Edit > Repeat repeats: the newest one whose undo step is
     /// still in effect.
+    /// What Edit > Repeat repeats, named as Edit > Undo names its steps
+    /// ("Repeat Fill", #4570); `None` when nothing can be repeated.
+    pub fn repeat_label(&self) -> Option<String> {
+        self.repeatables
+            .iter()
+            .rev()
+            .find(|(id, _)| self.engine.step_in_effect(*id))
+            .and_then(|(id, _)| self.engine.step_label(*id))
+            .map(str::to_string)
+    }
+
     pub fn last_repeatable(&self) -> Option<&Repeatable> {
         self.repeatables
             .iter()
@@ -5957,6 +6650,24 @@ impl App {
         self.paste_any_at(Some(at));
     }
 
+    /// Paste at Pointer in the page's right-click menu: what Edit > Paste
+    /// pastes, centred where the menu was opened (`at`, page space).
+    pub fn paste_at_pointer(&mut self, at: Point) {
+        self.paste_any_at(Some(at));
+    }
+
+    /// Edit > Paste at Pointer: centred on the last place the pointer was
+    /// over the drawing, or on the visible area before it has been there.
+    pub fn paste_at_last_pointer(&mut self) {
+        let at = self.paste_pointer();
+        self.paste_any_at(Some(at));
+    }
+
+    /// Where Paste at Pointer centres what it pastes.
+    pub fn paste_pointer(&self) -> Point {
+        self.pointer_page.unwrap_or_else(|| self.view_center())
+    }
+
     pub fn select_all_of(&mut self, pred: impl Fn(&Shape) -> bool) {
         let ids: Vec<ShapeId> = self
             .doc()
@@ -6036,6 +6747,25 @@ impl App {
 
     pub fn page_rect(&self) -> Rect {
         Rect::from_origin_size((0.0, 0.0), self.page_size())
+    }
+
+    /// The document grid's settings in use: the ones being dragged on
+    /// the canvas, else the document's (#4395).
+    pub fn grid_settings(&self) -> tracedraw_core::document::GridSettings {
+        match self.grid_live {
+            Some(g) if matches!(self.drag, Drag::GridAxis { .. }) => g,
+            _ => self.doc().metadata.grid,
+        }
+    }
+
+    /// The document grid laid out at the current zoom (#4395).
+    pub fn grid_geom(&self) -> crate::grid_geom::GridGeom {
+        crate::grid_geom::GridGeom::of(
+            &self.grid_settings(),
+            self.grid_origin(),
+            f64::from(self.view.zoom),
+            self.units.world_mm(),
+        )
     }
 
     /// What the drawing drawn small behind the view covers while it
@@ -6466,6 +7196,28 @@ impl App {
     }
 
     pub fn run(&mut self, cmd: Command) {
+        let range_layer = match &cmd {
+            Command::SetLayerScope { layer, .. } => Some(*layer),
+            Command::SetLayerPageRange { layer, page_range }
+                if page_range.as_ref().is_none_or(|range| !range.is_empty()) =>
+            {
+                Some(*layer)
+            }
+            _ => None,
+        };
+        if let Some(layer) = range_layer {
+            if self
+                .doc()
+                .master
+                .iter()
+                .any(|master| master.id == layer && !master.desktop)
+            {
+                self.prepare_layer_range_change(layer);
+            }
+        }
+        if crate::page_names::changes_page_order(&cmd) {
+            self.prepare_shared_layer_editing();
+        }
         // The box a move, turn or resize starts from, for its Repeat.
         let before = match &cmd {
             Command::TransformShapes { shapes, .. } if *shapes == self.selection => {
@@ -6513,9 +7265,15 @@ impl App {
         // Default page names follow the pages' order (#2374).
         if crate::page_names::changes_page_order(&cmd) {
             self.renumber_default_pages();
+            self.sync_layer_ranges(None);
         }
         self.sync_effect_clones_for(&cmd);
         self.sync_object_clones();
+        if let Command::SetLayerScope { layer, .. } | Command::SetLayerPageRange { layer, .. } =
+            &cmd
+        {
+            self.sync_layer_range(*layer);
+        }
         if let (Command::TransformShapes { transform, .. }, Some(before)) = (&cmd, before) {
             self.note_repeatable(Repeatable::Transform {
                 transform: *transform,
@@ -6536,6 +7294,214 @@ impl App {
         self.repeat_refs.clear();
         if let Some(rec) = &mut self.recording {
             rec.push(cmd);
+        }
+    }
+
+    /// Clear editing state for a shared layer excluded from the current page.
+    pub(crate) fn sync_layer_range(&mut self, id: LayerId) {
+        self.sync_layer_ranges(Some(id));
+    }
+
+    /// Finish editor modes before moving their objects into a restricted layer.
+    pub(crate) fn prepare_shapes_for_range_move(&mut self, ids: &[ShapeId]) -> bool {
+        let moving = |id: ShapeId| {
+            ids.contains(&id) || self.doc().ancestors(id).iter().any(|id| ids.contains(id))
+        };
+        let clip = self
+            .clip_frame_edit
+            .as_ref()
+            .is_some_and(|(frame, _)| moving(*frame));
+        let text = self
+            .text_edit
+            .as_ref()
+            .is_some_and(|edit| moving(edit.shape));
+        let table = self
+            .table_edit
+            .as_ref()
+            .is_some_and(|edit| clip || moving(edit.shape));
+        let symmetry = self.symmetry_edit.is_some_and(|id| clip || moving(id));
+        let crop = self.crop_area.is_some() && (clip || self.selection.iter().copied().any(moving));
+        let curve = self.curve.is_some() && (clip || self.selection.iter().copied().any(moving));
+        let focused = (clip && !self.focus.is_empty()) || self.focus.iter().copied().any(moving);
+        if curve {
+            self.finish_curve();
+        }
+        if text || clip {
+            self.finish_text();
+        }
+        if clip {
+            self.finish_clip_frame_edit();
+        }
+        if table {
+            self.table_edit = None;
+            self.ime_preedit.clear();
+        }
+        if symmetry {
+            self.finish_symmetry_edit();
+        }
+        if focused {
+            self.exit_focus();
+        }
+        if crop {
+            self.crop_area = None;
+            self.crop_drag = None;
+        }
+        text || clip || curve || table || symmetry || crop || focused
+    }
+
+    pub(crate) fn prepare_layer_range_change(&mut self, id: LayerId) {
+        if self.curve.is_some() && self.active_layer() == Some(id) {
+            self.finish_curve();
+        }
+        if self.text_edit.is_none()
+            && self.clip_frame_edit.is_none()
+            && self.curve.is_none()
+            && self.table_edit.is_none()
+            && self.symmetry_edit.is_none()
+            && self.crop_area.is_none()
+        {
+            return;
+        }
+        let Ok(layer) = self.doc().layer(id) else {
+            return;
+        };
+        let ids: Vec<_> = layer.shapes.iter().map(|shape| shape.id).collect();
+        self.prepare_shapes_for_range_move(&ids);
+    }
+
+    /// Commit editor modes on range layers before leaving their applicable pages.
+    pub(crate) fn prepare_range_page_change(&mut self, index: usize) -> bool {
+        let layers: Vec<_> = self
+            .doc()
+            .master
+            .iter()
+            .filter(|layer| self.doc().layer_hidden_on(layer, index))
+            .map(|layer| layer.id)
+            .collect();
+        let restricted = !layers.is_empty();
+        for layer in layers {
+            self.prepare_layer_range_change(layer);
+        }
+        restricted
+    }
+
+    fn prepare_shared_layer_editing(&mut self) {
+        if self.curve.is_some()
+            && self
+                .active_layer()
+                .is_some_and(|id| self.doc().master.iter().any(|layer| layer.id == id))
+        {
+            self.finish_curve();
+        }
+        let text = self.text_edit.as_ref().map(|edit| edit.shape);
+        let clip = self.clip_frame_edit.as_ref().map(|(frame, _)| *frame);
+        let table = self.table_edit.as_ref().map(|edit| edit.shape);
+        let mut layers: Vec<_> = text
+            .into_iter()
+            .chain(clip)
+            .chain(table)
+            .chain(self.symmetry_edit)
+            .chain(
+                self.selection
+                    .iter()
+                    .copied()
+                    .filter(|_| self.curve.is_some() || self.crop_area.is_some()),
+            )
+            .filter_map(|id| self.doc().top_level_of(id))
+            .filter_map(|id| self.doc().locate(id).ok().map(|(layer, _)| layer))
+            .filter(|id| self.doc().master.iter().any(|layer| layer.id == *id))
+            .collect();
+        layers.dedup();
+        for id in layers {
+            self.prepare_layer_range_change(id);
+        }
+    }
+
+    pub(crate) fn sync_layer_ranges(&mut self, only: Option<LayerId>) {
+        fn collect(shape: &Shape, out: &mut std::collections::HashSet<ShapeId>) {
+            out.insert(shape.id);
+            match &shape.kind {
+                ShapeKind::Group { children } => {
+                    for child in children {
+                        collect(child, out);
+                    }
+                }
+                ShapeKind::ClipFrame { frame, contents } => {
+                    collect(frame, out);
+                    for child in contents {
+                        collect(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.selection.is_empty()
+            && self.picked_layer.is_none()
+            && self.text_edit.is_none()
+            && self.table_edit.is_none()
+            && self.symmetry_edit.is_none()
+            && self.focus.is_empty()
+        {
+            return;
+        }
+        let mut layers = std::collections::HashSet::new();
+        let mut shapes = std::collections::HashSet::new();
+        let index = self.page_index();
+        for layer in &self.doc().master {
+            if only.is_none_or(|id| id == layer.id) && !self.doc().layer_shows_on(layer, index) {
+                layers.insert(layer.id);
+                for shape in &layer.shapes {
+                    collect(shape, &mut shapes);
+                }
+            }
+        }
+        let picked = self
+            .picked_layer
+            .is_some_and(|id| layers.contains(&id) || self.doc().layer(id).is_err());
+        let text = self
+            .text_edit
+            .as_ref()
+            .is_some_and(|edit| shapes.contains(&edit.shape));
+        let table = self
+            .table_edit
+            .as_ref()
+            .is_some_and(|edit| shapes.contains(&edit.shape));
+        let symmetry = self.symmetry_edit.is_some_and(|id| shapes.contains(&id));
+        let focused = self.focus.iter().any(|id| shapes.contains(id));
+        if symmetry {
+            self.finish_symmetry_edit();
+        }
+        let selection = self
+            .selection
+            .iter()
+            .copied()
+            .filter(|id| !shapes.contains(id))
+            .collect::<Vec<_>>();
+        let changed = selection.len() != self.selection.len();
+        if !(picked || text || table || symmetry || focused || changed) {
+            return;
+        }
+        if changed {
+            self.select(selection);
+        }
+        if picked {
+            self.picked_layer = None;
+        }
+        if text {
+            self.text_edit = None;
+            self.ime_preedit.clear();
+        }
+        if table {
+            self.table_edit = None;
+            self.ime_preedit.clear();
+        }
+        self.crop_area = None;
+        self.crop_drag = None;
+        if focused {
+            self.exit_focus();
+        }
+        if only.is_some() {
+            self.status = crate::i18n::tr("docker.range_no_current_page");
         }
     }
 
@@ -6573,6 +7539,36 @@ impl App {
     /// The user chose `tool` (a click on its button, its key): the tool
     /// becomes the active one and the Hints panel shows its page, even
     /// when it was already active (#1321).
+    /// The Transparency tool's way: Uniform (`true`, a click makes the
+    /// whole object evenly transparent) or Gradient (a drag lays a
+    /// gradient); the toolbox's Transparency button shows it.
+    pub fn set_transparency_way(&mut self, uniform: bool) {
+        self.transparency_uniform_mode = uniform;
+        let shown = if uniform {
+            Tool::UniformTransparency
+        } else {
+            Tool::Transparency
+        };
+        if let Some(gi) = crate::tools::GROUPS
+            .iter()
+            .position(|g| g.tools.contains(&shown))
+        {
+            if let Some(slot) = self.toolbox_last.get_mut(gi) {
+                *slot = shown;
+            }
+        }
+    }
+
+    /// The tool the toolbox shows as active: the Transparency tool in its
+    /// Uniform way shows as Uniform Transparency.
+    pub fn toolbox_tool(&self) -> Tool {
+        if self.tool == Tool::Transparency && self.transparency_uniform_mode {
+            Tool::UniformTransparency
+        } else {
+            self.tool
+        }
+    }
+
     pub fn choose_tool(&mut self, tool: Tool) {
         // An eyedropper chosen again (toolbox, its key, Space back to it)
         // starts out sampling, with the pipette: it stayed in Apply mode
@@ -6586,6 +7582,18 @@ impl App {
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
+        // Uniform Transparency is the Transparency tool in its Uniform way
+        // (a click makes the whole object evenly transparent); its flyout
+        // in the toolbox keeps the way last chosen.
+        let tool = if matches!(tool, Tool::Transparency | Tool::UniformTransparency) {
+            self.set_transparency_way(tool == Tool::UniformTransparency);
+            Tool::Transparency
+        } else {
+            tool
+        };
+        if tool != Tool::ColorEyedropper {
+            self.eyedropper_to_outline = false;
+        }
         if self.tool != tool {
             self.zoom_one_shot = false;
             self.end_free_transform_group();
@@ -6600,12 +7608,13 @@ impl App {
             self.crop_area = None;
             self.crop_drag = None;
             self.dimension_points.clear();
+            self.sketch_last = None;
             self.previous_tool = self.tool;
             self.tool = tool;
             // Cancel undoes only what the Shape Builder made since it was
             // chosen (#3220).
             if tool == Tool::ShapeBuilder {
-                self.builder.session_steps = 0;
+                self.builder_forget_session();
             }
             // Another tool ends a pick of Image > Color Mask (#2479).
             if tool != Tool::ColorEyedropper {
@@ -7248,11 +8257,22 @@ impl App {
     /// [`Self::pen_curve_steps`]): a curve drawn with the Pen or Bezier
     /// tool goes on being drawn with it, from where it stood then.
     fn resume_pen_step(&mut self, step: Option<u64>, undone: bool) {
+        if !self.pen_step_shown_on_current_page(step) {
+            return;
+        }
         let key = step.map(|s| (self.engine.instance(), s));
         if let Some(&ps) = key.and_then(|k| self.pen_curve_steps.get(&k)) {
             let to = if undone { ps.undo_to } else { ps.redo_to };
             self.resume_curve(ps.shape, ps.tool, to);
         }
+    }
+
+    fn pen_step_shown_on_current_page(&self, step: Option<u64>) -> bool {
+        step.and_then(|step| self.pen_curve_steps.get(&(self.engine.instance(), step)))
+            .and_then(|step| self.doc().top_level_of(step.shape))
+            .and_then(|id| self.doc().locate(id).ok())
+            .and_then(|(id, _)| self.doc().master.iter().find(|layer| layer.id == id))
+            .is_none_or(|layer| self.doc().layer_shows_on(layer, self.page_index()))
     }
 
     /// The curve `id`, just made with the outline `line` from the B-spline
@@ -7318,6 +8338,7 @@ impl App {
                 .map(|step| crate::text_editing::NewText { before, step });
             self.text_edit = Some(TextEdit {
                 created,
+                typing: None,
                 ..TextEdit::at_end(id, 0)
             });
             self.select(vec![id]);
@@ -7370,7 +8391,15 @@ impl App {
                     hit
                 })
             });
-            if let Some(sp) = span_at.or_else(|| spans.first()) {
+            // A style chosen for the caret's place, for what is typed
+            // there next (#4822).
+            let typing = self
+                .text_edit
+                .as_ref()
+                .filter(|te| te.shape == id && !te.has_selection())
+                .and_then(|te| te.typing.as_ref().filter(|(at, _)| *at == te.caret))
+                .map(|(_, s)| s.clone());
+            if let Some(sp) = typing.as_ref().or(span_at).or_else(|| spans.first()) {
                 self.text_font = sp.font_family.clone();
                 // The size as seen on the page, to the hundredth of a point.
                 let seen = sp.size_pt * self.text_scale(id);
@@ -7467,11 +8496,56 @@ impl App {
 
     // ----- editing -----------------------------------------------------------
 
+    /// Edit > Delete Unselected (Ctrl+Delete, #4669): every object of the
+    /// page that is not selected and does not hold a selected object goes
+    /// in one step; locked and hidden objects, and those on locked or
+    /// hidden layers, stay.
+    pub fn delete_unselected(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        fn holds(s: &Shape, ids: &[ShapeId]) -> bool {
+            if ids.contains(&s.id) {
+                return true;
+            }
+            match &s.kind {
+                ShapeKind::Group { children } => children.iter().any(|c| holds(c, ids)),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    holds(frame, ids) || contents.iter().any(|c| holds(c, ids))
+                }
+                _ => false,
+            }
+        }
+        let keep = self.selection.clone();
+        let shapes: Vec<ShapeId> = self
+            .doc()
+            .page(self.page)
+            .map(|p| {
+                p.layers
+                    .iter()
+                    .filter(|l| l.visible && !l.locked)
+                    .flat_map(|l| &l.shapes)
+                    .filter(|s| !s.locked && s.visible && !holds(s, &keep))
+                    .map(|s| s.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if shapes.is_empty() {
+            return;
+        }
+        self.run(Command::DeleteShapes { shapes });
+    }
+
     pub fn delete_selection(&mut self) {
         if self.selection.is_empty() {
             return;
         }
-        let shapes = std::mem::take(&mut self.selection);
+        let mut shapes = std::mem::take(&mut self.selection);
+        // The dimensions measuring what goes, when so set (#4211).
+        if self.settings.delete_dimensions_with_object {
+            let more = self.dimensions_measuring(&shapes);
+            shapes.extend(more);
+        }
         // A part of a dimension goes on its own, the rest of it staying
         // as objects of their own (#3348).
         if let Some(cmds) = self.dimension_part_delete_commands(&shapes) {
@@ -7567,6 +8641,7 @@ impl App {
                 symbols: self.doc().symbols.clone(),
                 system: Default::default(),
                 guides: Vec::new(),
+                page_center: Some(self.page_rect().center()),
             });
             self.status = crate::i18n::trf(
                 "status.objects_copied",
@@ -7625,21 +8700,24 @@ impl App {
         // their connectors (#476).
         // Only objects of this drawing count (the same id and identity):
         // another drawing's ids may name other objects here.
-        let originals: Vec<ShapeId> = cb
-            .shapes
-            .iter()
-            .zip(&copies)
-            .map(|(o, c)| {
-                let here = self.doc().find_shape(o.id).is_some_and(|s| s.uid == o.uid);
-                if here {
-                    o.id
-                } else {
-                    c.id
-                }
-            })
-            .collect();
-        let connectors = self.connector_copies(&originals, &copies);
+        let connectors = self.pasted_connector_copies(&cb.shapes, &copies);
         let mut copies: Vec<Shape> = copies.into_iter().chain(connectors).collect();
+        // Copied from a page of another size: the same place from the
+        // page's centre, as a page of another size is laid out round its
+        // centre; kept from the corner, a copy from a small page landed
+        // off to one side of a large one (#4755).
+        if let Some(from) = cb.page_center {
+            let d = self.page_rect().center() - from;
+            if d.hypot() > 1e-9
+                && !self.editing_clip_contents()
+                && self.symmetry_edit.is_none()
+            {
+                let t = Affine::translate(d);
+                for s in &mut copies {
+                    s.transform = t * s.transform;
+                }
+            }
+        }
         self.bring_into_edited_frame(&mut copies);
         // Pasted wholly beside the page, with the desktop taking such
         // objects: onto the desktop layer (#3100).
@@ -7651,6 +8729,20 @@ impl App {
         };
         for shape in copies {
             cmds.push(Command::AddShape { layer, shape });
+        }
+        // Pasted with an object of a merged group selected: into that
+        // group, over the object, so the copies merge too (#4348).
+        if let Some(reference) = self
+            .selection
+            .last()
+            .copied()
+            .filter(|id| self.merge_group_of(*id).is_some())
+        {
+            cmds.push(Command::PlaceBeside {
+                shapes: ids.clone(),
+                reference,
+                in_front: true,
+            });
         }
         if let Err(e) = self.engine.run_batch("Paste", &cmds) {
             self.status = e.to_string();
@@ -7685,9 +8777,16 @@ impl App {
 
     /// How far objects of box `all` move to land in the clip frame whose
     /// contents are edited (see [`App::bring_into_edited_frame`]): `None`
-    /// when no frame is edited or they reach into it already.
+    /// when no frame is edited or they reach into it already. Options >
+    /// Clip Frames > Auto-center has the say: with Never they stay where
+    /// they were copied, with Always they are centred (#5058).
     fn edited_frame_shift(&self, all: Rect) -> Option<kurbo::Vec2> {
+        use crate::settings::AutoCenter;
         if !self.editing_clip_contents() {
+            return None;
+        }
+        let auto = self.settings.clip_frame.auto_center;
+        if auto == AutoCenter::Never {
             return None;
         }
         let frame = self
@@ -7696,7 +8795,10 @@ impl App {
             .and_then(|(frame, _)| self.doc().find_shape(*frame))
             .map(|f| f.bounds())?;
         let finite = |r: Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
-        if !finite(frame) || !finite(all) || all.intersect(frame).area() > 0.0 {
+        if !finite(frame) || !finite(all) {
+            return None;
+        }
+        if auto == AutoCenter::WhenOutside && all.intersect(frame).area() > 0.0 {
             return None;
         }
         Some(frame.center() - all.center())
@@ -7835,13 +8937,24 @@ impl App {
         // A copy of a connected object comes with its connector (#476).
         let originals: Vec<ShapeId> = shapes.iter().map(|s| s.id).collect();
         let connectors = self.connector_copies(&originals, &copies);
-        let cmds: Vec<Command> = copies
+        let mut cmds: Vec<Command> = copies
             .into_iter()
             .chain(connectors)
             .map(|shape| Command::AddShape { layer, shape })
             .collect();
         if cmds.is_empty() {
             return;
+        }
+        // A copy of an object of a merged group stays in that group, just
+        // over its original, and merges with the others (#4348).
+        for (orig, copy) in &pairs {
+            if self.merge_group_of(*orig).is_some() {
+                cmds.push(Command::PlaceBeside {
+                    shapes: vec![*copy],
+                    reference: *orig,
+                    in_front: true,
+                });
+            }
         }
         if let Err(e) = self.engine.run_batch("Duplicate", &cmds) {
             self.status = e.to_string();
@@ -8260,6 +9373,11 @@ impl App {
         if self.palette_goes_to_cells() && self.table_set_cell_fill(Some(fill.clone())) {
             return;
         }
+        // A live fill chosen with Ctrl+click takes the colour alone
+        // (#4300).
+        if self.color_live_fill(&fill) {
+            return;
+        }
         // Monochrome bitmaps take the colour as their background.
         if let Fill::Solid(c) = &fill {
             if self.recolor_mono_bitmaps(false, *c) {
@@ -8457,7 +9575,7 @@ impl App {
             // Only the colour changes: each object (and each object in a
             // group) keeps its own width, dash and the rest.
             let shapes = self.selection.clone();
-            let cmds = vec![match color {
+            let cmd = match color {
                 Some(c) => Command::PatchStroke {
                     shapes,
                     stroke: Stroke {
@@ -8470,10 +9588,15 @@ impl App {
                     shapes,
                     stroke: None,
                 },
-            }];
-            if let Err(e) = self.engine.run_batch("Outline Color", &cmds) {
-                self.status = e.to_string();
-            } else if let Some(c) = color {
+            };
+            // Run as a command of its own, so Edit > Repeat repeats it on
+            // the next objects selected (#4293).
+            let step = self.engine.last_step_id();
+            self.run(cmd);
+            if self.engine.last_step_id() == step {
+                return;
+            }
+            if let Some(c) = color {
                 self.add_ink_for(c);
                 self.remember_color(c);
             }
@@ -8724,12 +9847,20 @@ impl App {
                 * Affine::scale_non_uniform(1.0, -1.0)
                 * Affine::translate((0.0, -c.y))
         };
-        // Texts fitted to a path mirror their path, not their letters, so
-        // they still read (#3255); the rest mirrors as usual, one step.
+        if !self.mirror_with_fitted_texts(t, horizontal) {
+            self.transform_selection(t);
+        }
+    }
+
+    /// Mirror the selection by `t` (a reflection, left to right when
+    /// `horizontal`) when it holds texts fitted to a path: those mirror
+    /// their path, not their letters, so they still read (#3255), also
+    /// when a handle is dragged across to mirror (#4588); the rest mirrors
+    /// as usual, one step. False, doing nothing, without such texts.
+    pub(crate) fn mirror_with_fitted_texts(&mut self, t: Affine, horizontal: bool) -> bool {
         let (cmds, texts) = self.mirror_fitted_texts(t, horizontal);
         if texts.is_empty() {
-            self.transform_selection(t);
-            return;
+            return false;
         }
         let all = self.selection.clone();
         let mark = self.engine.begin_group();
@@ -8747,6 +9878,7 @@ impl App {
         }
         self.engine.end_group(mark, "Mirror");
         self.selection = all;
+        true
     }
 
     pub fn undo(&mut self) {
@@ -8764,7 +9896,11 @@ impl App {
             return;
         }
         let step = self.engine.last_step_id();
+        // The creation step may remove the curve, so check its source layer
+        // before swapping the document rather than looking it up afterwards.
+        let resume_pen = self.pen_step_shown_on_current_page(step);
         let at = self.page_index_now();
+        let before = self.engine.shared_document();
         let undone = match self.engine.undo() {
             Ok(l) => {
                 self.status = crate::i18n::trf("status.undo_n", &[("l", l)]);
@@ -8785,9 +9921,11 @@ impl App {
             if self.curve.as_ref().is_some_and(|c| c.resumed) {
                 self.curve = None;
             }
-            if self.curve.is_none() {
+            if self.curve.is_none() && resume_pen {
                 self.resume_pen_step(step, true);
             }
+            self.sync_layer_ranges(None);
+            self.select_changed_by_history(&before);
         }
     }
 
@@ -8805,7 +9943,11 @@ impl App {
         if self.redo_selection_step() {
             return;
         }
+        if self.engine.redo_label().is_some() {
+            self.prepare_shared_layer_editing();
+        }
         let at = self.page_index_now();
+        let before = self.engine.shared_document();
         let redone = match self.engine.redo() {
             Ok(l) => {
                 self.status = crate::i18n::trf("status.redo_n", &[("l", l)]);
@@ -8826,6 +9968,44 @@ impl App {
             if self.curve.is_none() {
                 self.resume_pen_step(self.engine.last_step_id(), false);
             }
+            self.sync_layer_ranges(None);
+            self.select_changed_by_history(&before);
+        }
+    }
+
+    /// After Undo or Redo (#4658): the objects the step changed, brought
+    /// back or moved are selected, so the next edit goes on with them, as
+    /// when they were changed. Objects only taken away select nothing new;
+    /// a selection holding everything that changed, or inside it (a member
+    /// of a group), stays, and so do layers picked in the Objects panel.
+    /// Options > General > "Select what Undo changes" turns it off.
+    fn select_changed_by_history(&mut self, before: &tracedraw_core::Document) {
+        if !self.settings.undo_selects_changed
+            || self.curve.is_some()
+            || !self.selected_layers.is_empty()
+        {
+            return;
+        }
+        let doc = self.engine.shared_document();
+        let changed: Vec<ShapeId> = self
+            .selectable_ids()
+            .into_iter()
+            .filter(|id| before.find_shape(*id) != doc.find_shape(*id))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        // What is selected stays when it holds everything that changed, or
+        // lies inside it (a member of a group that changed).
+        let tops: Vec<ShapeId> = self
+            .selection
+            .iter()
+            .filter_map(|s| doc.top_level_of(*s))
+            .collect();
+        let holds = changed.iter().all(|c| tops.contains(c));
+        let inside = !tops.is_empty() && tops.iter().all(|t| changed.contains(t));
+        if !(holds || inside) {
+            self.select(changed);
         }
     }
 
@@ -8865,6 +10045,7 @@ impl App {
         let name = self.next_untitled_name();
         let mut doc = self.settings.new_document.build(name);
         self.settings.document_defaults.apply(&mut doc);
+        crate::styles::start_with_library(&mut doc, &self.settings.object_style_library);
         self.open_document(doc, None);
         self.status.clear();
     }
@@ -8885,8 +10066,31 @@ impl App {
         }
     }
 
+    /// File > Open: several files can be picked at once (Ctrl or Shift
+    /// in the dialog), each opening in a tab of its own (#4496).
     pub fn open_dialog(&mut self) {
-        Self::open_file_dialog().pick_file(self, |app, p| app.open_path(p));
+        Self::open_file_dialog().pick_files(self, |app, paths| app.open_paths_in_turn(paths));
+    }
+
+    /// Open `paths` one after the other: each waits until the dialog the
+    /// one before asked is answered (#4954).
+    pub fn open_paths_in_turn(&mut self, paths: Vec<PathBuf>) {
+        self.open_queue.extend(paths);
+        self.open_next_queued();
+    }
+
+    /// Open the next file picked together when no dialog is waiting for
+    /// an answer; true when one was opened.
+    pub fn open_next_queued(&mut self) -> bool {
+        let mut opened = false;
+        while !self.closing_all && matches!(self.dialog, crate::ui::dialogs::Dialog::None) {
+            let Some(p) = self.open_queue.pop_front() else {
+                break;
+            };
+            self.open_path(p);
+            opened = true;
+        }
+        opened
     }
 
     /// File > Open's dialog. Pictures are among what it opens, each a new
@@ -8899,6 +10103,9 @@ impl App {
             .chain(PICTURE_EXTENSIONS)
             .copied()
             .collect();
+        // A .zip of drawings, or a .cdr sent as `name.cdr.zip` (#4435).
+        let mut all = all;
+        all.push("zip");
         crate::files::Dialog::new()
             .add_filter(crate::i18n::tr("file.all_supported"), &all)
             .add_filter(crate::i18n::tr("file.images"), PICTURE_EXTENSIONS)
@@ -8915,6 +10122,7 @@ impl App {
             .add_filter("Windows Metafile (*.emf, *.wmf)", &["emf", "wmf"])
             .add_filter("Photoshop (*.psd, *.psb)", &["psd", "psb"])
             .add_filter(crate::i18n::tr("file.cdr_files"), &["cdr", "cdt", "cdrt"])
+            .add_filter("ZIP (*.zip)", &["zip"])
             .add_filter(crate::i18n::tr("file.symbol_library"), &["csl"])
             .add_filter("CMX (*.cmx)", &["cmx"])
             .add_filter(
@@ -8930,6 +10138,15 @@ impl App {
     /// untitled drawing, see [`App::open_as_template`]) and Revert read the
     /// file again.
     pub fn open_path(&mut self, path: PathBuf) {
+        // A .zip chosen in File > Open (a .cdr sent as `name.cdr.zip`, or
+        // drawings sent zipped) opens the drawings it is or holds (#4435).
+        let inside = crate::drop_files::unpack_drawings(&path);
+        if !inside.is_empty() {
+            for p in inside {
+                self.open_path(p);
+            }
+            return;
+        }
         if !is_template_path(&path) {
             if let Some(i) = self.tab_with_file(&path) {
                 self.switch_document(i);
@@ -9028,6 +10245,12 @@ impl App {
         if ext == "ai" && crate::files::read(path).is_ok_and(|b| b.starts_with(b"%!")) {
             return "eps".into();
         }
+        // A PDF named `.eps` or `.ps` (some drawings are handed out so):
+        // the PostScript reader turned it down as "not a PostScript file",
+        // and dropped on a drawing it did not come in (#4668).
+        if (ext == "eps" || ext == "ps") && is_pdf_head(&crate::files::head(path, 1024)) {
+            return "pdf".into();
+        }
         // Print files: PostScript, often after a printer job header.
         if ext == "prn" {
             return "ps".into();
@@ -9073,17 +10296,37 @@ impl App {
             return;
         }
         // A drawing read already off the interface's thread (#2849).
-        let opened_read = match self.opened_read.take() {
-            Some((p, read)) if p == path && ext == "tdraw" => Some(read),
+        let opened_read: Option<crate::opening::OpenRead> = match self.opened_read.take() {
+            Some((p, read)) if p == path && matches!(ext.as_str(), "tdraw" | "cdr" | "cmx") => {
+                Some(read)
+            }
             _ => None,
         };
         // A large drawing is read off the interface's thread, with a
         // window that shows how far it got (#2849); the open ends when
-        // it is read ([`App::poll_opening`]).
-        if ext == "tdraw" && opened_read.is_none() {
-            if let Some(size) = crate::opening::wants_background(&path) {
-                if let Some(old) = self.opening.take() {
-                    old.cancel();
+        // it is read ([`App::poll_opening`]). A `.cdr` or `.cmx` always:
+        // 76 000 objects in a 5 MB file froze the window just the same
+        // as a large picture did.
+        // A damaged `.cdr` opened anyway is read here, where the flag that
+        // says so is set (#4332).
+        if matches!(ext.as_str(), "tdraw" | "cdr" | "cmx")
+            && opened_read.is_none()
+            && !(ext == "cdr" && self.open_damaged_anyway)
+        {
+            let from = if ext == "tdraw" {
+                crate::opening::BACKGROUND_FROM
+            } else {
+                0
+            };
+            if let Some(size) = crate::opening::wants_background_from(&path, from) {
+                // Several drawings opened at once (File > Open with
+                // Ctrl or Shift, a drop, a .zip): each waits for the one
+                // being read, which went on to be dropped (#4496).
+                if let Some(old) = &self.opening {
+                    if old.path != path {
+                        self.opening_next.push((path, password.to_string()));
+                    }
+                    return;
                 }
                 self.opening = Some(crate::opening::Opening::start(
                     path,
@@ -9095,8 +10338,12 @@ impl App {
         }
         // A large file of another format is read on the interface's
         // thread: the window says it is being opened first
-        // ([`App::poll_open_notice`]).
+        // ([`App::poll_open_notice`]). Not a drawing read already off the
+        // interface's thread: its notice dropped what was read, so the
+        // file was read again and again, the two windows taking turns
+        // (#4525).
         if ext != "tdraw"
+            && opened_read.is_none()
             && self.save_on_worker
             && self.open_noticed.as_ref() != Some(&path)
             && std::fs::metadata(&path)
@@ -9118,6 +10365,7 @@ impl App {
         }
         // Objects of a `.cdr` file left out because they could not be read.
         let mut unread = 0usize;
+        let mut damaged: Option<String> = None;
         let mut shrunk = Vec::new();
         // A PDF opened as pictures, at this resolution (#2570).
         let mut pictures: Option<f64> = None;
@@ -9292,12 +10540,12 @@ impl App {
                     (doc, format!("HPGL: {n} stroke(s)"))
                 })
         } else if crate::spreadsheet_import::is_spreadsheet(&ext) {
-            crate::spreadsheet_import::read_rows(&path).map(|rows| {
+            crate::spreadsheet_import::read_sheet(&path).map(|(rows, source)| {
                 let title = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(App::untitled_name);
-                let doc = crate::spreadsheet_import::document(&title, &rows);
+                let doc = crate::spreadsheet_import::document_from(&title, &rows, source);
                 let n = rows.len();
                 (doc, format!("{n} row(s)"))
             })
@@ -9311,14 +10559,30 @@ impl App {
                     log::warn!("text: {w}");
                 }
                 let n = imported.text().chars().count();
-                let mut doc = App::localized_document(title, tracedraw_core::document::paper::A4);
+                // The file's page and margins (DOCX), else A4 with 20 mm
+                // margins; a page for each page the text fills (#4780).
+                let (size, place) = match imported.page {
+                    Some(setup) => (setup.size, setup.placement()),
+                    None => (
+                        tracedraw_core::document::paper::A4,
+                        tracedraw_io::text_import::Placement::a4(),
+                    ),
+                };
+                let mut doc = App::localized_document(title, size);
                 let mut ids = doc.ids().clone();
-                let mut shape =
-                    imported.to_shape(tracedraw_io::text_import::Placement::a4(), &mut ids);
-                shape.id = ids.shape();
-                shape.fill = Fill::Solid(Color::BLACK);
-                shape.stroke = None;
-                doc.pages[0].layers[0].shapes.push(shape);
+                let frames = crate::textflow::paginate_text(imported, place, || ids.shape());
+                for (k, frame) in frames.into_iter().enumerate() {
+                    if k > 0 {
+                        let mut page = doc.pages[0].clone();
+                        page.id = ids.page();
+                        page.name = crate::i18n::trf("doc.page_n", &[("n", &(k + 1).to_string())]);
+                        page.layers.truncate(1);
+                        page.layers[0].id = ids.layer();
+                        page.layers[0].shapes.clear();
+                        doc.pages.push(page);
+                    }
+                    doc.pages[k].layers[0].shapes.push(frame);
+                }
                 doc.set_ids(ids);
                 (doc, format!("Text: {n} character(s)"))
             })
@@ -9485,8 +10749,30 @@ impl App {
                     (o.doc, msg)
                 })
         } else if ext == "cmx" {
-            Self::open_cdr(&path)
-                .map(|(doc, report)| {
+            match opened_read {
+                Some(Ok(crate::opening::OpenedFile::Cdr(mut doc, report))) => {
+                    for w in &report.warnings {
+                        log::warn!("cmx: {w}");
+                    }
+                    unread = report.skipped_objects;
+                    // Text that continues in other frames flows on into them (#4104).
+                    crate::textflow::link_and_flow_marked_frames(&mut doc);
+                    let msg = crate::i18n::trf(
+                        "status.opened_pages",
+                        &[
+                            ("format", "CMX"),
+                            ("pages", &report.pages.to_string()),
+                            ("objects", &report.shapes.to_string()),
+                        ],
+                    );
+                    Ok((doc, msg))
+                }
+                Some(Ok(crate::opening::OpenedFile::Damaged { message, .. })) => Err(message),
+                Some(Ok(crate::opening::OpenedFile::Tdraw(..))) => {
+                    Err("the opened file is not a CMX file".into())
+                }
+                Some(Err(e)) => Err(e),
+                None => Self::open_cdr(&path).map(|(doc, report)| {
                     for w in &report.warnings {
                         log::warn!("cmx: {w}");
                     }
@@ -9502,46 +10788,52 @@ impl App {
                             ],
                         ),
                     )
-                })
-                .map_err(|e| e.to_string())
+                }),
+            }
         } else if ext == "cdr" {
-            Self::open_cdr(&path)
-                .map(|(doc, report)| {
-                    let ver = report.version.map(|v| v.name()).unwrap_or_default();
-                    for w in &report.warnings {
-                        log::warn!("cdr: {w}");
-                    }
-                    unread = report.skipped_objects;
-                    cdr_version = report.version.map(|v| writable_cdr_version(v.0));
-                    opened_version = report.version.map(|v| v.0);
-                    let mut msg = crate::i18n::trf(
-                        "status.opened_cdr",
-                        &[
-                            ("version", &ver.to_string()),
-                            ("pages", &report.pages.to_string()),
-                            ("objects", &report.shapes.to_string()),
-                            ("skipped", &report.skipped_objects.to_string()),
-                        ],
-                    );
-                    // An older version than TraceDraw saves: say which
-                    // version Save will write.
-                    if let (Some(v), Some(w)) = (report.version, cdr_version) {
-                        if v.0 != w {
-                            msg.push(' ');
-                            msg.push_str(&crate::i18n::trf(
-                                "status.cdr_saves_as",
-                                &[("version", &w.to_string())],
-                            ));
-                        }
-                    }
-                    (doc, msg)
-                })
-                .map_err(|e| e.to_string())
-        } else if let Some(read) = opened_read {
-            read.map(|(d, known)| {
-                tdraw_version = Some(known);
-                (d, crate::i18n::tr("status.opened"))
+            let anyway = std::mem::take(&mut self.open_damaged_anyway);
+            let read = match opened_read {
+                Some(Ok(crate::opening::OpenedFile::Cdr(mut doc, report))) => {
+                    // Text that continues in other frames flows on into them (#4104).
+                    crate::textflow::link_and_flow_marked_frames(&mut doc);
+                    Ok((doc, *report))
+                }
+                // Refused as damaged on the worker: why, for the window
+                // that offers to open it anyway (#4332).
+                Some(Ok(crate::opening::OpenedFile::Damaged { message, why })) => {
+                    Err((message, Some(why)))
+                }
+                Some(Ok(crate::opening::OpenedFile::Tdraw(..))) => {
+                    Err(("the opened file is not a .cdr file".into(), None))
+                }
+                Some(Err(e)) => Err((e, None)),
+                None => Self::open_cdr_with(&path, anyway),
+            };
+            read.map_err(|(e, why)| {
+                damaged = why;
+                e
             })
+            .map(|(doc, report)| {
+                Self::cdr_opened(
+                    doc,
+                    report,
+                    anyway,
+                    &mut unread,
+                    &mut cdr_version,
+                    &mut opened_version,
+                )
+            })
+        } else if let Some(read) = opened_read {
+            match read {
+                Ok(crate::opening::OpenedFile::Tdraw(d, known)) => {
+                    tdraw_version = Some(known);
+                    Ok((d, crate::i18n::tr("status.opened")))
+                }
+                Ok(crate::opening::OpenedFile::Cdr(..) | crate::opening::OpenedFile::Damaged { .. }) => {
+                    Err("the opened file is not a drawing of TraceDraw's own".into())
+                }
+                Err(e) => Err(e),
+            }
         } else {
             crate::files::read(&path)
                 .and_then(|bytes| tracedraw_core::document::tdraw_text(&bytes))
@@ -9637,7 +10929,12 @@ impl App {
                 self.status = crate::i18n::trf(
                     "status.could_not_open",
                     &[("p", &path.display().to_string()), ("e", &e.to_string())],
-                )
+                );
+                // A damaged file: said in a window, which offers to open
+                // it anyway, not only in a line of the status bar (#4332).
+                if let Some(reason) = damaged {
+                    self.dialog = crate::ui::dialogs::Dialog::DamagedFile { path, reason };
+                }
             }
         }
     }
@@ -9931,6 +11228,7 @@ impl App {
                 self.settings.touch_recent(&path);
                 self.settings.save();
                 self.store_thumbnail(&path);
+                crate::thumbnails::tell_explorer_changed(&path);
             }
             Err(e) => {
                 self.status = crate::i18n::trf("status.save_failed", &[("e", &e.to_string())])
@@ -10472,7 +11770,10 @@ impl App {
                 .reduce(|a, b| a.union(b))
         };
         let mut cmds = Vec::new();
-        if let (Some(c), Some(f)) = (bounds(self, &contents), bounds(self, &[frame])) {
+        // A clip frame inside another is measured where it shows (#4227).
+        let frame_box = bounds(self, &[frame])
+            .or_else(|| self.doc().shape_on_page(frame).map(|s| s.bounds()));
+        if let (Some(c), Some(f)) = (bounds(self, &contents), frame_box) {
             let center = match self.settings.clip_frame.auto_center {
                 AutoCenter::Always => true,
                 AutoCenter::Never => false,
@@ -10530,10 +11831,17 @@ impl App {
             st.selection_only = true;
         }
         let skip = self.settings.formats.skip_export_dialog && !show_options;
+        // With the options window turned off there is no Selected only box
+        // to tick: a selection is what goes (#4256: the toolbar's Export
+        // wrote the whole page with objects selected). Shift shows the
+        // window to choose otherwise.
+        if skip {
+            st.selection_only = !self.selection.is_empty();
+        }
         if EXPORT_FILE_FIRST {
             choose_export_file(self, st, skip);
         } else if skip {
-            export_with_file_dialog(self, &st, true);
+            export_with_file_dialog(self, &st, true, None);
             self.keep_export_choices(&st);
         } else {
             self.dialog = Dialog::Export(st);
@@ -10559,10 +11867,16 @@ impl App {
         // The file belongs to this export; the check box to the settings.
         kept.target = None;
         kept.dont_show = false;
+        // The PDF compression (Compress pictures, Target file size and
+        // their page size) is for one file: each export starts with it
+        // off until it is ticked again (#4617).
+        kept.pdf_compress = false;
+        kept.pdf_target = false;
+        kept.pdf_page = 0;
         crate::prefs::keep_format_choices(&mut self.export_by_format, &kept);
-        self.last_export = Some(kept);
+        self.last_export = Some(kept.clone());
         if self.settings.formats.remember_last {
-            self.settings.formats.remember(st);
+            self.settings.formats.remember(&kept);
             self.settings.save();
         }
     }
@@ -10695,9 +12009,17 @@ impl App {
         // to last, else the default one. Reading them can take seconds, so
         // it happens off the interface's thread; the list read last shows
         // meanwhile (#614).
+        st.show_tiles = self.print_tiles.is_some();
         st.printers = self.printers_seen.clone();
         if self.printer_last.is_some() {
             st.printer = self.printer_last.clone();
+        }
+        if let Some((range, pages, parity, copies)) = &self.print_range_applied {
+            st.range = *range;
+            st.pages = pages.clone();
+            st.parity = *parity;
+            st.copies = *copies;
+            st.all_pages = *range != 1;
         }
         if !st.printers.is_empty() {
             st.printer = crate::printers::starting_printer(st.printer.as_deref(), &st.printers);
@@ -10769,11 +12091,18 @@ impl App {
             self.open_path_with_password(job.path, &job.password);
             self.opened_read = None;
         }
-        false
+        // The next drawing opened with it (#4496).
+        while self.opening.is_none() && !self.opening_next.is_empty() {
+            let (path, password) = self.opening_next.remove(0);
+            self.open_path_with_password(path, &password);
+        }
+        self.opening.is_some()
     }
 
-    /// Stop reading the large drawing being opened.
+    /// Stop reading the large drawing being opened, and the ones waiting
+    /// for it.
     pub fn cancel_opening(&mut self) {
+        self.opening_next.clear();
         if let Some(job) = self.opening.take() {
             job.cancel();
             self.status = crate::i18n::tr("status.open_cancelled");
@@ -11065,7 +12394,14 @@ impl App {
         let library = is_symbol_library_path(&path);
         let read = Self::open_cdr(&path).map(|(doc, _)| doc);
         let carried = read.as_ref().ok().map(|d| d.cmyk_profile.clone());
-        self.import_document_with(read, library);
+        // Several pages: which, and where, asked as for a PDF (#4693).
+        let asked = match &read {
+            Ok(doc) if !library => self.ask_drawing_pages(&path, doc),
+            _ => false,
+        };
+        if !asked {
+            self.import_document_with(read, library);
+        }
         if let Some(carried) = carried {
             self.warn_import_profile(carried.as_ref());
         }
@@ -11173,18 +12509,92 @@ impl App {
         }
     }
 
+    /// Free physical RAM in bytes; 0 when the OS will not say.
+    fn free_ram() -> u64 {
+        crate::opening::free_ram()
+    }
+
+    /// The document and the status line an opened `.cdr` leaves, from
+    /// what the reader reported.
+    fn cdr_opened(
+        doc: tracedraw_core::Document,
+        report: tracedraw_cdr::ParseReport,
+        anyway: bool,
+        unread: &mut usize,
+        cdr_version: &mut Option<u16>,
+        opened_version: &mut Option<u16>,
+    ) -> (tracedraw_core::Document, String) {
+        let ver = report.version.map(|v| v.name()).unwrap_or_default();
+        for w in &report.warnings {
+            log::warn!("cdr: {w}");
+        }
+        *unread = report.skipped_objects;
+        *cdr_version = report.version.map(|v| writable_cdr_version(v.0));
+        *opened_version = report.version.map(|v| v.0);
+        let mut msg = crate::i18n::trf(
+            "status.opened_cdr",
+            &[
+                ("version", &ver.to_string()),
+                ("pages", &report.pages.to_string()),
+                ("objects", &report.shapes.to_string()),
+                ("skipped", &report.skipped_objects.to_string()),
+            ],
+        );
+        // Opened anyway though damaged: said (#4332).
+        if anyway {
+            msg.push(' ');
+            msg.push_str(&crate::i18n::tr("status.opened_damaged"));
+        }
+        // An older version than TraceDraw saves: say which version Save
+        // will write.
+        if let (Some(v), Some(w)) = (report.version, *cdr_version) {
+            if v.0 != w {
+                msg.push(' ');
+                msg.push_str(&crate::i18n::trf(
+                    "status.cdr_saves_as",
+                    &[("version", &w.to_string())],
+                ));
+            }
+        }
+        (doc, msg)
+    }
+
     /// Read a `.cdr` file through the file layer (uploads in a browser).
     pub(crate) fn open_cdr(
         path: &std::path::Path,
     ) -> std::result::Result<(tracedraw_core::Document, tracedraw_cdr::ParseReport), String> {
-        let bytes = crate::files::read(path).map_err(|e| e.to_string())?;
+        Self::open_cdr_with(path, false).map_err(|(e, _)| e)
+    }
+
+    /// [`App::open_cdr`], reading damaged streams as far as they go when
+    /// `anyway` (#4332). An error comes with why the file is damaged when
+    /// that is why it was refused.
+    pub(crate) fn open_cdr_with(
+        path: &std::path::Path,
+        anyway: bool,
+    ) -> std::result::Result<
+        (tracedraw_core::Document, tracedraw_cdr::ParseReport),
+        (String, Option<String>),
+    > {
+        tracedraw_cdr::set_open_ram(Self::free_ram());
+        let bytes = crate::files::read(path).map_err(|e| (e.to_string(), None))?;
         let title = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled")
             .to_string();
-        let (mut doc, report) =
-            tracedraw_cdr::open_bytes(&bytes, &title).map_err(|e| e.to_string())?;
+        let read = if anyway {
+            tracedraw_cdr::open_bytes_damaged(&bytes, &title)
+        } else {
+            tracedraw_cdr::open_bytes(&bytes, &title)
+        };
+        let (mut doc, report) = read.map_err(|e| {
+            let why = match &e {
+                tracedraw_cdr::Error::Damaged(why) => Some(why.clone()),
+                _ => None,
+            };
+            (e.to_string(), why)
+        })?;
         // Clones saved by TraceDraw follow their masters again (#2879).
         crate::object_clone::rebase_clone_links(&mut doc);
         // Text that continues in other frames flows on into them (#4104).
@@ -11374,7 +12784,11 @@ impl App {
     }
 
     /// Import a text document (TXT, RTF, DOCX) as a paragraph text frame
-    /// filling the page inside 20 mm margins.
+    /// filling the page inside 20 mm margins, or the document's own
+    /// margins when it gives them (DOCX). A text longer than the page
+    /// goes on over new pages after the current one, of its size, in
+    /// frames linked one to the next; a page break of the file starts a
+    /// new page (#4780). One undo step.
     pub fn import_text_file(&mut self, path: &std::path::Path) {
         let Some(layer) = self.active_layer() else {
             return;
@@ -11386,19 +12800,64 @@ impl App {
                 }
                 let page = self.page_rect();
                 let margin = 20.0_f64.min(page.width() / 4.0).min(page.height() / 4.0);
-                let place = tracedraw_io::text_import::Placement {
-                    origin_top_left: Point::new(page.x0 + margin, page.y1 - margin),
-                    size: Size::new(page.width() - 2.0 * margin, page.height() - 2.0 * margin),
+                let place = match imported.page {
+                    // The file's margins, on this page.
+                    Some(setup) => {
+                        let fits = setup.left + setup.right < page.width() - 10.0
+                            && setup.top + setup.bottom < page.height() - 10.0;
+                        let (l, t, r, b) = if fits {
+                            (setup.left, setup.top, setup.right, setup.bottom)
+                        } else {
+                            (margin, margin, margin, margin)
+                        };
+                        tracedraw_io::text_import::Placement {
+                            origin_top_left: Point::new(page.x0 + l, page.y1 - t),
+                            size: Size::new(page.width() - l - r, page.height() - t - b),
+                        }
+                    }
+                    None => tracedraw_io::text_import::Placement {
+                        origin_top_left: Point::new(page.x0 + margin, page.y1 - margin),
+                        size: Size::new(page.width() - 2.0 * margin, page.height() - 2.0 * margin),
+                    },
                 };
-                let mut ids = tracedraw_core::id::IdSource::default();
-                let shape = imported.to_shape(place, &mut ids);
-                let id = self.engine.new_shape_id();
-                let mut shape = reid(shape, id, &mut self.engine);
-                shape.fill = Fill::Solid(Color::BLACK);
-                shape.stroke = None;
-                shape.name = path.file_stem().map(|s| s.to_string_lossy().to_string());
-                self.run(Command::AddShape { layer, shape });
-                self.select(vec![id]);
+                let name = path.file_stem().map(|s| s.to_string_lossy().to_string());
+                let mut frames = {
+                    let engine = &mut self.engine;
+                    crate::textflow::paginate_text(imported, place, || engine.new_shape_id())
+                };
+                for f in &mut frames {
+                    f.name = name.clone();
+                }
+                let first = frames.remove(0);
+                let first_id = first.id;
+                let mut cmds = vec![Command::AddShape {
+                    layer,
+                    shape: first,
+                }];
+                let at = self.page_index() + 1;
+                let size = self.doc().pages.get(self.page_index()).map(|p| p.size);
+                let base = self.doc().pages.len();
+                for (k, frame) in frames.into_iter().enumerate() {
+                    cmds.push(Command::InsertPage {
+                        at: at + k,
+                        name: Some(crate::i18n::trf(
+                            "doc.page_n",
+                            &[("n", &(base + k + 1).to_string())],
+                        )),
+                        size: size.unwrap_or(tracedraw_core::document::paper::A4),
+                        layer: Some(crate::i18n::trf("docker.layer_n", &[("n", "1")])),
+                        shapes: vec![frame],
+                    });
+                }
+                let added_pages = cmds.len() > 1;
+                if let Err(e) = self.engine.run_batch("Import", &cmds) {
+                    self.status = e.to_string();
+                    return;
+                }
+                if added_pages {
+                    self.renumber_default_pages();
+                }
+                self.select(vec![first_id]);
                 self.check_missing_fonts();
             }
             Err(e) => self.status = crate::i18n::trf("status.import_failed", &[("e", &e)]),
@@ -11419,6 +12878,16 @@ impl App {
                 )
             });
         match parsed {
+            // A program that drew nothing the reader keeps: said, rather
+            // than nothing happening at all (#4668).
+            Ok(imported) if imported.shapes.is_empty() => {
+                let mut e = String::from("no objects could be read from it");
+                if let Some(w) = imported.warnings.first() {
+                    e.push_str(&format!(" ({w})"));
+                }
+                log::warn!("eps import: {}", imported.warnings.join("; "));
+                self.status = crate::i18n::trf("status.import_failed", &[("e", &e)]);
+            }
             Ok(imported) => {
                 let mut cmds = Vec::new();
                 let mut ids = Vec::new();
@@ -11532,7 +13001,27 @@ impl App {
             crate::ui::dialogs::Dialog::Package(crate::ui::package_dialog::PackageState::new(self));
     }
 
+    /// File > Publish to PDF. On the desktop the Save dialog comes first,
+    /// in the folder a PDF was last written to, as File > Export does
+    /// (#4237): the name, then the PDF's settings, which are kept from
+    /// the last time, and OK writes it. In the browser and on Android the
+    /// settings come first (see `EXPORT_FILE_FIRST`).
     pub fn publish_pdf(&mut self) {
+        let st = crate::ui::publish_pdf::PublishState::new(self);
+        if !crate::ui::dialogs::EXPORT_FILE_FIRST {
+            self.dialog = crate::ui::dialogs::Dialog::PublishPdf(Box::new(st));
+            return;
+        }
+        crate::ui::publish_pdf::pdf_save_dialog(&st.file).save_file(self, move |app, path| {
+            let mut st = st;
+            st.file = crate::ui::publish_pdf::with_pdf_extension(path);
+            app.dialog = crate::ui::dialogs::Dialog::PublishPdf(Box::new(st));
+        });
+    }
+
+    /// The Publish to PDF dialog at once, its file chosen in it: the
+    /// Export dialog's PDF Settings button, which has its file.
+    pub fn publish_pdf_dialog(&mut self) {
         self.dialog = crate::ui::dialogs::Dialog::PublishPdf(Box::new(
             crate::ui::publish_pdf::PublishState::new(self),
         ));
@@ -11680,10 +13169,7 @@ impl App {
             self.fit_pending = true;
             return;
         };
-        self.view.fit(
-            b.inflate(b.width() * 0.05 + 1.0, b.height() * 0.05 + 1.0),
-            self.canvas_rect,
-        );
+        self.view.fit_tight(b, self.canvas_rect);
     }
 
     /// The bounds of what the current page draws: its objects with their
@@ -11711,10 +13197,7 @@ impl App {
     pub fn zoom_to_selection(&mut self) {
         self.note_view_step(crate::view_steps::ViewStep::FitSelection);
         if let Some(b) = self.selection_bounds() {
-            self.view.fit(
-                b.inflate(b.width() * 0.1 + 1.0, b.height() * 0.1 + 1.0),
-                self.canvas_rect,
-            );
+            self.view.fit_tight(b, self.canvas_rect);
         }
     }
 
@@ -11987,25 +13470,69 @@ impl App {
         {
             if let Some(id) = id {
                 self.multipage_activate(id);
+                // A page gone to that is not on screen comes into view
+                // at the same zoom (#4241): before, the view stayed and
+                // the page gone to could be out of sight.
+                if self.multipage && self.page == id && !self.page_on_screen() {
+                    self.centre_page_at_zoom();
+                }
             }
             return;
         }
         let Some(new) = id else {
             return;
         };
-        // The zoom stays: the page is shown as it was left, else at the
-        // same zoom, centred in the window; it was fitted to the window
-        // each time (#3434).
+        // The zoom stays: the page is shown where it was left, else
+        // centred in the window, always at the zoom in use; it was
+        // fitted to the window each time (#3434), and each page came
+        // back at the zoom it was left at, so the zoom kept changing
+        // from page to page (#4241).
+        let restricted = new != self.page && self.prepare_range_page_change(idx);
         if new != self.page {
             self.page_views.insert(self.page, self.view);
         }
+        let left = self.page_rect();
         self.page = new;
         self.selection.clear();
         self.selected_layers.clear();
-        match self.page_views.get(&new) {
-            Some(v) => self.view = *v,
+        if restricted {
+            self.sync_layer_ranges(None);
+        }
+        // The same part of the page at the same zoom, the view kept where
+        // it was from the page's centre (#4538: it was kept from the top
+        // left corner, so a page of another size jumped).
+        let same_place = |app: &mut Self| {
+            let r = app.page_rect();
+            let z = app.view.zoom;
+            let (lc, rc) = (left.center(), r.center());
+            app.view.origin.x += (lc.x - rc.x) as f32 * z;
+            app.view.origin.y -= (lc.y - rc.y) as f32 * z;
+        };
+        if self.settings.same_view_on_every_page {
+            same_place(self);
+            return;
+        }
+        match self.page_views.get(&new).copied() {
+            Some(v) if v.zoom == self.view.zoom => self.view = v,
+            Some(v) => {
+                let c = self.canvas_rect.center();
+                let mid = v.to_page(c);
+                let z = self.view.zoom;
+                self.view.origin = egui::pos2(c.x - mid.x as f32 * z, c.y + mid.y as f32 * z);
+            }
+            // A page not shown yet opens at the same place from its
+            // centre as the page left, not centred in the window (#4538).
+            None if self.canvas_rect.width() > 0.0 && self.canvas_rect.height() > 0.0 => same_place(self),
             None => self.centre_page_at_zoom(),
         }
+    }
+
+    /// Whether the current page shows in the window at all.
+    pub(crate) fn page_on_screen(&self) -> bool {
+        let r = self.page_rect();
+        let a = self.view.to_screen(tracedraw_core::geometry::Point::new(r.x0, r.y0));
+        let b = self.view.to_screen(tracedraw_core::geometry::Point::new(r.x1, r.y1));
+        egui::Rect::from_two_pos(a, b).intersects(self.canvas_rect)
     }
 
     /// Show the current page in the middle of the window at the zoom it
@@ -12271,6 +13798,18 @@ pub fn color_description(c: Color) -> String {
     }
 }
 
+/// Whether the first bytes of a file are those of a PDF: its `%PDF-`
+/// header in the first kilobyte (after a few stray bytes, as the format
+/// allows), before any PostScript `%!` header.
+pub(crate) fn is_pdf_head(head: &[u8]) -> bool {
+    let find = |pat: &[u8]| head.windows(pat.len()).position(|w| w == pat);
+    match (find(b"%PDF-"), find(b"%!")) {
+        (Some(pdf), Some(ps)) => pdf < ps,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
 /// Native files of applications that do not publish their format (#2589):
 /// there are no public notes to read them from, so they are not read.
 pub(crate) fn closed_native_format(ext: &str) -> bool {
@@ -12380,6 +13919,7 @@ pub(crate) fn cdr_previews(doc: &tracedraw_core::Document) -> tracedraw_cdr::wri
         fonts: cdr_font_faces(doc),
         embed_fonts: false,
         shadows: cdr_shadow_pictures(doc),
+        painted_bitmaps: tracedraw_io::bitmap_fill_pictures(doc),
         // Paragraph text goes out as lines: the other program hung on
         // TraceDraw's paragraph frames (#1698).
         paragraph_frames: false,
@@ -13547,6 +15087,144 @@ mod tests {
         assert_eq!(side.docker_below(DockerPlace::RightInner), None);
     }
 
+    /// #4372: a column split in two holds a group of tabs in each part:
+    /// a click on a lower tab shows it below, the upper docker staying;
+    /// the groups come back with the workspace, and a tab moves from one
+    /// group to the other.
+    #[test]
+    fn a_split_column_keeps_a_group_of_tabs_in_each_part() {
+        let mut app = App::headless();
+        for t in [
+            DockerTab::Properties,
+            DockerTab::Objects,
+            DockerTab::Hints,
+            DockerTab::Undo,
+        ] {
+            app.open_docker(t);
+        }
+        app.set_docker_column(DockerPlace::Right, true, Some(DockerTab::Objects));
+        app.stack_docker(DockerTab::Hints, DockerPlace::Right);
+        app.stack_docker(DockerTab::Undo, DockerPlace::Right);
+        let place = DockerPlace::Right;
+        assert_eq!(app.docker_lower_group(place), [DockerTab::Hints, DockerTab::Undo]);
+        assert_eq!(app.docker_below(place), Some(DockerTab::Undo));
+        assert_eq!(app.docker_tab, DockerTab::Objects);
+        assert!(!app.docker_shown(DockerTab::Hints));
+        // The strip: the upper tabs, then the lower group.
+        let (tabs, _, _) = app.docker_column(place);
+        let order = crate::ui::dockers::strip_order(tabs, app.docker_lower_group(place));
+        assert_eq!(&order[order.len() - 2..], [DockerTab::Hints, DockerTab::Undo]);
+        // A lower tab clicked: shown below, the upper one stays.
+        crate::ui::dockers::click_tab(&mut app, place, DockerTab::Hints);
+        assert_eq!(app.docker_below(place), Some(DockerTab::Hints));
+        assert_eq!(app.docker_tab, DockerTab::Objects);
+        assert!(app.docker_shown(DockerTab::Hints) && app.docker_shown(DockerTab::Objects));
+        // An upper tab clicked: the lower part keeps its docker.
+        crate::ui::dockers::click_tab(&mut app, place, DockerTab::Properties);
+        assert_eq!(app.docker_tab, DockerTab::Properties);
+        assert_eq!(app.docker_below(place), Some(DockerTab::Hints));
+        // Opened by its shortcut, a lower docker shows below.
+        app.open_docker(DockerTab::Undo);
+        assert_eq!(app.docker_below(place), Some(DockerTab::Undo));
+        assert_eq!(app.docker_tab, DockerTab::Properties);
+        // Saved and read back.
+        let setup = app.docker_setup();
+        let mut next = App::headless();
+        next.set_docker_setup(&setup);
+        assert_eq!(next.docker_lower_group(place), [DockerTab::Hints, DockerTab::Undo]);
+        assert_eq!(next.docker_below(place), Some(DockerTab::Undo));
+        // Dropped among the upper tabs: it leaves the lower group.
+        app.insert_docker_upper(DockerTab::Undo, place, Some(DockerTab::Properties));
+        assert_eq!(app.docker_lower_group(place), [DockerTab::Hints]);
+        assert_eq!(app.docker_below(place), Some(DockerTab::Hints));
+        let (tabs, _, _) = app.docker_column(place);
+        let at = |t| tabs.iter().position(|x| *x == t);
+        assert!(at(DockerTab::Undo) < at(DockerTab::Properties));
+        // Dropped into the lower group at its start.
+        app.stack_docker_at(DockerTab::Objects, place, 0);
+        assert_eq!(app.docker_lower_group(place), [DockerTab::Objects, DockerTab::Hints]);
+        // Show Below unticked for one tab: only that one leaves.
+        app.unstack_tab(place, DockerTab::Hints);
+        assert_eq!(app.docker_lower_group(place), [DockerTab::Objects]);
+        assert_eq!(app.docker_below(place), Some(DockerTab::Objects));
+        // Its last tab closed: the column shows one docker again.
+        app.close_docker(DockerTab::Objects);
+        assert!(app.docker_lower_group(place).is_empty());
+        assert_eq!(app.docker_below(place), None);
+    }
+
+    /// #3953: a locked docker stays in front of its column; a docker
+    /// opened after it goes under it, and with the one under it locked
+    /// too, to the side's second column. Clicking another tab of the
+    /// column stacks it the same way, and the lock is kept with the
+    /// workspace. Unlocked, a new docker takes the front as before.
+    #[test]
+    fn a_locked_docker_keeps_its_place_when_another_opens() {
+        let mut app = App::headless();
+        app.set_docker_setup(&crate::settings::DockerSetup {
+            open: vec!["docker.properties".into(), "docker.hints".into()],
+            front: "docker.properties".into(),
+            ..Default::default()
+        });
+        app.show_dockers = true;
+        app.open_docker(DockerTab::Objects);
+        assert_eq!(app.docker_tab, DockerTab::Objects, "unlocked: replaced");
+        app.open_docker(DockerTab::Properties);
+        app.set_docker_locked(DockerTab::Properties, true);
+        app.open_docker(DockerTab::Undo);
+        assert_eq!(app.docker_tab, DockerTab::Properties, "locked stays");
+        assert_eq!(app.docker_below(DockerPlace::Right), Some(DockerTab::Undo));
+        assert!(app.docker_shown(DockerTab::Undo));
+        // Another one replaces the unlocked lower docker.
+        app.open_docker(DockerTab::Objects);
+        assert_eq!(app.docker_tab, DockerTab::Properties);
+        assert_eq!(app.docker_below(DockerPlace::Right), Some(DockerTab::Objects));
+        // A tab of the column clicked: it goes under too.
+        crate::ui::dockers::click_tab(&mut app, DockerPlace::Right, DockerTab::Hints);
+        assert_eq!(app.docker_tab, DockerTab::Properties);
+        assert_eq!(app.docker_below(DockerPlace::Right), Some(DockerTab::Hints));
+        // Brought to the front the old way, through docker_tab.
+        app.docker_tab = DockerTab::Objects;
+        app.reconcile_dockers();
+        assert_eq!(app.docker_tab, DockerTab::Properties);
+        assert_eq!(app.docker_below(DockerPlace::Right), Some(DockerTab::Objects));
+        // Both locked: the next one opens in a new column beside.
+        app.set_docker_locked(DockerTab::Objects, true);
+        app.open_docker(DockerTab::Color);
+        assert_eq!(app.docker_tab, DockerTab::Properties);
+        assert_eq!(app.docker_below(DockerPlace::Right), Some(DockerTab::Objects));
+        assert_eq!(app.docker_place(DockerTab::Color), Some(DockerPlace::RightInner));
+        assert!(app.docker_shown(DockerTab::Color));
+        // Kept with the workspace.
+        let setup = app.docker_setup();
+        assert_eq!(setup.locked, ["docker.properties", "docker.objects"]);
+        let mut other = App::headless();
+        other.set_docker_setup(&setup);
+        assert!(other.docker_locked(DockerTab::Properties) && other.docker_locked(DockerTab::Objects));
+        assert!(!other.docker_locked(DockerTab::Color));
+    }
+
+    /// #4254: a docker ticked in a column's three-dot list goes under a
+    /// locked docker there, never in its place.
+    #[test]
+    fn a_locked_docker_stays_when_one_opens_from_the_list() {
+        let mut app = App::headless();
+        app.set_docker_setup(&crate::settings::DockerSetup {
+            open: vec!["docker.properties".into()],
+            front: "docker.properties".into(),
+            ..Default::default()
+        });
+        app.show_dockers = true;
+        app.set_docker_locked(DockerTab::Properties, true);
+        crate::ui::dockers::open_from_list(&mut app, DockerTab::Undo, DockerPlace::Right);
+        assert_eq!(app.docker_tab, DockerTab::Properties);
+        assert_eq!(app.docker_below(DockerPlace::Right), Some(DockerTab::Undo));
+        // Unlocked: it takes the front as before.
+        app.set_docker_locked(DockerTab::Properties, false);
+        crate::ui::dockers::open_from_list(&mut app, DockerTab::Objects, DockerPlace::Right);
+        assert_eq!(app.docker_tab, DockerTab::Objects);
+    }
+
     #[test]
     fn a_closed_docker_stays_closed_the_next_time() {
         let mut app = App::headless();
@@ -13828,6 +15506,8 @@ mod tests {
         use crate::ui::bars::{move_bar, Bar, Dock};
         assert_eq!(app.settings.bars.dock(Bar::Palette), Dock::Bottom);
         move_bar(&mut app, Bar::Palette, Dock::Right, None);
+        // The Multipage View stays on for the drawings opened next (#3724).
+        app.set_multipage(true);
         app.sync_settings();
         let json = serde_json::to_string(&app.settings).expect("json");
         let saved: crate::settings::Settings = serde_json::from_str(&json).expect("read back");
@@ -13840,6 +15520,7 @@ mod tests {
         assert!(next.eraser_square);
         assert!(next.show_grid && !next.show_page_border);
         assert_eq!(next.view_mode, ViewMode::Wireframe);
+        assert!(next.multipage);
         assert!(next.snap.dynamic_guides && next.snap.off);
         assert_eq!(next.settings.snap.dynamic.angles, vec![30.0, 60.0]);
         assert!(next.settings.snap.align.each_object);
@@ -14118,6 +15799,36 @@ mod tests {
         eprintln!("a pointer-move frame now: {:?}", t.elapsed() / n);
     }
 
+    /// Each built-in workspace that only shows or hides bars, panels and
+    /// rulers shows a set of its own: none is the same as another (#4572).
+    #[test]
+    fn every_workspace_looks_different() {
+        let mut app = App::headless();
+        let mut seen: Vec<(Workspace, [bool; 6])> = Vec::new();
+        for ws in [
+            Workspace::Default,
+            Workspace::Lite,
+            Workspace::Classic,
+            Workspace::Touch,
+        ] {
+            app.set_workspace(ws);
+            let shown = [
+                app.show_standard_toolbar,
+                app.show_property_bar,
+                app.show_toolbox,
+                app.show_status_bar,
+                app.show_dockers,
+                app.show_rulers,
+            ];
+            for (other, before) in &seen {
+                assert_ne!(*before, shown, "{ws:?} looks like {other:?}");
+            }
+            seen.push((ws, shown));
+        }
+        app.set_workspace(Workspace::Classic);
+        assert!(app.show_dockers && !app.show_standard_toolbar && !app.show_rulers);
+    }
+
     #[test]
     fn resetting_the_settings_brings_back_the_defaults() {
         let mut app = App::headless();
@@ -14253,6 +15964,26 @@ mod tests {
         assert_eq!(app.hit_test(Point::new(50.0, 50.0)), Some(id));
         // The box corner is outside the circle.
         assert_eq!(app.hit_test(Point::new(3.0, 3.0)), None);
+    }
+
+    /// #4755: a copy pasted on a larger page keeps its place from the
+    /// page's centre, not from the corner.
+    #[test]
+    fn paste_on_a_larger_page_keeps_the_place_from_the_centre() {
+        let mut app = App::headless();
+        let small = app.page_size();
+        let c = app.page_rect().center();
+        let id = rect_shape(&mut app, Rect::new(c.x - 5.0, c.y - 5.0, c.x + 5.0, c.y + 5.0), true);
+        app.select(vec![id]);
+        app.copy();
+        app.add_page();
+        let page = app.page;
+        app.resize_pages_about_centre(&[page], Size::new(small.width * 2.0, small.height * 2.0), "Page Size");
+        app.paste();
+        let pasted = app.selection[0];
+        let b = app.doc().shape_on_page(pasted).expect("pasted").bounds();
+        let centre = app.page_rect().center();
+        assert!((b.center() - centre).hypot() < 1e-6, "{:?} vs {centre:?}", b.center());
     }
 
     #[test]
@@ -14783,6 +16514,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A PDF named `.eps` (or `.ps`) was turned down by the PostScript
+    /// reader and, dropped on a drawing, did not come in (#4668): it is
+    /// read as the PDF it is. A real EPS, plain or with a binary header,
+    /// stays EPS.
+    #[test]
+    fn a_pdf_named_eps_is_read_as_pdf() {
+        let dir = std::env::temp_dir().join(format!("tracedraw-eps-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("template.EPS");
+        std::fs::write(&pdf, b"%PDF-1.6\n%\xe2\xe3\xcf\xd3\n").unwrap();
+        assert_eq!(App::file_kind(&pdf), "pdf");
+        let ps = dir.join("print.ps");
+        std::fs::write(&ps, b"\x00\x00%PDF-1.4\n").unwrap();
+        assert_eq!(App::file_kind(&ps), "pdf");
+        let eps = dir.join("logo.eps");
+        std::fs::write(&eps, b"%!PS-Adobe-3.0 EPSF-3.0\n%%Title: (%PDF-1.4)\n").unwrap();
+        assert_eq!(App::file_kind(&eps), "eps");
+        let dos = dir.join("dos.eps");
+        std::fs::write(&dos, [0xc5, 0xd0, 0xd3, 0xc6, 30, 0, 0, 0]).unwrap();
+        assert_eq!(App::file_kind(&dos), "eps");
+        assert_eq!(App::file_kind(&dir.join("missing.eps")), "eps");
+        assert_eq!(crate::files::head(&eps, 4), b"%!PS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn postscript_ai_files_open_as_eps() {
         let dir = std::env::temp_dir().join(format!("tracedraw-ai-kind-{}", std::process::id()));
@@ -14836,6 +16593,29 @@ mod tests {
         }
         // Not saved over: a print file is not a drawing.
         assert!(back.file.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_cdr_read_off_the_interface_thread_opens_once() {
+        // A large `.cdr` read on a worker came back to be opened; its
+        // notice then dropped the reading, so the file was read again,
+        // the two windows taking turns for ever (#4525).
+        let dir = std::env::temp_dir().join(format!("tracedraw-4525-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ok1.cdr");
+        let f = std::fs::File::create(&path).expect("file");
+        f.set_len(crate::opening::BACKGROUND_FROM + 1).expect("size");
+        drop(f);
+        let mut app = App::headless();
+        app.save_on_worker = true;
+        app.opened_read = Some((path.clone(), Err("unreadable".into())));
+        app.open_path_with_password(path.clone(), "");
+        assert!(app.open_notice.is_none(), "read again after its notice");
+        assert!(app.opening.is_none());
+        // Not read yet: the notice shows first, as before.
+        app.open_path_with_password(path.clone(), "");
+        assert!(app.open_notice.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15061,5 +16841,69 @@ mod closed_format_tests {
             assert_eq!(shapes, count(&app));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Whether a start of `version` follows an update from `last` (the
+/// version of the start before): never on the first start of all.
+pub(crate) fn whats_new_after(last: &str, version: &str) -> bool {
+    !last.is_empty() && crate::updates::is_newer(version, last)
+}
+
+#[cfg(test)]
+mod whats_new_tests {
+    /// What's New opens on the first start of a newer version only: not
+    /// on the very first start, nor again on the same version (#4325).
+    #[test]
+    fn whats_new_follows_an_update_only() {
+        assert!(super::whats_new_after("0.52.0", "0.52.1"));
+        assert!(!super::whats_new_after("0.52.1", "0.52.1"));
+        assert!(!super::whats_new_after("", "0.52.1"));
+        assert!(!super::whats_new_after("0.53.0", "0.52.1"));
+    }
+}
+
+#[cfg(test)]
+mod undo_selection_tests {
+    use super::*;
+    use tracedraw_core::geometry::{Rect, Vec2};
+
+    fn rect(app: &mut App, x: f64) -> ShapeId {
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(x, 10.0, x + 20.0, 30.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("rectangle made")
+    }
+
+    /// #4658: Undo and Redo select the object the step changed, also when
+    /// something else was selected meanwhile or nothing was; a deleted
+    /// object brought back by Undo comes back selected. The option turns
+    /// it off.
+    #[test]
+    fn undo_and_redo_select_what_the_step_changed() {
+        let mut app = App::headless();
+        let a = rect(&mut app, 10.0);
+        let b = rect(&mut app, 60.0);
+        app.select(vec![a]);
+        app.nudge(Vec2::new(5.0, 0.0));
+        app.select(vec![b]);
+        app.undo();
+        assert_eq!(app.selection, vec![a], "the moved object, not the one clicked");
+        app.select(vec![]);
+        app.redo();
+        assert_eq!(app.selection, vec![a]);
+
+        app.select(vec![b]);
+        app.delete_selection();
+        assert!(app.selection.is_empty());
+        app.undo();
+        assert_eq!(app.selection, vec![b], "the deleted object comes back selected");
+
+        app.settings.undo_selects_changed = false;
+        app.select(vec![]);
+        app.undo();
+        assert!(app.selection.is_empty(), "off: Undo leaves the selection alone");
     }
 }

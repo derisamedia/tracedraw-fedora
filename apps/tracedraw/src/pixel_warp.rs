@@ -82,7 +82,27 @@ pub struct Warp {
     pub pts: Vec<(f32, f32)>,
     /// The point being dragged.
     pub drag: Option<usize>,
+    /// How far the dragged point lies from the pointer: it keeps that
+    /// distance instead of jumping under the pointer.
+    pub grab: (f32, f32),
+    /// Puppet Warp (#4804): pins stuck in the layer with a click and
+    /// dragged bend it like a sheet of rubber held at the pins, instead
+    /// of the grid of points.
+    pub puppet: bool,
+    /// The pins (picture pixels): where each was stuck and where it is.
+    pub pins: Vec<crate::pins::Pin>,
+    /// How the pixels between the pins give.
+    pub how: crate::pins::Stiffness,
+    /// The box the warp covers (picture pixels).
+    pub area: Dirty,
 }
+
+/// The cells on a side of a puppet warp's mesh.
+const PUPPET_CELLS: usize = 10;
+
+/// How near the pointer, in screen points, a grid point is taken: the
+/// nearest one within it (#4116).
+pub const GRAB_RADIUS: f32 = 20.0;
 
 /// Points of the dense grid drawn and rasterized per control cell.
 const DENSE: usize = 12;
@@ -109,6 +129,108 @@ impl Warp {
             rows,
             pts,
             drag: None,
+            grab: (0.0, 0.0),
+            puppet: false,
+            pins: Vec::new(),
+            how: crate::pins::Stiffness::Rigid,
+            area: b,
+        }
+    }
+
+    /// A puppet warp of the box `b` of the layer `base` (#4804): no pins
+    /// yet, so nothing moves until one is stuck and dragged.
+    pub fn new_puppet(base: RgbaImage, b: Dirty, how: crate::pins::Stiffness) -> Self {
+        let mut w = Warp::new(base, b, PUPPET_CELLS + 1, PUPPET_CELLS + 1);
+        w.cols = PUPPET_CELLS + 1;
+        w.rows = PUPPET_CELLS + 1;
+        w.puppet = true;
+        w.how = how;
+        w
+    }
+
+    /// Where a point of the layer goes under the pins.
+    fn pinned(&self, x: f32, y: f32) -> (f32, f32) {
+        let p = crate::pins::bend_point_as(
+            &self.pins,
+            kurbo::Point::new(f64::from(x), f64::from(y)),
+            2.0,
+            self.how,
+        );
+        (p.x as f32, p.y as f32)
+    }
+
+    /// Puppet: stick a pin at (x, y) of the bent layer and take it to
+    /// drag; where it holds the layer is the point the pins brought
+    /// there.
+    pub fn add_pin(&mut self, x: f32, y: f32) {
+        let at = kurbo::Point::new(f64::from(x), f64::from(y));
+        let from = crate::pins::unbend_point_as(&self.pins, at, 2.0, self.how);
+        self.pins.push(crate::pins::Pin { from, to: at });
+        self.drag = Some(self.pins.len() - 1);
+        self.grab = (0.0, 0.0);
+    }
+
+    /// Puppet: take out the pin nearest (x, y) within `radius`; whether
+    /// one went.
+    pub fn remove_pin(&mut self, x: f32, y: f32, radius: f32) -> bool {
+        match self.pick(x, y, radius) {
+            Some((k, _)) => {
+                self.pins.remove(k);
+                self.drag = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The points a press can take: the pins (where they are now) for a
+    /// puppet warp, else the grid.
+    fn handles(&self) -> Vec<(f32, f32)> {
+        if self.puppet {
+            self.pins.iter().map(|p| (p.to.x as f32, p.to.y as f32)).collect()
+        } else {
+            self.pts.clone()
+        }
+    }
+
+    /// The grid point nearest (x, y) within `radius` (picture pixels), and
+    /// how far it lies from (x, y).
+    pub fn pick(&self, x: f32, y: f32, radius: f32) -> Option<(usize, (f32, f32))> {
+        let pts = self.handles();
+        let (k, d) = pts
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (k, (p.0 - x).hypot(p.1 - y)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (d <= radius).then(|| (k, (pts[k].0 - x, pts[k].1 - y)))
+    }
+
+    /// Take the point nearest (x, y) within `radius` to drag it; false
+    /// when none is that near.
+    pub fn take(&mut self, x: f32, y: f32, radius: f32) -> bool {
+        match self.pick(x, y, radius) {
+            Some((k, off)) => {
+                self.drag = Some(k);
+                self.grab = off;
+                true
+            }
+            None => {
+                self.drag = None;
+                false
+            }
+        }
+    }
+
+    /// The point being dragged follows the pointer at (x, y).
+    pub fn drag_to(&mut self, x: f32, y: f32) {
+        if self.puppet {
+            if let Some(p) = self.drag.and_then(|k| self.pins.get_mut(k)) {
+                p.to = kurbo::Point::new(f64::from(x + self.grab.0), f64::from(y + self.grab.1));
+            }
+            return;
+        }
+        if let Some(p) = self.drag.and_then(|k| self.pts.get_mut(k)) {
+            *p = (x + self.grab.0, y + self.grab.1);
         }
     }
 
@@ -129,6 +251,12 @@ impl Warp {
     /// The smooth surface through the points (Catmull-Rom both ways) at
     /// (u, v) in grid units: 0..cols-1, 0..rows-1.
     pub fn eval(&self, u: f32, v: f32) -> (f32, f32) {
+        if self.puppet {
+            let b = self.area;
+            let x = b[0] as f32 + u / (self.cols - 1) as f32 * (b[2] - b[0]) as f32;
+            let y = b[1] as f32 + v / (self.rows - 1) as f32 * (b[3] - b[1]) as f32;
+            return self.pinned(x, y);
+        }
         let ci = (u.floor() as isize).clamp(0, self.cols as isize - 2);
         let ri = (v.floor() as isize).clamp(0, self.rows as isize - 2);
         let (tu, tv) = (u - ci as f32, v - ri as f32);
@@ -291,6 +419,47 @@ fn tri(
 mod tests {
     use super::*;
     use crate::pixel_edit::rect_mask;
+
+    #[test]
+    fn a_grid_point_is_taken_near_it_and_keeps_its_distance_from_the_pointer() {
+        let mut w = Warp::new(RgbaImage::new(40, 40), [0, 0, 40, 40], 3, 3);
+        // The middle point is at (20, 20): a press 5 px off takes it.
+        assert!(w.take(24.0, 23.0, 8.0));
+        assert_eq!(w.drag, Some(4));
+        w.drag_to(30.0, 23.0);
+        assert_eq!(w.pts[4], (26.0, 20.0));
+        // Too far from every point: nothing is taken.
+        assert!(!w.take(10.0, 10.0, 8.0));
+        assert_eq!(w.drag, None);
+        w.drag_to(0.0, 0.0);
+        assert_eq!(w.pts[0], (0.0, 0.0));
+    }
+
+    /// Puppet warp (#4804): with no pins nothing moves; a pin stuck and
+    /// dragged takes the whole layer with it; a second pin left in place
+    /// holds its side; a right click takes a pin out again.
+    #[test]
+    fn puppet_pins_move_and_hold_the_layer() {
+        let mut w = Warp::new_puppet(RgbaImage::new(40, 40), [0, 0, 40, 40], crate::pins::Stiffness::Rigid);
+        let last = (w.cols - 1) as f32;
+        let (x, y) = w.eval(last, last);
+        assert!((x - 40.0).abs() < 1e-3 && (y - 40.0).abs() < 1e-3, "{x},{y}");
+        w.add_pin(20.0, 20.0);
+        w.drag_to(25.0, 20.0);
+        let (x, y) = w.eval(0.0, 0.0);
+        assert!((x - 5.0).abs() < 1e-3 && y.abs() < 1e-3, "one pin moves all: {x},{y}");
+        // A second pin where the first now is, then the first dragged
+        // further: the layer near the second stays.
+        w.add_pin(5.0, 0.0);
+        assert_eq!(w.pins.len(), 2);
+        assert!(w.take(25.0, 20.0, 4.0));
+        w.drag_to(35.0, 20.0);
+        let (x, y) = w.eval(0.0, 0.0);
+        assert!((x - 5.0).abs() < 0.5 && y.abs() < 0.5, "held: {x},{y}");
+        assert!(w.remove_pin(5.0, 0.0, 4.0));
+        assert_eq!(w.pins.len(), 1);
+        assert!(!w.remove_pin(0.0, 39.0, 4.0));
+    }
 
     #[test]
     fn stretch_repeats_the_selections_edge_to_the_picture_edge() {

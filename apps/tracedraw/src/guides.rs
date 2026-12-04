@@ -12,6 +12,8 @@ use tracedraw_core::{
 
 /// Screen distance (px) within which a click picks a guideline.
 const PICK_PX: f64 = 4.0;
+/// How near a guideline, in screen pixels, a click picks it.
+pub(crate) const GUIDE_PICK_PX: f64 = PICK_PX;
 /// Screen distance from the pivot to each rotation handle of a guideline
 /// in rotate mode (second click on a selected guideline).
 pub const ROTATE_HANDLE_PX: f64 = 70.0;
@@ -86,6 +88,78 @@ impl GuidePreset {
             }
         }
         out
+    }
+}
+
+/// The guidelines of a modular grid over `area` (page space, y up):
+/// `rows` by `columns` equal fields with `row_gutter` between one row and
+/// the next and `column_gutter` between one column and the next, a line
+/// on every field edge (one line where a gutter is zero). The fields
+/// share what the gutters leave of the area.
+pub fn modular_grid_lines(
+    area: tracedraw_core::geometry::Rect,
+    rows: u32,
+    columns: u32,
+    row_gutter: f64,
+    column_gutter: f64,
+) -> Vec<GuideLine> {
+    fn edges(from: f64, to: f64, n: u32, gutter: f64) -> Vec<f64> {
+        let n = n.clamp(1, 200);
+        let span = (to - from).max(0.0);
+        let gutter = if gutter.is_finite() {
+            gutter.clamp(0.0, span / n.max(1) as f64)
+        } else {
+            0.0
+        };
+        let field = ((span - gutter * (n - 1) as f64) / n as f64).max(0.0);
+        let mut out = vec![from];
+        let mut at = from;
+        for i in 0..n {
+            at += field;
+            out.push(at);
+            if i + 1 < n && gutter > 0.0 {
+                at += gutter;
+                out.push(at);
+            }
+        }
+        out.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        out
+    }
+    let mut out = Vec::new();
+    for x in edges(area.x0, area.x1, columns, column_gutter) {
+        out.push(GuideLine::Vertical { x });
+    }
+    // Rows count from the top of the area down.
+    for y in edges(area.y0, area.y1, rows, row_gutter) {
+        out.push(GuideLine::Horizontal {
+            y: area.y1 - (y - area.y0),
+        });
+    }
+    out
+}
+
+impl GuidePreset {
+    /// The lines of a Margins preset with the page edge each keeps its
+    /// distance from (#4268), in the order [`GuidePreset::lines`] gives
+    /// them; `None` for the other presets.
+    pub fn anchors(self) -> Option<[tracedraw_core::document::GuideAnchor; 4]> {
+        use tracedraw_core::document::{GuideAnchor, GuideEdge};
+        let GuidePreset::Margins {
+            top,
+            bottom,
+            left,
+            right,
+        } = self
+        else {
+            return None;
+        };
+        let a = |edge, distance| GuideAnchor { edge, distance };
+        Some([
+            a(GuideEdge::Top, top),
+            a(GuideEdge::Bottom, bottom),
+            a(GuideEdge::Left, left),
+            a(GuideEdge::Right, right),
+        ])
     }
 }
 
@@ -476,6 +550,41 @@ impl App {
         true
     }
 
+    /// The Guidelines panel's Delete: the selected guidelines go, and the
+    /// next one listed (of `kind`, the type the panel shows) becomes the
+    /// selection with its value ready to be typed over, so a second click
+    /// on Delete takes it too (#4420). The one before when the last went.
+    pub fn delete_selected_guides_then_next(
+        &mut self,
+        kind: crate::ui::layout_options::GuideKind,
+    ) -> bool {
+        use crate::ui::layout_options::GuideKind;
+        let before = self.page_guides();
+        let gone: Vec<usize> = (0..before.len())
+            .filter(|i| self.selected_guides.contains(i) && !before[*i].locked)
+            .collect();
+        let Some(&first) = gone.first() else {
+            return false;
+        };
+        if !self.delete_selected_guides() {
+            return false;
+        }
+        // The indices that stay, in the new numbering.
+        let listed: Vec<usize> = (0..before.len())
+            .filter(|i| !gone.contains(i) && GuideKind::of(&before[*i].line) == kind)
+            .collect();
+        let new_index = |old: usize| old - gone.iter().filter(|g| **g < old).count();
+        let next = listed
+            .iter()
+            .find(|i| **i > first)
+            .or_else(|| listed.iter().rev().find(|i| **i < first))
+            .map(|i| new_index(*i));
+        if let Some(i) = next {
+            self.open_guide_properties(i);
+        }
+        true
+    }
+
     /// Move guidelines from one set to another (#3599): from the master
     /// page's (`from` `None`) or a page's own to the master page's (`to`
     /// `None`) or a page's own, at the same places, in one undo step.
@@ -553,6 +662,7 @@ impl App {
             symbols: Vec::new(),
             system: Default::default(),
             guides: copied,
+            page_center: None,
         });
         self.mark_system_clipboard(None);
         self.status = crate::i18n::trf("status.guides_copied", &[("n", &n.to_string())]);
@@ -989,7 +1099,18 @@ impl App {
                         (GuideLine::Vertical { x: nx }, Vec2::new(nx - x, d.y))
                     }
                     GuideLine::Angled { x, y, angle } => {
-                        let q = self.snap_point_without_guides(Point::new(x + d.x, y + d.y));
+                        let moved = Point::new(x + d.x, y + d.y);
+                        // Onto the objects it comes near across its
+                        // length, as an upright or level one (#4967);
+                        // else its point snaps as before.
+                        let (_, dir) = start.line.point_and_direction();
+                        let q = match self.slanted_guide_stop(moved, dir, p) {
+                            Some((shift, t)) => {
+                                self.snap_mark.set(Some(t));
+                                moved + shift
+                            }
+                            None => self.snap_point_without_guides(moved),
+                        };
                         (
                             GuideLine::Angled {
                                 x: q.x,
@@ -1068,6 +1189,21 @@ impl App {
             }
         }
         out
+    }
+
+    /// Space while guidelines are dragged: copies of them stay where the
+    /// drag has them now, one undo step; the drag goes on (#4421).
+    pub fn stamp_guide_copies(&mut self) {
+        let Drag::MoveGuide { start, guide, .. } = &self.drag else {
+            return;
+        };
+        if start == guide {
+            return;
+        }
+        let moves = self.guide_drag_moves();
+        let mut guides = self.page_guides();
+        guides.extend(moves.into_iter().map(|(_, g)| g));
+        self.set_guides(guides, "Copy Guidelines");
     }
 
     /// Release after dragging guidelines: commit the move or rotation as
@@ -1273,6 +1409,172 @@ pub fn transformed_line(line: GuideLine, t: Affine, mid: Point) -> GuideLine {
     }
 }
 
+/// The guidelines that run along the straight sides of `path`: one per
+/// side, sides on one line giving one guideline. A path with no straight
+/// side (a circle, an ellipse, a free curve) gives the four edges of its
+/// bounding box instead (#3954).
+pub fn guide_lines_of_path(path: &tracedraw_core::geometry::BezPath) -> Vec<GuideLine> {
+    use tracedraw_core::geometry::PathEl;
+    let mut out: Vec<GuideLine> = Vec::new();
+    let push = |a: Point, b: Point, out: &mut Vec<GuideLine>| {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        if !(dx.is_finite() && dy.is_finite()) || dx.hypot(dy) < 1e-6 {
+            return;
+        }
+        let mut angle = dy.atan2(dx).to_degrees();
+        angle = angle.rem_euclid(180.0);
+        let line = if angle < 1e-6 || angle > 180.0 - 1e-6 {
+            GuideLine::Horizontal { y: a.y }
+        } else if (angle - 90.0).abs() < 1e-6 {
+            GuideLine::Vertical { x: a.x }
+        } else {
+            GuideLine::Angled {
+                x: a.x,
+                y: a.y,
+                angle,
+            }
+        };
+        if !out.iter().any(|g| same_line(g, &line)) {
+            out.push(line);
+        }
+    };
+    let mut start: Option<Point> = None;
+    let mut at: Option<Point> = None;
+    let mut curved = false;
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                start = Some(p);
+                at = Some(p);
+            }
+            PathEl::LineTo(p) => {
+                if let Some(a) = at {
+                    push(a, p, &mut out);
+                }
+                at = Some(p);
+            }
+            PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => {
+                curved = true;
+                at = Some(p);
+            }
+            PathEl::ClosePath => {
+                if let (Some(a), Some(s)) = (at, start) {
+                    push(a, s, &mut out);
+                }
+                at = start;
+            }
+        }
+    }
+    if out.is_empty() && curved {
+        let b = tracedraw_core::geometry::Shape::bounding_box(path);
+        if b.width().is_finite() && b.height().is_finite() && (b.width() > 1e-6 || b.height() > 1e-6) {
+            out.push(GuideLine::Vertical { x: b.x0 });
+            out.push(GuideLine::Vertical { x: b.x1 });
+            out.push(GuideLine::Horizontal { y: b.y0 });
+            out.push(GuideLine::Horizontal { y: b.y1 });
+            out.dedup_by(|a, b| same_line(a, b));
+        }
+    }
+    out
+}
+
+/// Whether two guidelines lie on the same line (within a micron).
+fn same_line(a: &GuideLine, b: &GuideLine) -> bool {
+    const E: f64 = 1e-3;
+    match (a, b) {
+        (GuideLine::Horizontal { y: p }, GuideLine::Horizontal { y: q })
+        | (GuideLine::Vertical { x: p }, GuideLine::Vertical { x: q }) => (p - q).abs() < E,
+        (
+            GuideLine::Angled { angle, .. },
+            GuideLine::Angled {
+                x: x2,
+                y: y2,
+                angle: a2,
+            },
+        ) => {
+            let d = (angle - a2).rem_euclid(180.0);
+            (d < 1e-3 || d > 180.0 - 1e-3) && a.distance(Point::new(*x2, *y2)).abs() < E
+        }
+        _ => false,
+    }
+}
+
+impl App {
+    /// Whether Convert to Guidelines has something to convert: an
+    /// unlocked selected object.
+    pub fn can_convert_to_guides(&self) -> bool {
+        self.selected_shapes().iter().any(|s| !s.locked)
+    }
+
+    /// Convert to Guidelines (#3954): each selected object becomes the
+    /// guidelines along its straight sides (the edges of its bounding box
+    /// for a curved one) and is removed, one undo step. Guidelines already
+    /// on the page are not added twice.
+    pub fn convert_to_guides(&mut self) {
+        self.guides_from_selection(false);
+    }
+
+    /// Add Guidelines (#4459): the guidelines Convert to Guidelines makes
+    /// along each selected object's sides, the objects kept as they are.
+    pub fn add_guides_from_selection(&mut self) {
+        self.guides_from_selection(true);
+    }
+
+    /// Guidelines along the selected objects' sides, one undo step; the
+    /// objects are removed unless `keep`.
+    fn guides_from_selection(&mut self, keep: bool) {
+        let shapes: Vec<_> = self
+            .selected_shapes()
+            .into_iter()
+            .filter(|s| !s.locked)
+            .collect();
+        if shapes.is_empty() {
+            return;
+        }
+        let have = self.page_guides();
+        let mut added: Vec<GuideLine> = Vec::new();
+        for s in &shapes {
+            for line in guide_lines_of_path(&s.page_path()) {
+                let known = have.iter().any(|g| same_line(&g.line, &line))
+                    || added.iter().any(|g| same_line(g, &line));
+                if !known {
+                    added.push(line);
+                }
+            }
+        }
+        let ids: Vec<_> = shapes.iter().map(|s| s.id).collect();
+        let mut cmds = Vec::new();
+        if self.edit_master_guides {
+            if !added.is_empty() {
+                let mut guides = have;
+                guides.extend(added.into_iter().map(Guide::from));
+                cmds.push(Command::SetMasterGuides { guides });
+            }
+        } else {
+            let page = self.page;
+            cmds.extend(added.into_iter().map(|line| Command::AddGuide {
+                page,
+                guide: Guide::from(line),
+            }));
+        }
+        if keep {
+            if cmds.is_empty() {
+                return;
+            }
+        } else {
+            cmds.push(Command::DeleteShapes { shapes: ids });
+        }
+        let name = if keep { "Add Guidelines" } else { "Convert to Guidelines" };
+        if let Err(e) = self.engine.run_batch(name, &cmds) {
+            self.status = e.to_string();
+            return;
+        }
+        if !keep {
+            self.select(Vec::new());
+        }
+    }
+}
+
 pub fn moved_line(line: GuideLine, d: Vec2) -> GuideLine {
     match line {
         GuideLine::Horizontal { y } => GuideLine::Horizontal { y: y + d.y },
@@ -1288,6 +1590,40 @@ pub fn moved_line(line: GuideLine, d: Vec2) -> GuideLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3954: a triangle gives a guideline along each side (the slanted
+    /// one angled), a square's opposite sides two each, and a circle the
+    /// edges of its box.
+    #[test]
+    fn guidelines_run_along_the_straight_sides() {
+        use tracedraw_core::geometry::{BezPath, Circle, Shape as _};
+        let mut tri = BezPath::new();
+        tri.move_to((0.0, 0.0));
+        tri.line_to((10.0, 0.0));
+        tri.line_to((0.0, 10.0));
+        tri.close_path();
+        let lines = guide_lines_of_path(&tri);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.contains(&GuideLine::Horizontal { y: 0.0 }));
+        assert!(lines.contains(&GuideLine::Vertical { x: 0.0 }));
+        assert!(lines.iter().any(|l| matches!(l, GuideLine::Angled { angle, .. }
+            if (angle - 135.0).abs() < 1e-9)));
+        // Two sides on one line give one guideline.
+        let mut zig = BezPath::new();
+        zig.move_to((0.0, 0.0));
+        zig.line_to((5.0, 0.0));
+        zig.line_to((5.0, 5.0));
+        zig.move_to((8.0, 0.0));
+        zig.line_to((12.0, 0.0));
+        let lines = guide_lines_of_path(&zig);
+        assert_eq!(lines, [GuideLine::Horizontal { y: 0.0 }, GuideLine::Vertical { x: 5.0 }]);
+        let circle = Circle::new((5.0, 5.0), 3.0).to_path(0.1);
+        let lines = guide_lines_of_path(&circle);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines.iter().any(|l| matches!(l, GuideLine::Vertical { x } if (x - 2.0).abs() < 1e-6)));
+        assert!(lines.iter().any(|l| matches!(l, GuideLine::Horizontal { y } if (y - 8.0).abs() < 1e-6)));
+        assert!(guide_lines_of_path(&BezPath::new()).is_empty());
+    }
 
     fn app() -> App {
         let mut app = App::headless();
@@ -1548,6 +1884,63 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// Delete in the Guidelines panel selects the next guideline of the
+    /// type shown, its value ready to be typed over (#4420).
+    #[test]
+    fn deleting_a_guide_in_the_panel_selects_the_next_one() {
+        use crate::ui::layout_options::GuideKind;
+        let mut app = app();
+        app.add_guide(Guide::vertical(10.0));
+        app.add_guide(Guide::horizontal(50.0));
+        app.add_guide(Guide::vertical(20.0));
+        app.add_guide(Guide::vertical(30.0));
+        app.open_guide_properties(0);
+        app.guide_focus_field = false;
+        assert!(app.delete_selected_guides_then_next(GuideKind::Vertical));
+        let g = app.page_guides();
+        assert_eq!(g.len(), 3);
+        // The next vertical (x 20) is selected, skipping the horizontal.
+        assert_eq!(app.selected_guides.len(), 1);
+        assert_eq!(g[app.selected_guides[0]].line, GuideLine::Vertical { x: 20.0 });
+        assert!(app.guide_focus_field);
+        // The last one listed goes: the one before it is selected.
+        let last = g
+            .iter()
+            .position(|g| g.line == GuideLine::Vertical { x: 30.0 })
+            .unwrap();
+        app.open_guide_properties(last);
+        assert!(app.delete_selected_guides_then_next(GuideKind::Vertical));
+        let g = app.page_guides();
+        assert_eq!(g[app.selected_guides[0]].line, GuideLine::Vertical { x: 20.0 });
+    }
+
+    /// Space while a guideline is dragged leaves a copy there each time,
+    /// as it does for objects (#4421).
+    #[test]
+    fn space_during_a_guide_drag_leaves_copies() {
+        let mut app = app();
+        // Not drawn to the copies it leaves (#5051): steps of 10 mm are
+        // within the snapping radius at this zoom.
+        app.snap.guides = false;
+        app.add_guide(Guide::horizontal(50.0));
+        assert!(app.press_guide(Point::new(5.0, 50.0), false));
+        app.drag_guide_to(Point::new(5.0, 60.0));
+        app.stamp_guide_copies();
+        app.drag_guide_to(Point::new(5.0, 70.0));
+        app.stamp_guide_copies();
+        app.drag_guide_to(Point::new(5.0, 80.0));
+        app.finish_guide_move(egui::pos2(100.0, 100.0));
+        let ys: Vec<GuideLine> = app.page_guides().iter().map(|g| g.line).collect();
+        assert_eq!(
+            ys,
+            vec![
+                GuideLine::Horizontal { y: 80.0 },
+                GuideLine::Horizontal { y: 60.0 },
+                GuideLine::Horizontal { y: 70.0 },
+            ]
+        );
+    }
+
     #[test]
     fn dragging_a_guide_is_one_undo_step_and_leaves_other_guides_alone() {
         let mut app = app();
@@ -1657,6 +2050,35 @@ mod tests {
         assert!(app.click_guide(p, false));
         assert_eq!(app.selected_guides, vec![0]);
         assert!(app.selection.is_empty());
+    }
+
+    /// #4651: a line drawn on a guideline is picked by a click on it; the
+    /// guideline is still taken along the rest of its length.
+    #[test]
+    fn a_line_on_a_guideline_takes_the_click() {
+        let mut app = app();
+        let mut path = tracedraw_core::geometry::BezPath::new();
+        path.move_to((10.0, 50.0));
+        path.line_to((40.0, 50.0));
+        let id = app
+            .new_shape(tracedraw_core::ShapeKind::Path { path, closed: false })
+            .expect("a line");
+        app.add_guide(Guide::horizontal(50.0));
+        let on_line = Point::new(25.0, 50.0);
+        assert_eq!(app.hit_test(on_line), Some(id));
+        assert!(!app.guide_wins_press(on_line));
+        assert!(app.guide_wins_press(Point::new(70.0, 50.0)));
+        // Just beside the line, where the guideline is still picked, the
+        // line wins too.
+        let tol = GUIDE_PICK_PX / app.view.zoom.max(1e-6) as f64;
+        assert!(!app.guide_wins_press(Point::new(25.0, 50.0 + tol * 0.9)));
+        // With the guideline in rotate mode, the line still takes a click
+        // away from the handles and centre.
+        app.select(Vec::new());
+        assert!(app.click_guide(Point::new(70.0, 50.0), false));
+        assert!(app.click_guide(Point::new(70.0, 50.0), false));
+        assert!(app.guide_rotate.is_some());
+        assert!(!app.guide_wins_press(on_line));
     }
 
     /// keeping its distance from it (#1850).
@@ -1796,6 +2218,51 @@ mod tests {
         .lines(Size::new(100.0, 50.0));
         assert_eq!(grid.len(), 5 + 3);
         assert!(grid.contains(&GuideLine::Horizontal { y: 25.0 }));
+    }
+
+    /// A modular grid: fields with gutters between them, inside an area
+    /// (the margins); with no gutters it is the even grid of before.
+    #[test]
+    fn a_modular_grid_has_gutters_between_its_fields() {
+        use tracedraw_core::geometry::Rect;
+        let even = modular_grid_lines(Rect::new(0.0, 0.0, 100.0, 50.0), 2, 4, 0.0, 0.0);
+        let mut before = GuidePreset::Grid {
+            rows: 2,
+            columns: 4,
+        }
+        .lines(Size::new(100.0, 50.0));
+        let key = |l: &GuideLine| match l {
+            GuideLine::Vertical { x } => (0, (x * 1e6).round() as i64),
+            GuideLine::Horizontal { y } => (1, (y * 1e6).round() as i64),
+            _ => (2, 0),
+        };
+        let mut now = even.clone();
+        before.sort_by_key(key);
+        now.sort_by_key(key);
+        assert_eq!(now, before);
+        // 3 columns in 10..190 with 6 mm gutters: fields of 56.
+        let m = modular_grid_lines(Rect::new(10.0, 20.0, 190.0, 280.0), 2, 3, 4.0, 6.0);
+        let xs: Vec<f64> = m
+            .iter()
+            .filter_map(|l| match l {
+                GuideLine::Vertical { x } => Some(*x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(xs, vec![10.0, 66.0, 72.0, 128.0, 134.0, 190.0]);
+        // 2 rows in 20..280 with a 4 mm gutter, from the top: 280, 152,
+        // 148, 20.
+        let ys: Vec<f64> = m
+            .iter()
+            .filter_map(|l| match l {
+                GuideLine::Horizontal { y } => Some(*y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ys, vec![280.0, 152.0, 148.0, 20.0]);
+        // A gutter too wide for the area is held to it; nothing breaks.
+        let wide = modular_grid_lines(Rect::new(0.0, 0.0, 10.0, 10.0), 3, 3, 1e9, f64::NAN);
+        assert!(!wide.is_empty());
     }
 
     /// The Transformations docker turns a guideline in rotate mode about

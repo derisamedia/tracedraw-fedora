@@ -533,6 +533,8 @@ fn write_unlinked(
     {
         // Image space (pixels, y down) to the local rect to the page.
         use base64::Engine;
+        let painted = crate::bitmap_fill_png(shape, ctx.flip * parent);
+        let png = painted.as_deref().unwrap_or(png);
         let b64 = base64::engine::general_purpose::STANDARD.encode(png);
         let m = transform
             * Affine::new([
@@ -2077,7 +2079,8 @@ pub(crate) mod tests {
             .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
             .filter_map(|t| t.parse::<f64>().ok())
             .collect();
-        assert!(nums.len() >= 8 && nums.len() % 2 == 0, "{d}");
+        // A plain triangle: three corners (#4175).
+        assert!(nums.len() >= 6 && nums.len() % 2 == 0, "{d}");
         let xs: Vec<f64> = nums.iter().step_by(2).copied().collect();
         let ys: Vec<f64> = nums.iter().skip(1).step_by(2).copied().collect();
         let (x0, x1) = xs

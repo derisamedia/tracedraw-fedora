@@ -90,8 +90,10 @@ impl App {
         let exclude: Vec<ShapeId> = start.iter().map(|c| c.shape).collect();
         // The rest of the curve being edited stays put: the node snaps to
         // its other nodes and segments too (#673).
-        let still =
-            still.unwrap_or_else(|| std::rc::Rc::new(crate::snap::StillGeometry::of(&start)));
+        let gap = 2.0 * self.snap_tolerance();
+        let still = still.unwrap_or_else(|| {
+            std::rc::Rc::new(crate::snap::StillGeometry::of_with_gap(&start, gap))
+        });
         // Where the node goes once Ctrl keeps the move on one axis.
         let mut along = d;
         constrain_axis(&mut along, horizontal);
@@ -163,6 +165,18 @@ impl App {
             // common shape its handles (#4045).
             ShapeKind::Path { .. } if s.spline.is_some() || shows_handles(s) => None,
             ShapeKind::Path { path, closed } => Some((path.clone(), *closed, parent * s.transform)),
+            _ => None,
+        }
+    }
+
+    /// [`Self::path_of`] borrowed: the curve as it is in the document,
+    /// not a copy (#4929).
+    fn path_ref(&self, id: ShapeId) -> Option<(&BezPath, tracedraw_core::geometry::Affine)> {
+        let s = self.doc().find_shape(id)?;
+        let parent = self.doc().parent_transform(id)?;
+        match &s.kind {
+            ShapeKind::Path { .. } if s.spline.is_some() || shows_handles(s) => None,
+            ShapeKind::Path { path, .. } => Some((path, parent * s.transform)),
             _ => None,
         }
     }
@@ -379,15 +393,18 @@ impl App {
         let tol = self.settings.nodes.pick_px() / self.view.zoom as f64;
         let mut best: Option<(NodeHit, f64)> = None;
         for id in &self.node_targets() {
-            let Some((path, _, t)) = self.path_of(*id) else {
+            // The curve's own nodes, each placed on the page: no copy of
+            // the curve and no list of its nodes at every pointer move
+            // (#4929).
+            let Some((path, t)) = self.path_ref(*id) else {
                 continue;
             };
-            for n in nodes::nodes(&(t * path)) {
-                let d = (n.pos - p).hypot();
+            for (index, pos) in nodes::node_points(path) {
+                let d = (t * pos - p).hypot();
                 if d <= tol && best.as_ref().is_none_or(|b| d < b.1) {
                     let hit = NodeHit {
                         shape: *id,
-                        index: n.index,
+                        index,
                     };
                     best = Some((hit, d));
                 }
@@ -401,12 +418,13 @@ impl App {
     /// selection: a press there that took nothing is a near miss.
     pub(crate) fn near_selected_nodes(&self, p: Point) -> bool {
         let reach = 3.0 * self.settings.nodes.pick_px() / self.view.zoom as f64;
+        let shown = self.handle_nodes();
         for id in &self.node_targets() {
             let Some((path, _, t)) = self.path_of(*id) else {
                 continue;
             };
             for n in nodes::nodes(&(t * path)) {
-                let chosen = self.node_selection.contains(&(*id, n.index));
+                let chosen = shown.contains(&(*id, n.index));
                 let mut spots = vec![n.pos];
                 if chosen {
                     spots.extend(n.ctrl_in);
@@ -448,6 +466,24 @@ impl App {
             .find_map(|s| crate::kind_nodes::spline_with_point(&s, p, tol).map(|pts| (s, pts)))
     }
 
+    /// The nodes whose control handles show and take a press (#4337):
+    /// with one node chosen, it and the nodes joined to it by a segment
+    /// (the first and last of a closed subpath joined too), so the curves
+    /// on both sides of it can be shaped; with several chosen, none, and
+    /// only the chosen nodes' markers show.
+    pub(crate) fn handle_nodes(&self) -> Vec<(ShapeId, usize)> {
+        let [(id, index)] = self.node_selection[..] else {
+            return Vec::new();
+        };
+        let Some((path, _, _)) = self.path_of(id) else {
+            return Vec::new();
+        };
+        nodes::handle_neighbours(&path, index)
+            .into_iter()
+            .map(|n| (id, n))
+            .collect()
+    }
+
     /// Control handle under the pointer, for selected nodes only, or one
     /// of the two handles a chosen segment shows (its start node's
     /// outgoing handle and its end node's incoming one).
@@ -475,16 +511,17 @@ impl App {
             }
             return best.map(|b| b.0);
         }
-        // The nodes of each curve with chosen nodes, worked out once.
-        for (k, &(id, _)) in self.node_selection.iter().enumerate() {
-            if self.node_selection[..k].iter().any(|s| s.0 == id) {
+        // The nodes whose handles show (#4337), each curve worked out once.
+        let shown = self.handle_nodes();
+        for (k, &(id, _)) in shown.iter().enumerate() {
+            if shown[..k].iter().any(|s| s.0 == id) {
                 continue;
             }
             let Some((path, _, t)) = self.path_of(id) else {
                 continue;
             };
             for n in nodes::nodes(&(t * path)) {
-                if self.node_selection.contains(&(id, n.index)) {
+                if shown.contains(&(id, n.index)) {
                     take((id, n.index, Which::In), n.ctrl_in);
                     take((id, n.index, Which::Out), n.ctrl_out);
                 }
@@ -745,7 +782,10 @@ impl App {
             if let Some(w) = self.corner_widget_at(p) {
                 // Ctrl+click chooses the corner, or takes it out.
                 let one_at_a_time = self.settings.nodes.corner_one_at_a_time;
-                if self.start_corner_drag(w, p, one_at_a_time && mods.shift) {
+                // With every corner rounding together, Ctrl+drag rounds
+                // this corner alone (#4216).
+                let own_only = !one_at_a_time && mods.command && !mods.shift;
+                if self.start_corner_drag_with(w, p, one_at_a_time && mods.shift, own_only) {
                     return;
                 }
             }
@@ -753,6 +793,7 @@ impl App {
                 // The page's picture is kept from the drag's first step
                 // (#1259); a handle drag has no `begun` of its own.
                 self.node_drag_shown = None;
+                self.take_handle_node((shape, index), mods);
                 self.choose_handle((shape, index, which));
                 self.drag = Drag::Handle {
                     shape,
@@ -862,7 +903,11 @@ impl App {
             };
         }
 
-        if response.dragged_by(PointerButton::Primary) {
+        // The move that comes in the frame of the release counts too, or
+        // the node or handle stayed where the frame before had it (#4462).
+        let last_move = response.drag_stopped_by(PointerButton::Primary)
+            && self.pointer_moved_this_frame(response);
+        if response.dragged_by(PointerButton::Primary) || last_move {
             match self.drag.clone() {
                 Drag::TextChars {
                     start,
@@ -1070,10 +1115,12 @@ impl App {
                         if det.is_finite() && det.abs() > 1e-12 {
                             let inv = tf.inverse();
                             let d = (inv * p) - (inv * from);
-                            let chosen = match self.doc().shape(shape) {
-                                Ok((_, s)) => s.node_types.clone(),
-                                Err(_) => Default::default(),
-                            };
+                            // Inside a group too (#5086).
+                            let chosen = self
+                                .doc()
+                                .find_shape(shape)
+                                .map(|s| s.node_types.clone())
+                                .unwrap_or_default();
                             // Rounded corners beside the segment stay
                             // round (#3265).
                             let bent = if self.keeps_rounded_corners()(&path) {
@@ -1179,6 +1226,7 @@ impl App {
             // The handle is chosen: the arrow keys then move it, not its
             // node (#2819).
             if let Some(key) = self.ctrl_handle_at(p) {
+                self.take_handle_node((key.0, key.1), mods);
                 self.choose_handle(key);
                 return;
             }
@@ -1208,7 +1256,15 @@ impl App {
             if self.near_selected_nodes(p) || self.spline_polygon_at(p).is_some() {
                 return;
             }
-            match self.hit_test(p) {
+            // Ctrl+click reaches into a group, one level further in at
+            // each click, as with the Pick tool, so a curve of a group
+            // can have its nodes edited (#4417).
+            let hit = if mods.command || mods.ctrl {
+                self.hit_test_step(p)
+            } else {
+                self.hit_test(p)
+            };
+            match hit {
                 Some(id) => {
                     if mods.shift {
                         if !self.selection.contains(&id) {
@@ -1589,6 +1645,22 @@ impl App {
     }
 
     /// Choose control handle `key`, with the nodes chosen now (#2819).
+    /// A press on the control handle of a node not chosen (a neighbour's
+    /// handle shows beside a chosen node) chooses that node, with Shift
+    /// besides the others: the node type buttons and the arrow keys then
+    /// work on the node whose handle was used, not on the one chosen
+    /// before (#5084). Not while a segment is chosen: its handles belong
+    /// to it.
+    fn take_handle_node(&mut self, node: (ShapeId, usize), mods: Modifiers) {
+        if self.node_selection.contains(&node) || self.chosen_segment().is_some() {
+            return;
+        }
+        if !mods.shift {
+            self.node_selection.clear();
+        }
+        self.node_selection.push(node);
+    }
+
     fn choose_handle(&mut self, key: (ShapeId, usize, Which)) {
         self.chosen_handle = Some((key, self.node_selection.clone()));
     }
@@ -1847,8 +1919,8 @@ impl App {
             };
             let mut types = self
                 .doc()
-                .shape(id)
-                .map(|(_, s)| s.node_types.clone())
+                .find_shape(id)
+                .map(|s| s.node_types.clone())
                 .unwrap_or_default();
             // Highest index first: a closing line made a curve puts an
             // element in before its close (#1618), which moves only the
@@ -1945,14 +2017,15 @@ impl App {
     }
 
     /// The type of node `index` of curve `id`: as chosen for it, else as
-    /// its handles read.
+    /// its handles read. A curve inside a group (a live fill's lines among
+    /// them) is read as one on its own: it was taken for a cusp (#5086).
     pub fn node_type_of(&self, id: ShapeId, index: usize) -> NodeType {
-        match self.doc().shape(id) {
-            Ok((_, s)) => match &s.kind {
+        match self.doc().find_shape(id) {
+            Some(s) => match &s.kind {
                 ShapeKind::Path { path, .. } => nodes::node_type_with(path, index, &s.node_types),
                 _ => NodeType::Cusp,
             },
-            Err(_) => NodeType::Cusp,
+            None => NodeType::Cusp,
         }
     }
 
@@ -3255,6 +3328,45 @@ mod bitmap_node_tests {
         let mut chosen: Vec<usize> = app.node_selection.iter().map(|(_, i)| *i).collect();
         chosen.sort_unstable();
         assert_eq!(chosen, indices);
+    }
+
+    /// #5086: the node types of a curve inside a group (the lines of a
+    /// live Area Fill) are read and kept as for a curve on its own: a
+    /// Smooth node was taken for a cusp, and choosing a type for another
+    /// node dropped the first one's.
+    #[test]
+    fn node_types_of_a_curve_in_a_group_are_kept() {
+        let mut app = App::headless();
+        let mut zig = tracedraw_core::BezPath::new();
+        zig.move_to((0.0, 0.0));
+        zig.line_to((30.0, 20.0));
+        zig.line_to((60.0, 0.0));
+        zig.line_to((90.0, 20.0));
+        let curve = app
+            .new_shape(ShapeKind::Path {
+                path: zig,
+                closed: false,
+            })
+            .expect("curve");
+        let mut l = tracedraw_core::BezPath::new();
+        l.move_to((0.0, 40.0));
+        l.line_to((90.0, 40.0));
+        let other = app
+            .new_shape(ShapeKind::Path {
+                path: l,
+                closed: false,
+            })
+            .expect("line");
+        app.select(vec![curve, other]);
+        app.group_selection();
+        assert!(app.doc().shape(curve).is_err(), "the curve is inside the group");
+        app.node_selection = vec![(curve, 1)];
+        app.set_selected_node_type(NodeType::Smooth);
+        assert_eq!(app.node_type_of(curve, 1), NodeType::Smooth);
+        app.node_selection = vec![(curve, 2)];
+        app.set_selected_node_type(NodeType::Symmetrical);
+        assert_eq!(app.node_type_of(curve, 2), NodeType::Symmetrical);
+        assert_eq!(app.node_type_of(curve, 1), NodeType::Smooth);
     }
 
     /// A press on a picture's edge (away from its corners) crops it from

@@ -8,11 +8,13 @@
 //! bottom-left corner of the page and the Y axis pointing up. Renderers flip to screen space as needed.
 
 #![allow(clippy::should_implement_trait)]
+pub mod alpha_outline;
 pub mod bitmap_warp;
 pub mod bytes;
 pub mod color;
 pub mod color_convert;
 pub mod command;
+pub mod data_format;
 pub mod corner_cut;
 pub mod distort;
 pub mod document;
@@ -33,16 +35,20 @@ pub mod linked_text;
 pub mod live;
 pub mod live_paint;
 pub mod nodes;
+pub mod outline_fx;
+pub mod page_range;
 pub mod painterly;
 pub mod paragraphs;
 pub mod parallel;
 pub mod patch;
+pub mod path_pattern;
 pub mod picture_inks;
 mod press;
 pub mod procedural;
 pub mod rough;
 pub mod recolor;
 pub mod scale_grid;
+pub mod select_same;
 pub mod shadow;
 pub mod shaping;
 pub mod spreads;
@@ -51,8 +57,10 @@ pub mod surface_map;
 pub mod symbols;
 pub mod table;
 pub mod text_flow;
+pub mod text_path;
 pub mod tiles;
 pub mod toc;
+pub mod workers;
 
 pub use bytes::SharedBytes;
 pub use color::Color;
@@ -64,15 +72,16 @@ pub use document::{
     DefaultKind, DefaultProperties, Document, DocumentFont, DocumentProfile, EllipseArc,
     FollowBlack, FontVariation, Layer, LeadingUnit, LineStyle, MasterScope, Metadata, Numbering,
     ObjectDefaults, ObjectStyle, Page, ParagraphStyle, PathTextOrientation, PathTextVertical,
-    QrCode, QrKind, Shadow, Shape, ShapeKind, StyleParts, Symbol, TabKind, TabStop, Table,
+    EmbeddedFile, QrCode, QrEc, QrEyeStyle, QrFrame, QrKind, QrLogo, QrModuleStyle, QrSymbol, Shadow, Shape, ShapeKind, StyleParts, StyleText, Symbol, TabKind, TabStop, Table,
     TableCell, TextAlign, TextDirection, Kashida, TextOnPath, CurvePreset, TextPosition, TextSpan, TimeTracker,
     TrackedTask, VerticalAlign, VerticalColumns, DEFAULT_TAB_STEP,
 };
-pub use document::{BulletPart, CommonShapeParams, MAX_LIST_LEVEL};
+pub use document::{BulletPart, CommonShapeParams, MasterPage, MAX_LIST_LEVEL};
 pub use engine::Engine;
 pub use geometry::{Affine, BezPath, Point, Rect, Size, Vec2};
 pub use icc::{Intent as RenderingIntent, Profile as IccProfile, Transform as IccTransform};
 pub use id::{LayerId, PageId, ShapeId};
+pub use page_range::PageRanges;
 pub use paragraphs::ParagraphFormat;
 pub use style::{
     arrowhead_paths, arrowhead_stroke_path, Arrowhead, ArrowheadPlacement, ColorBlend, Fill,
@@ -80,7 +89,9 @@ pub use style::{
     OutlinePosition, Pattern, PatternTile, Procedural, ProceduralParam, ProceduralParams,
     ProceduralPattern, Stop, Stroke, Texture, TextureKind, WidthNode,
 };
-pub use table::{BorderSet, CellBorders, CellMargins, CellSide, EdgeBorder, TableHit};
+pub use table::{
+    BorderSet, CellBorders, CellMargins, CellSide, EdgeBorder, RoundCorners, TableHit, TableRounding,
+};
 pub use text_flow::{TextWrap, WrapMode, WrapSide};
 
 /// Convenience result type for the core crate.
@@ -98,6 +109,8 @@ pub enum Error {
     LastPage,
     #[error("cannot delete the last layer of a page")]
     LastLayer,
+    #[error("page range must include at least one positive page number")]
+    InvalidPageRange,
     #[error("nothing to undo")]
     NothingToUndo,
     #[error("nothing to redo")]
@@ -118,8 +131,14 @@ pub enum Error {
     BadSpline,
     #[error("a shape needs a finite outline and settings on a curve")]
     BadShape,
+    #[error("selection size tolerance must be finite and non-negative")]
+    BadSelectionTolerance,
+    #[error("a selection query must run on its own, outside a document edit batch")]
+    SelectionQueryInBatch,
     #[error("symbol {0} not found")]
     SymbolNotFound(usize),
+    #[error("master page {0:?}: no such master page, or the name is taken or empty")]
+    MasterPage(String),
     #[error("symbol {0} cannot hold an instance of itself")]
     SymbolCycle(usize),
     #[error("serialization error: {0}")]

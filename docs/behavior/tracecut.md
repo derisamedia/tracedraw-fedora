@@ -98,7 +98,7 @@ damaged file gives no presets and is logged.
 ## Cut tools
 
 The Cut group lists, in this order: Plotter Output, CNC Toolpath,
-Weeding, Bridges, Cut Order, CutContour, Registration Marks, Find
+Laser Output, Weeding, Bridges, Cut Order, CutContour, Registration Marks, Find
 Duplicates and Find Crossings. A new window opens on Plotter Output.
 
 ### Plotter Output
@@ -190,15 +190,86 @@ G-code for CNC routers and mills, from the outlines of the selection
   from X0 Y0, inner ones first), so holes are cut before the outline
   that frees the part.
 
-The program: comments, `G21`, `G90`, `G94`, `G0 Z<safe>`, `M3 S<rpm>`;
+- **Start code** and **End code** (empty): the user's own lines, as
+  typed (trailing spaces trimmed, blank lines and a lone `%` left out).
+
+The program: comments, `G21`, `G90`, `G94`, the start code, `G0 Z<safe>`, `M3 S<rpm>`;
 for each toolpath `G0 X Y` to its start, `G1 Z F<plunge>` down and
 `G1 X Y F<feed>` along (the feed written when it changes), `G0
-Z<safe>` up; then `M5`, `G0` back over X0 Y0 and `M30`. Coordinates in
+Z<safe>` up; then `M5`, `G0` back over X0 Y0, the end code and `M30`. Coordinates in
 millimetres with three decimals. Apply shows the toolpaths in red and
 the moves at the safe height in blue; the status line gives the
 toolpaths, the passes, the length milled and the time at the feed and
 plunge rates. OK saves a `.nc` file (also `.gcode`, `.ngc`, `.tap`)
 where you say; the drawing does not change.
+
+### Laser Output
+
+G-code for laser cutters and engravers run by GRBL or Marlin, from the
+selection. The geometry is `tracedraw_tracecut::laser`.
+
+- **Laser layers**: each drawn object (groups opened, a clip frame by
+  its frame, outlines as live effects leave them) goes to the layer of
+  its outline colour, `#RRGGBB`, the solid fill's when it has no
+  outline, black otherwise (**Layers by** Colour, at first), or to the
+  document layer it is on (**Layers by** Document layer). The window
+  lists the layers of the selection, each with its colour.
+- **Mode** per layer: **Cut** (at first: 100 %, 8 mm/s, air on),
+  **Score** (30 %, 40 mm/s), **Engrave** (40 %, 120 mm/s, interval
+  0.1 mm) and **Skip**; a new mode starts from its own values. **Power**
+  0 to 100 % of **full power (S)** (1000 for GRBL, 255 for Marlin, set
+  again when the controller changes), **speed** 0.1 to 2000 mm/s,
+  **passes** 1 to 100, **line interval** 0.02 to 10 mm, **air assist**
+  (`M8`/`M9`). The settings are kept per layer name in the tool's
+  settings and presets.
+- **Order**: Engrave layers, then Score, then Cut, each in the order its
+  objects are stacked. Cut and Score outlines (flattened within the
+  curve accuracy, 0.02 mm at first) are planned like Cut Order from where
+  the head is, inner ones first (**Cut inner outlines first**, on at
+  first); a layer with several passes runs all its outlines once per
+  pass.
+- **Engrave**: horizontal lines `interval` apart fill the closed
+  outlines even-odd (holes and counters stay clear), run both ways; each
+  line starts **overscan** (2 mm) before its first stretch and ends that
+  far after its last with `S0`, and the gaps inside a line are crossed
+  with `S0` at the same speed. A layer gets at most 100000 lines (the
+  interval doubles past it).
+- **Program**: comments, `G21`, `G90`, then GRBL `M4 S0` (**dynamic
+  power**, at first) or `M3 S0`, Marlin `M3 I S0` (inline power). Burns
+  are `G1 X Y S F` (S and F written when they change, F in mm/min);
+  moves are `G0 X Y` (GRBL's laser mode keeps the beam off) or Marlin
+  `G0 X Y S0`. The end: `M9` if air was on, `M5` (Marlin `M5 I`) and a
+  move back to X0 Y0. X0 Y0 is the bottom-left corner of what burns (at
+  first) or the ruler origin. Numbers have up to three decimals.
+- **Destination**: a `.gcode` file (also `.nc`, `.ngc`, `.gc`), a port
+  path or `host[:port]` on the network as for Plotter Output. With
+  **Wait for each line's ok** (on) the program goes a line at a time,
+  comments and blank lines left out, each waiting up to 120 s for an
+  answer starting `ok`; `error`, `ALARM` or `!!`, no answer or a closed
+  connection stops the send, sends `M5` and the status line names the
+  line. Off, the program goes in one piece.
+- **Frame**: `M5` (or `M3 S` at **frame power**, 0 % at first), `G0` to
+  the bottom-left corner of what burns and `G1` round its box at **frame
+  speed** (50 mm/s), then `M5`; sent or saved like the program.
+- **Material test**: a grid of **columns x rows** (5 x 5, up to 20 x 20)
+  squares of **square size** (8 mm) and **gap** (2 mm), power from the
+  first to the last column (20 to 100 %), speed from the top row to the
+  bottom one (20 to 100 mm/s), each square engraved (at first), scored or
+  cut; with **Score the values** the power is scored above each column
+  and the speed left of each row in seven-segment digits (at 30 %, 40
+  mm/s). X0 Y0 is the grid's bottom-left corner, labels included.
+- **Save DXF for laser**: an R12 ASCII DXF in millimetres of the layers
+  that run: one `POLYLINE` per outline (curves flattened, closed flag
+  set), an outline repeated (same points within 0.001 mm, any start,
+  either way round) kept once, a DXF layer per laser layer named after
+  it (letters, digits, `-`, `_`) in the nearest of the first DXF
+  colours. No hatches and no text.
+
+Apply shows the cuts in red, scored lines and some of the engraving
+lines as scored lines, and the moves with the beam off; the status line
+gives the layers, the length burnt, the job's size and about how long it
+takes (moves counted at 6000 mm/min). OK saves or sends the program; the
+drawing does not change.
 
 ### Weeding
 
@@ -243,6 +314,11 @@ as curves in one undo step ("Cut Order"); the status line gives the
 travel before and after.
 
 ### CutContour
+
+A picture with see-through pixels gets a new cut line round its opaque
+pixels (the outline the contour uses, see `contour.md`), not round its
+box; TraceCut reads pictures by that outline everywhere (#3245,
+`tracecut_cut::tests::a_picture_is_cut_round_its_opaque_pixels`).
 
 Marks the selected objects' outlines as cut lines for print and cut: OK
 gives them an outline in the spot colour named **CutContour** (added to
@@ -362,6 +438,32 @@ its length running to the right or up the page. **Margin** (0) is kept
 free along the edges, **spacing** (2 mm) between objects, and the
 layout starts from the **start corner** (bottom left).
 
+**Copies of each** (1) nests that many copies of every selected object;
+the copies are new objects. Further options (#4460), off at first:
+
+- **A page for each sheet** (sheets only): OK adds, after the last
+  page, a new page the size of each sheet used ("Sheet 1 (100 × 80
+  mm)"), and moves the sheet's objects onto it in their nested place;
+  the objects leave their page. Each page is then ready to print or to
+  export as PDF, with the print and export bleed and marks options as
+  usual. **Draw the sheets** draws nothing with pages: the page is the
+  sheet.
+- **Bleed** (0, up to 20 mm): a copy of each object's outer area grown
+  by the bleed, in its colour (as CutContour's bleed), behind it, in a
+  group named Bleeds (on the page: just behind the lowest object
+  nested). The objects are nested with room for it: the spacing grows
+  by two bleeds and the margin by one.
+- **Cut lines**: a CutContour hairline round each object's outer area
+  (its box when it has no closed outline), on top in a group named Cut
+  lines; the CutContour ink joins the drawing when it has none.
+- **Crop marks**: two 3 mm hairlines at each corner of each object's
+  box, 1 mm out beyond the bleed, in a group named Crop marks (one per
+  page with pages). They need enough spacing not to touch the next
+  object.
+
+The status line also gives the share of each sheet the objects cover
+when there are several (up to eight).
+
 ### Shape Nesting
 
 Objects by their true outlines: each becomes a region (its closed
@@ -380,6 +482,18 @@ the turn whose top ends lowest wins. Then, for up to the **search time**
 layout is kept when it is no worse: fewer left out, fewer sheets, less
 length on the last sheet, a lower sum of tops. The search is seeded, so
 the same selection gives the same layout. Apply waits for the search.
+
+**Stock** (sheets only, #4460): **sheets of this size** (0: as many
+as it takes) says how many sheets of the first size there are; **Add a
+sheet size** lists more sizes, each with its width, height and count
+(0: no limit), up to 12. A new sheet takes the first size in the list
+that has sheets left and holds the object, so an object too large for
+the first size opens a larger one; an object no sheet left can hold
+stays where it is. Layouts compare by the material's area before the
+number of sheets. With **smallest sheet that fits** (shown with more
+sizes) each sheet afterwards becomes the smallest size with sheets left
+that still holds all its objects, nested again on it alone. Sheets of
+different sizes lie side by side from the page's origin, 20 mm apart.
 
 ### Rectangle Nesting
 
@@ -498,10 +612,49 @@ needs no selection. The geometry is `tracedraw_tracecut::boxes`.
   says the box is too small for the material.
 - Layout: the front, the back, the left and the right side in a row
   from the page's bottom-left corner, the **gap between panels** (5 mm)
-  in from it and between them, the bottom and the top in a row above.
+  in from it and between them, the bottom and the top in a row above,
+  the dividers in a row above those. Each panel takes the room of what
+  is cut (burn and relief included).
+- **Play** (0 mm, up to 5, #4758): every finger is made narrower by the
+  play, half of it at each side, so each slot is that much wider than
+  the finger it takes, for material thicker than its nominal size or a
+  looser fit; a finger never goes below a tenth of its stretch. The
+  outside sizes stay.
+- **Burn** (0 mm, up to 5, #4758): every outline grows outward by the
+  burn, half the beam's or the bit's kerf, so the parts come out at
+  their size after the cut and the joints stay tight. Each corner moves
+  out along both of its edges' normals (the edges meet square).
+- **Inside corners** (#4757): **Square** (at first), **Dog-bone** or
+  **T-bone**, for the **bit diameter** (3.175 mm) of a CNC router, which
+  cannot cut a square inside corner. A dog-bone is a half circle of the
+  bit's radius `r` centred `r` from the corner along its bisector, out
+  into the opening: it passes through the corner and meets both edges
+  `r * sqrt(2)` from it, removing `(pi / 2 - 1) r^2` of material. A
+  T-bone is a half circle centred `r` from the corner along the joint's
+  side wall (the edge across the panel's nearest side), cutting `2 r`
+  into it along the joint, hidden by the mating panel's thickness;
+  it removes `pi r^2 / 2`. The radius is held to the room on the
+  edges: half an edge when both its ends are relieved. Dividers' slots
+  are relieved too.
+- **Dividers** (0 and 0, up to 20 each, #4758): **dividers across the
+  width** run front to back, the inside depth long less the play;
+  **dividers across the depth** run side to side, the inside width long
+  less the play; both as tall as the inside (the height less the
+  bottom, and the top when there is one), at equal spaces. Where they
+  cross they are halved into each other: the ones across the width
+  slotted from the top, the others from the bottom, half the height
+  each, the slots a thickness plus the play wide. They stand loose on
+  the bottom, unless **Divider tabs through the walls** is on (off at
+  first): then each divider ends in a tab a thickness plus half the play
+  long over the middle third of its height, and the front and back (for
+  those across the width) or the sides (for the others) get a hole for
+  each tab, a thickness plus the play wide and the third plus the play
+  tall, at the divider's place, less twice the burn.
 
-No allowance for the laser's kerf or the cutter's radius is made; cut
-on the line with a laser, or with CNC Toolpath set to Outside.
+The designed outline (`Panel::outline`) keeps the fingers at their size
+and the corners square; what is cut (`Panel::path`) has the play, the
+burn and the relief. With no burn, cut on the line with a laser, or with
+CNC Toolpath set to Outside.
 
 ### Folded Tray
 

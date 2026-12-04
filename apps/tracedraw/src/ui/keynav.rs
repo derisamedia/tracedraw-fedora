@@ -50,6 +50,10 @@ fn combos_id() -> Id {
     Id::new("keynav_combos")
 }
 
+fn illustrated_rows_id() -> Id {
+    Id::new("keynav_illustrated_rows")
+}
+
 /// What the navigation keeps between frames.
 #[derive(Clone, Default, Debug)]
 struct State {
@@ -57,6 +61,10 @@ struct State {
     alt_down: bool,
     /// Nothing but Alt was pressed since Alt went down.
     alt_alone: bool,
+    /// The window's focus changed while Alt was held or in this frame: the
+    /// Alt held is the system's window switch (Alt+Tab), not a tap that
+    /// lights the menu bar (#4714).
+    alt_stale: bool,
     /// The menu bar has the keyboard (no menu open): the title highlighted.
     bar: Option<usize>,
     /// The pop-up whose first row takes the highlight once it is shown.
@@ -157,6 +165,23 @@ pub fn note_menu_row(ctx: &Context, id: Id, submenu: bool) {
     ctx.data_mut(|d| {
         d.get_temp_mut_or_default::<Noted<(Id, bool)>>(rows_id())
             .add(pass, (id, submenu))
+    });
+}
+
+/// Name an illustrated list row for both accessibility and typing ahead.
+pub fn name_illustrated_row(response: &egui::Response, label: String, selected: bool) {
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            response.enabled(),
+            selected,
+            &label,
+        )
+    });
+    let pass = response.ctx.cumulative_pass_nr();
+    response.ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Noted<(Id, String)>>(illustrated_rows_id())
+            .add(pass, (response.id, label))
     });
 }
 
@@ -575,15 +600,17 @@ pub fn frame(ctx: &Context, alt_blocked: bool) {
 fn alt_alone(ctx: &Context, st: &mut State) -> bool {
     let events = ctx.input(|i| i.events.clone());
     let mut fired = false;
+    let mut lost_focus = false;
     for e in &events {
         match e {
             Event::ModifiersChanged(m) => {
                 let others = m.ctrl || m.shift || m.command || m.mac_cmd;
                 if m.alt && !st.alt_down {
-                    st.alt_alone = !others;
+                    st.alt_alone = !others && !st.alt_stale;
                 } else if !m.alt && st.alt_down {
                     fired ^= st.alt_alone && !others;
                     st.alt_alone = false;
+                    st.alt_stale = false;
                 } else if others {
                     st.alt_alone = false;
                 }
@@ -594,15 +621,26 @@ fn alt_alone(ctx: &Context, st: &mut State) -> bool {
             Event::Key {
                 key, pressed: true, ..
             } if crate::shortcuts::is_modifier(*key) => {}
+            // Alt+Tab (#4714): leaving, the window sees Alt let go as it
+            // loses the focus; coming back, it gets the focus with Alt
+            // still held. Neither is a tap of Alt.
+            Event::WindowFocused(focused) => {
+                st.alt_alone = false;
+                st.alt_stale = true;
+                lost_focus |= !*focused;
+            }
             Event::Key { pressed: true, .. }
             | Event::PointerButton { pressed: true, .. }
             | Event::MouseWheel { .. }
-            | Event::Text(_)
-            | Event::WindowFocused(_) => st.alt_alone = false,
+            | Event::Text(_) => st.alt_alone = false,
             _ => {}
         }
     }
-    fired
+    if !st.alt_down {
+        st.alt_stale = false;
+    }
+    let unfocused = ctx.input(|i| i.viewport().focused == Some(false));
+    fired && !lost_focus && !unfocused
 }
 
 /// The keys while the menu bar is highlighted and no menu is open.
@@ -1008,7 +1046,7 @@ pub fn highlighted(ctx: &Context) -> Option<String> {
         .map(|(_, name, _)| name)
 }
 
-/// The text drawn in each row of the pop-up `popup` this frame, and
+/// The name of each row of the pop-up `popup` this frame, and
 /// which row shows as chosen: the one named like the combo box's
 /// `shown` value, else the one filled with the selection colour.
 fn row_labels(
@@ -1047,9 +1085,19 @@ fn row_labels(
             }
         }
     });
+    let pass = ctx.cumulative_pass_nr();
+    let illustrated = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Noted<(Id, String)>>(illustrated_rows_id())
+            .seen(pass)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
     let mut out: Vec<(Id, String, bool)> = rows
         .iter()
         .map(|(id, r)| {
+            if let Some((_, label)) = illustrated.iter().rfind(|(row, _)| row == id) {
+                return (*id, label.clone(), false);
+            }
             let mut parts: Vec<&(egui::Pos2, String)> =
                 texts.iter().filter(|(p, _)| r.contains(*p)).collect();
             parts.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
@@ -1124,11 +1172,124 @@ impl ComboBox {
         self
     }
 
+    /// A compact chevron with a divider between the value and the arrow.
+    pub fn field_arrow(mut self) -> Self {
+        self.inner = self.inner.icon(|ui, rect, visuals, open| {
+            let painter = ui.painter();
+            let x = rect.left() - 2.0;
+            let divider = ui.visuals().widgets.inactive.bg_stroke;
+            painter.vline(x, rect.y_range().shrink(1.0), divider);
+
+            let center = rect.center();
+            let dy = if open { -1.5 } else { 1.5 };
+            let points = [
+                center + egui::vec2(-3.0, -dy),
+                center + egui::vec2(0.0, dy),
+                center + egui::vec2(3.0, -dy),
+            ];
+            let stroke = egui::Stroke::new(1.25, visuals.text_color());
+            painter.line_segment([points[0], points[1]], stroke);
+            painter.line_segment([points[1], points[2]], stroke);
+        });
+        self
+    }
+
     pub fn selected_text(mut self, text: impl Into<egui::WidgetText>) -> Self {
         let text = text.into();
         self.shown = text.text().to_string();
         self.inner = self.inner.selected_text(text);
         self
+    }
+
+    /// Display a drawing in place of the selected text, while keeping the
+    /// selected name for accessibility and the list's keyboard highlight.
+    pub fn show_preview<R>(
+        mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        paint: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>> {
+        // Reserve the height of an illustrated toolbar control. The arrow
+        // and the sample share the combo box's single click and focus target.
+        self.inner = self
+            .inner
+            .selected_text(egui::RichText::new(" ").size(17.0))
+            .icon(|_, _, _, _| {});
+        let shown = self.shown.clone();
+        let ir = self.show_ui(ui, add);
+        let response = &ir.response;
+        response.widget_info(|| {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), label);
+            info.current_text_value = Some(shown.clone());
+            info
+        });
+        if ui.is_rect_visible(response.rect) {
+            use crate::theme::{theme, Theme, Tokens};
+
+            let group = &ui.visuals().widgets;
+            let open = egui::Popup::is_id_open(ui.ctx(), response.id.with("popup"));
+            let state = if open {
+                &group.open
+            } else {
+                ui.style().interact(response)
+            };
+            // Cover the standard combo frame, including its hover expansion.
+            let frame = response.rect.expand(state.expansion);
+            let sample = egui::Rect::from_min_max(
+                frame.min + egui::vec2(2.0, 2.0),
+                frame.max - egui::vec2(20.0, 2.0),
+            );
+            let arrow =
+                egui::Rect::from_min_max(egui::pos2(sample.right(), frame.top()), frame.max);
+            let ink = Tokens::icon();
+            let high_contrast = theme() == Theme::HighContrast;
+            let active = open || response.is_pointer_button_down_on();
+            let outer_fill = if high_contrast {
+                state.weak_bg_fill
+            } else if active {
+                Tokens::button().lerp_to_gamma(ink, 0.18)
+            } else if response.hovered() {
+                Tokens::button().lerp_to_gamma(ink, 0.10)
+            } else {
+                Tokens::button()
+            };
+            let preview_fill = if high_contrast {
+                outer_fill
+            } else {
+                Tokens::control_fill()
+            };
+            let ink = if high_contrast {
+                state.text_color()
+            } else {
+                ink
+            };
+            let painter = ui.painter();
+            painter.rect_filled(frame, state.corner_radius, outer_fill);
+            painter.rect_filled(sample, 2, preview_fill);
+            if high_contrast || response.has_focus() && !response.hovered() && !open {
+                let stroke = if high_contrast {
+                    state.bg_stroke
+                } else {
+                    egui::Stroke::new(1.0, Tokens::text_dim())
+                };
+                painter.rect_stroke(frame, state.corner_radius, stroke, egui::StrokeKind::Inside);
+            }
+
+            let center = arrow.center();
+            let chevron = [
+                egui::vec2(-2.75, -1.25),
+                egui::vec2(0.0, 1.25),
+                egui::vec2(2.75, -1.25),
+            ];
+            painter.add(egui::Shape::line(
+                chevron.into_iter().map(|p| center + p).collect(),
+                egui::Stroke::new(1.0, ink),
+            ));
+            paint(painter, sample.shrink2(egui::vec2(2.0, 0.0)), ink);
+        }
+        ir
     }
 
     pub fn show_ui<R>(
@@ -1143,6 +1304,8 @@ impl ComboBox {
             r
         });
         combo_keys(ui.ctx(), &ir.response, shown);
+        // Options > Display > Open lists on hover.
+        crate::ui::hover_open::button_list(&ir.response);
         ir
     }
 }
@@ -1419,6 +1582,36 @@ mod tests {
         assert!(!egui::Popup::is_any_open(&ctx));
     }
 
+    /// Alt+Tab to another program and back does not light the menu bar
+    /// (#4714): leaving, Alt is let go as the window loses the focus;
+    /// coming back, the window gets the focus with Alt held. A tap of Alt
+    /// afterwards still lights it.
+    #[test]
+    fn alt_tab_away_and_back_leaves_the_menu_bar_alone() {
+        let ctx = crate::theme::ui_context();
+        let mut app = app_with_shapes();
+        keys(&ctx, &mut app, Vec::new());
+        window(&ctx, &mut app, Vec::new(), Modifiers::ALT);
+        window(
+            &ctx,
+            &mut app,
+            vec![Event::WindowFocused(false)],
+            Modifiers::NONE,
+        );
+        assert_eq!(bar_focus(&ctx), None, "leaving with Alt+Tab");
+        window(
+            &ctx,
+            &mut app,
+            vec![Event::WindowFocused(true)],
+            Modifiers::ALT,
+        );
+        window(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+        assert_eq!(bar_focus(&ctx), None, "coming back with Alt+Tab");
+        window(&ctx, &mut app, Vec::new(), Modifiers::ALT);
+        window(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+        assert_eq!(bar_focus(&ctx), Some(0), "a tap of Alt");
+    }
+
     /// Alt arrives as a key press of its own too, after the change of the
     /// modifiers (Windows): pressed and let go alone it still lights the
     /// menu bar, and Shift alone does not let the bar go (#3198).
@@ -1604,6 +1797,22 @@ mod tests {
         keys(&ctx, &mut app, vec![press(Key::E, Modifiers::ALT)]);
         assert_eq!(open_menu(&ctx), None);
         assert!(app.symmetry_edit.is_some());
+    }
+
+    /// #5090: Alt+E, N clones the selection, as it always did; it never
+    /// runs Delete Unselected, whose words also hold an N.
+    #[test]
+    fn alt_e_n_clones() {
+        let ctx = crate::theme::ui_context();
+        let mut app = app_with_shapes();
+        keys(&ctx, &mut app, Vec::new());
+        let count = |app: &App| app.doc().all_layers().map(|l| l.shapes.len()).sum::<usize>();
+        let before = count(&app);
+        keys(&ctx, &mut app, vec![press(Key::E, Modifiers::ALT)]);
+        assert_eq!(open_menu(&ctx), Some(1), "Edit");
+        keys(&ctx, &mut app, vec![press(Key::N, Modifiers::NONE)]);
+        keys(&ctx, &mut app, Vec::new());
+        assert_eq!(count(&app), before + 1, "a clone made, nothing deleted");
     }
 
     /// The arrows never nudge the selection while a menu of the bar is

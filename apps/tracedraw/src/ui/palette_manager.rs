@@ -11,6 +11,7 @@
 //! Delete, Move Up, Move Down); a row dragged onto another of its
 //! section moves there.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::settings::{SWATCH_MAX, SWATCH_MIN, SWATCH_STEPS};
@@ -183,7 +184,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // New Palette: an empty palette of one's own, shown in a bar of its
     // own at once, so several palettes stand in bars side by side.
     if ui
-        .button(tr("palette.new"))
+        .ibutton("palette.new")
         .rich_tip(tr("palette.new_tip"))
         .clicked()
     {
@@ -417,51 +418,75 @@ fn size_controls(app: &mut App, ui: &mut Ui) {
                 crate::ui::palette_bars::set_swatch(app, b, new);
             }
         }
-        ui.horizontal(|ui| {
-            let label = match size {
-                Some(s) => match crate::settings::swatch_step_of(s) {
-                    Some(i) => format!("{} ({s} px)", tr(SWATCH_STEPS[i].1)),
-                    None => trf("palette.size_custom", &[("n", &s.to_string())]),
-                },
-                None => String::from("-"),
-            };
-            ui.label(egui::RichText::new(label).color(Tokens::text_dim()));
-            // The rows of a bar of its own (the document palette's row
-            // under the drawing has one).
-            if let Some(b) = bar.filter(|b| *b != Row::Document) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let prefs = crate::ui::palette::strip_prefs(app, b);
-                    let floating = prefs.dock == Dock::Floating;
-                    let now = if floating {
-                        crate::ui::palette::lines_of(app, b) as u8
+        let label = match size {
+            Some(s) => match crate::settings::swatch_step_of(s) {
+                Some(i) => format!("{} ({s} px)", tr(SWATCH_STEPS[i].1)),
+                None => trf("palette.size_custom", &[("n", &s.to_string())]),
+            },
+            None => String::from("-"),
+        };
+        // The rows of a bar of its own (the document palette's row under
+        // the drawing has one).
+        let rows_bar = bar.filter(|b| *b != Row::Document);
+        // In a narrow panel the rows go on a line of their own: on one
+        // line the size's name and "Rows of the selected bar" were drawn
+        // over each other (#4936).
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let width_of = |ui: &Ui, t: &str| {
+            ui.painter()
+                .layout_no_wrap(t.to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        };
+        let gap = ui.spacing().item_spacing.x;
+        let needed = width_of(ui, &label)
+            + width_of(ui, &tr("palette.rows_of_selected_bar"))
+            + 84.0
+            + 4.0 * gap
+            + 16.0;
+        let one_line = needed <= ui.available_width();
+        let rows_row = |app: &mut App, ui: &mut Ui, b: Row| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let prefs = crate::ui::palette::strip_prefs(app, b);
+                let floating = prefs.dock == Dock::Floating;
+                let now = if floating {
+                    crate::ui::palette::lines_of(app, b) as u8
+                } else {
+                    prefs.rows
+                };
+                let text = |n: u8| {
+                    if n == crate::settings::ROWS_FIT {
+                        tr("palette.rows_fit")
                     } else {
-                        prefs.rows
-                    };
-                    let text = |n: u8| {
-                        if n == crate::settings::ROWS_FIT {
-                            tr("palette.rows_fit")
-                        } else {
-                            tr(&format!("palette.rows_{n}"))
-                        }
-                    };
-                    crate::ui::keynav::ComboBox::from_id_salt("palette_manager_rows")
-                        .selected_text(text(now))
-                        .width(84.0)
-                        .show_ui(ui, |ui| {
-                            for n in (1..=crate::settings::MAX_ROWS)
-                                .chain(std::iter::once(crate::settings::ROWS_FIT))
-                            {
-                                if ui.selectable_label(now == n, text(n)).clicked() {
-                                    crate::ui::palette_bars::set_rows(app, b, n);
-                                }
+                        tr(&format!("palette.rows_{n}"))
+                    }
+                };
+                crate::ui::keynav::ComboBox::from_id_salt("palette_manager_rows")
+                    .selected_text(text(now))
+                    .width(84.0)
+                    .show_ui(ui, |ui| {
+                        for n in (1..=crate::settings::MAX_ROWS)
+                            .chain(std::iter::once(crate::settings::ROWS_FIT))
+                        {
+                            if ui.selectable_label(now == n, text(n)).clicked() {
+                                crate::ui::palette_bars::set_rows(app, b, n);
                             }
-                        })
-                        .response
-                        .rich_tip(tr("palette.rows_tip"));
-                    ui.label(tr("palette.rows_of_selected_bar"));
-                });
+                        }
+                    })
+                    .response
+                    .rich_tip(tr("palette.rows_tip"));
+                ui.add(egui::Label::new(tr("palette.rows_of_selected_bar")).truncate());
+            });
+        };
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&label).color(Tokens::text_dim())).truncate());
+            if let (Some(b), true) = (rows_bar, one_line) {
+                rows_row(app, ui, b);
             }
         });
+        if let (Some(b), false) = (rows_bar, one_line) {
+            ui.horizontal(|ui| rows_row(app, ui, b));
+        }
     });
 }
 
@@ -579,7 +604,7 @@ fn palette_row(app: &mut App, ui: &mut Ui, i: usize) {
             Stroke::new(2.0, Tokens::ACCENT),
         );
     }
-    let shown = app.visible_palettes.contains(&i);
+    let shown = app.palette_on_screen(i);
     // The eye.
     let eye = Rect::from_min_size(rect.min + vec2(2.0, 4.0), vec2(22.0, 20.0));
     let eye_resp = ui
@@ -655,14 +680,30 @@ fn palette_row(app: &mut App, ui: &mut Ui, i: usize) {
     }
     paint_pic(ui.painter(), more.shrink(5.0), Pic::More, Tokens::icon());
     let more_resp = more_resp.rich_tip(tr("palette.actions_tip"));
-    egui::Popup::menu(&more_resp)
-        .id(id.with("more_menu"))
-        .style(crate::ui::menus::menu_popup_style)
-        .show(|ui| crate::ui::menus::body(ui, |ui| row_menu(app, ui, i)));
-    egui::Popup::context_menu(&resp)
-        .id(id.with("context_menu"))
-        .style(crate::ui::menus::menu_popup_style)
-        .show(|ui| crate::ui::menus::body(ui, |ui| row_menu(app, ui, i)));
+    crate::ui::context_menus::filter_popup(
+        egui::Popup::menu(&more_resp)
+            .id(id.with("more_menu"))
+            .style(crate::ui::menus::menu_popup_style),
+        &app.settings.context_menus,
+        "palette_manager",
+    )
+    .show(|ui| {
+        let _scope =
+            crate::ui::context_menus::Scope::new(&app.settings.context_menus, "palette_manager");
+        crate::ui::menus::body(ui, |ui| row_menu(app, ui, i));
+    });
+    crate::ui::context_menus::filter_popup(
+        egui::Popup::context_menu(&resp)
+            .id(id.with("context_menu"))
+            .style(crate::ui::menus::menu_popup_style),
+        &app.settings.context_menus,
+        "palette_manager",
+    )
+    .show(|ui| {
+        let _scope =
+            crate::ui::context_menus::Scope::new(&app.settings.context_menus, "palette_manager");
+        crate::ui::menus::body(ui, |ui| row_menu(app, ui, i));
+    });
     if resp.clicked() || resp.secondary_clicked() {
         app.palette_manager.selected = Selected::Palette(i);
     }
@@ -790,65 +831,79 @@ fn row_menu(app: &mut App, ui: &mut Ui, i: usize) {
     };
     let id = crate::settings::palette_id(p);
     let builtin = p.builtin;
-    let shown = app.visible_palettes.contains(&i);
+    let shown = app.palette_on_screen(i);
     let renamed = app.settings.palette_names.contains_key(&id);
-    if !shown {
-        if item(ui, "palette.open_as_bar", "", true) {
-            app.open_palette_bar(&id);
-        }
-    } else if item(ui, "palette.close_bar", "", app.visible_palettes.len() > 1) {
-        app.toggle_palette(i);
-    }
-    sep(ui);
-    if item(ui, "docker.edit", "", true) {
-        app.dialog = crate::ui::dialogs::Dialog::PaletteEditor(
-            crate::ui::dialogs::PaletteEditorState::on(i),
-        );
-    }
-    if item(ui, "palette.rename", "", true) {
-        start_rename_index(app, i);
-    }
-    if item(ui, "palette.reset_name", "", renamed) {
-        app.rename_palette(&id, "");
-    }
-    if item(ui, "palette.duplicate", "", true) {
-        if let Some(k) = app.duplicate_palette(i) {
-            app.palette_manager.selected = Selected::Palette(k);
-        }
-    }
-    if !builtin {
-        let locked = app.palette_locked(i);
-        if item(
-            ui,
-            if locked {
-                "docker.palette_unlock"
-            } else {
-                "docker.palette_lock"
-            },
-            "",
-            true,
-        ) {
-            app.toggle_palette_lock(i);
-        }
-        if item(ui, "palette.delete", "", true) {
-            app.delete_palette(i);
-            app.palette_manager.selected = Selected::Main;
-        }
-    }
-    sep(ui);
-    let same = |k: usize| app.palettes.get(k).is_some_and(|q| q.builtin == builtin);
-    let up = i.checked_sub(1).filter(|k| same(*k));
-    let down = Some(i + 1).filter(|k| same(*k));
-    if item(ui, "palette.move_up", "", up.is_some()) {
-        if let Some(k) = up {
-            app.move_palette_in_list(i, k);
-            app.palette_manager.selected = Selected::Palette(k);
-        }
-    }
-    if item(ui, "palette.move_down", "", down.is_some()) {
-        if let Some(k) = down {
-            app.move_palette_in_list(i, k);
-            app.palette_manager.selected = Selected::Palette(k);
+    let locked = app.palette_locked(i);
+    let lock_key = if locked {
+        "docker.palette_unlock"
+    } else {
+        "docker.palette_lock"
+    };
+    crate::ui::context_menu_filter::ordered_menu! { ui;
+        "palette.open_as_bar" => {
+            if !shown && item(ui, "palette.open_as_bar", "", true) {
+                app.open_palette_bar(&id);
+            }
+        },
+        "palette.close_bar" => {
+            if shown && item(ui, "palette.close_bar", "", app.visible_palettes.len() > 1) {
+                app.toggle_palette(i);
+            }
+        },
+        "docker.edit" => {
+            sep(ui);
+            if item(ui, "docker.edit", "", true) {
+                app.dialog = crate::ui::dialogs::Dialog::PaletteEditor(
+                    crate::ui::dialogs::PaletteEditorState::on(i),
+                );
+            }
+        },
+        "palette.rename" => {
+            if item(ui, "palette.rename", "", true) {
+                start_rename_index(app, i);
+            }
+        },
+        "palette.reset_name" => {
+            if item(ui, "palette.reset_name", "", renamed) {
+                app.rename_palette(&id, "");
+            }
+        },
+        "palette.duplicate" => {
+            if item(ui, "palette.duplicate", "", true) {
+                if let Some(k) = app.duplicate_palette(i) {
+                    app.palette_manager.selected = Selected::Palette(k);
+                }
+            }
+        },
+        lock_key => {
+            if !builtin && item(ui, lock_key, "", true) {
+                app.toggle_palette_lock(i);
+            }
+        },
+        "palette.delete" => {
+            if !builtin && item(ui, "palette.delete", "", true) {
+                app.delete_palette(i);
+                app.palette_manager.selected = Selected::Main;
+            }
+        },
+        "palette.move_up" => {
+            sep(ui);
+            let up = i.checked_sub(1).filter(|k| app.palettes.get(*k).is_some_and(|q| q.builtin == builtin));
+            if item(ui, "palette.move_up", "", up.is_some()) {
+                if let Some(k) = up {
+                    app.move_palette_in_list(i, k);
+                    app.palette_manager.selected = Selected::Palette(k);
+                }
+            }
+        },
+        "palette.move_down" => {
+            let down = Some(i + 1).filter(|k| app.palettes.get(*k).is_some_and(|q| q.builtin == builtin));
+            if item(ui, "palette.move_down", "", down.is_some()) {
+                if let Some(k) = down {
+                    app.move_palette_in_list(i, k);
+                    app.palette_manager.selected = Selected::Palette(k);
+                }
+            }
         }
     }
 }
@@ -908,14 +963,34 @@ fn document_section(app: &mut App, ui: &mut Ui) {
     }
     paint_pic(ui.painter(), more.shrink(5.0), Pic::More, Tokens::icon());
     let more_resp = more_resp.rich_tip(tr("palette.actions_tip"));
-    egui::Popup::menu(&more_resp)
-        .id(id.with("more_menu"))
-        .style(crate::ui::menus::menu_popup_style)
-        .show(|ui| crate::ui::menus::body(ui, |ui| document_menu(app, ui)));
-    egui::Popup::context_menu(&resp)
-        .id(id.with("context_menu"))
-        .style(crate::ui::menus::menu_popup_style)
-        .show(|ui| crate::ui::menus::body(ui, |ui| document_menu(app, ui)));
+    crate::ui::context_menus::filter_popup(
+        egui::Popup::menu(&more_resp)
+            .id(id.with("more_menu"))
+            .style(crate::ui::menus::menu_popup_style),
+        &app.settings.context_menus,
+        "palette_document_manager",
+    )
+    .show(|ui| {
+        let _scope = crate::ui::context_menus::Scope::new(
+            &app.settings.context_menus,
+            "palette_document_manager",
+        );
+        crate::ui::menus::body(ui, |ui| document_menu(app, ui));
+    });
+    crate::ui::context_menus::filter_popup(
+        egui::Popup::context_menu(&resp)
+            .id(id.with("context_menu"))
+            .style(crate::ui::menus::menu_popup_style),
+        &app.settings.context_menus,
+        "palette_document_manager",
+    )
+    .show(|ui| {
+        let _scope = crate::ui::context_menus::Scope::new(
+            &app.settings.context_menus,
+            "palette_document_manager",
+        );
+        crate::ui::menus::body(ui, |ui| document_menu(app, ui));
+    });
     if resp.clicked() || resp.secondary_clicked() {
         app.palette_manager.selected = Selected::Document;
     }
@@ -960,7 +1035,7 @@ fn document_section(app: &mut App, ui: &mut Ui) {
         if ui
             .add_enabled(
                 doc && !app.selection.is_empty(),
-                egui::Button::new(tr("palette.add_selection_colors")),
+                crate::ui::btn_icons::Ib::new("palette.add_selection_colors"),
             )
             .rich_tip(tr("palette.add_selection_colors_tip"))
             .clicked()
@@ -968,7 +1043,7 @@ fn document_section(app: &mut App, ui: &mut Ui) {
             app.palette_from_selection();
         }
         if ui
-            .add_enabled(doc, egui::Button::new(tr("palette.add_from_document")))
+            .add_enabled(doc, crate::ui::btn_icons::Ib::new("palette.add_from_document"))
             .rich_tip(tr("palette.add_from_document_tip"))
             .clicked()
         {
@@ -976,7 +1051,7 @@ fn document_section(app: &mut App, ui: &mut Ui) {
         }
         let any = doc && !app.doc().palette.is_empty();
         if ui
-            .add_enabled(any, egui::Button::new(tr("palette.clear")))
+            .add_enabled(any, crate::ui::btn_icons::Ib::new("palette.clear"))
             .rich_tip(tr("palette.clear_tip"))
             .clicked()
         {
@@ -990,34 +1065,75 @@ fn document_menu(app: &mut App, ui: &mut Ui) {
     use crate::ui::menus::{item, sep};
     ui.set_min_width(200.0);
     let bar = app.extra_palettes.iter().position(|r| r.document);
-    match bar {
-        None => {
-            if item(ui, "palette.open_as_bar", "", true) {
+    crate::ui::context_menu_filter::ordered_menu! { ui;
+        "palette.open_as_bar" => {
+            if bar.is_none() && item(ui, "palette.open_as_bar", "", true) {
                 app.open_palette_bar(crate::settings::DOCUMENT_PALETTE);
             }
-        }
-        Some(k) => {
-            if item(ui, "palette.close_bar", "", true) {
-                crate::ui::palette_bars::close_bar(app, k);
+        },
+        "palette.close_bar" => {
+            if let Some(k) = bar {
+                if item(ui, "palette.close_bar", "", true) {
+                    crate::ui::palette_bars::close_bar(app, k);
+                }
+            }
+        },
+        "palette.rename" => {
+            sep(ui);
+            if item(ui, "palette.rename", "", true) {
+                crate::ui::palette_bars::start_rename(app, Row::Document);
+            }
+        },
+        "palette.reset_name" => {
+            let renamed = app.settings.palette_names.contains_key(crate::settings::DOCUMENT_PALETTE);
+            if item(ui, "palette.reset_name", "", renamed) {
+                app.rename_palette(crate::settings::DOCUMENT_PALETTE, "");
             }
         }
-    }
-    sep(ui);
-    if item(ui, "palette.rename", "", true) {
-        crate::ui::palette_bars::start_rename(app, Row::Document);
-    }
-    let renamed = app
-        .settings
-        .palette_names
-        .contains_key(crate::settings::DOCUMENT_PALETTE);
-    if item(ui, "palette.reset_name", "", renamed) {
-        app.rename_palette(crate::settings::DOCUMENT_PALETTE, "");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_menu_document_manager_root_matches_editor_and_can_move_open() {
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let scene = "palette_document_manager";
+        let defaults = crate::ui::context_menu_branches::siblings(scene, &[]);
+        assert!(defaults.contains(&"palette.open_as_bar"));
+        app.settings.context_menus.set_order(
+            scene,
+            "",
+            &[
+                "palette.reset_name",
+                "palette.rename",
+                "palette.open_as_bar",
+            ],
+        );
+        crate::ui::menus::ROWS.with(|rows| rows.borrow_mut().clear());
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let _scope = crate::ui::context_menus::Scope::new(&app.settings.context_menus, scene);
+            document_menu(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let rows = crate::ui::menus::ROWS.with(|rows| {
+            rows.borrow()
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            rows,
+            [
+                "palette.reset_name",
+                "palette.rename",
+                "palette.open_as_bar"
+            ]
+        );
+    }
 
     #[test]
     fn the_slider_steps_as_ctrl_wheel_and_takes_the_named_sizes() {
@@ -1273,6 +1389,35 @@ mod tests {
         );
         click(&ctx, &mut app, main_button, &clock);
         assert_eq!(app.visible_palettes, vec![0]);
+    }
+
+    /// #4827: with the default palette's bar closed, its palette is not
+    /// on screen: it is not ticked, a tick shows its bar again (it gave
+    /// the bar to the palette of the next bar, which then showed twice
+    /// over), and Open as Palette Bar opens it.
+    #[test]
+    fn the_default_palette_with_its_bar_closed_shows_again() {
+        let mut app = App::headless();
+        let cmyk = app.visible_palettes[0];
+        assert_eq!(app.palettes[cmyk].key, "palette.default_cmyk");
+        let rgb = app
+            .palettes
+            .iter()
+            .position(|p| p.key == "palette.default_rgb")
+            .expect("rgb");
+        app.toggle_palette(rgb);
+        assert_eq!(app.visible_palettes, vec![cmyk, rgb]);
+        app.settings.palette.show_palette = false;
+        assert!(!app.palette_on_screen(cmyk));
+        assert!(app.palette_on_screen(rgb));
+        app.toggle_palette(cmyk);
+        assert!(app.settings.palette.show_palette, "its bar opens again");
+        assert_eq!(app.visible_palettes, vec![cmyk, rgb], "RGB keeps its own bar");
+        app.settings.palette.show_palette = false;
+        let id = crate::settings::palette_id(&app.palettes[cmyk]);
+        app.open_palette_bar(&id);
+        assert!(app.settings.palette.show_palette);
+        assert_eq!(app.visible_palettes, vec![cmyk, rgb]);
     }
 
     #[test]

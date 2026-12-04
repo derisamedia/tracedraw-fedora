@@ -267,7 +267,7 @@ Creatable with `New`.
   its `StaticID`, so a macro tells it from the rings.
 - **`Outline.ConvertToObject`:** a filled curve of the outline's shape
   and colour right above the object, which loses its outline (the same
-  geometry as Object > Convert Outline to Object).
+  geometry as Object > Convert > Convert Outline to Object).
 - **`CopyToLayer(Layer)`** on a shape, range or selection: copies on that
   layer, in the same place on the page.
 
@@ -354,6 +354,7 @@ other libraries):
 | Text, Story, Words, Range, Size, Bold, Italic, Font, LineSpacing, Overflow, IsArtisticText | 100, 12, 3, 5, 9, 9, 9, 3, 8, 4, 3 | W (`LanguageID`: E) |
 | Bitmap, ResolutionX, ResolutionY, Mode, ConvertTo, Resample, ExternallyLinked, Resolution | 51, 12, 12, 7, 14, 5, 3, 4 | W |
 | ConvertToBitmapEx, ConvertToCurves | 6, 4 | W |
+| Bitmap.Trace, TraceSettings (Smoothing, CornerSmoothness, DetailLevelPercent, ColorMode, ColorCount, RemoveBackground, MergeAdjacentObjects, RemoveOverlap, GroupObjectsByColor, DeleteOriginalObject), Finish | issue #4537 | W: Finish traces the bitmap with the preset `cdrTrace*` names and the values set, as Image > Trace places it |
 | ClipFrame, ClipFrameParent | 44, 8 | W |
 | EnterEditMode, LeaveEditMode | 3, 3 | N |
 | Effects, DropShadow, Separate, Clear | 14, 6, 7, 14 | W (a separated shadow loses its blur) |
@@ -393,6 +394,79 @@ The remaining rarer members follow the same rules:
 - Raise a named error: `GetUserClick`, `GetUserArea`, `DesktopLayer`,
   `UserAssignEx`, `PasteSpecial`, `StartShape`, `Fill.Pattern`,
   `GetPixelColor`, `Quit`, `VBE`.
+
+Two more published macro projects (#4315: a booklet set-up and a
+batch maker of ID cards from a list) were checked the same way, without
+running them. What they call now works too:
+
+- `AlignRangeToPageCenter`, `AlignRangeToPage`, `AlignRangeToShape`,
+  `AlignRangeToPoint`: the same as the `AlignTo...` members, which
+  already move a range as a whole.
+- `SetPositionEx(ReferencePoint, x, y)` and `BoundingBox` (a rectangle
+  with `x`, `y`, `Width`, `Height`, `Left`, `Right`, `Top`, `Bottom`,
+  `CenterX`, `CenterY`); `CreateRect`, `Layer.CreateRectangleRect`.
+- `ShapeRange.OrderReverse`, `Page.SelectShapesFromRectangle` and
+  `Layer.SelectShapesFromRectangle` (inside, or touching with `Touch`).
+- `Page.TextFind(Text, CaseSensitive)` selects the first text object that
+  holds the words (false when none does); `Page.TextReplace(Old, New,
+  CaseSensitive, WholeWord)` replaces them in every text object of the
+  page.
+- `Page.GuidesLayer` and `Document.GuidesLayer` (the master page's,
+  shown on every page): `CreateGuide`, `CreateGuideAngle`, and `Shapes`
+  or `SelectableShapes.All` with `Count`, `Item` and `Delete`. The
+  guidelines are still not a layer in `Layers` (`IsGuidesLayer` stays
+  false there).
+- `StructExportOptions` (`CreateStructExportOptions`): `Export` and
+  `ExportEx` take its `SizeX`, `SizeY` (a width in pixels wins) and
+  `ResolutionX`.
+- `SourceFileVersion` (the object model's version) and `ClearUndoList`
+  (no effect).
+- `ScriptTools.GetFileBox(Filter, Title, Type, File, , Folder)` opens the
+  system's file box (Type 1 saves) with the "Name (*.csv)|*.csv" filters
+  and gives the path, "" for Cancel; `ScriptTools.GetFolder(Folder,
+  Title)` picks a folder. The suite's other name for `ScriptTools` is an
+  alias (below).
+
+From the booklet imposition and badge macros of #4512:
+
+- `GlobalUserData(Name, Index)` reads and sets values a macro keeps
+  between runs (kept with the app's other macro settings), with
+  `Exists`, `Delete` and `Set`.
+- `GetVolumeInformation` (declared from kernel32) writes a stable serial
+  number, made from the computer's and user's names, into its fourth
+  argument, so licence checks that show or compare it go on.
+- `List() = Split(...)` sets the whole array.
+- `Document.MasterPage`: `SetSize` resizes every page, `ActiveLayer`,
+  `CreateLayer` (a master layer, on every page), `Shapes` and
+  `Layers("name")`; `Layers.Item` also finds master layers and retries
+  without case.
+- `Page.Next`, `Page.Previous` (Nothing at the ends) and `Page.Autofit`
+  (the page takes the size of its drawing, which moves to the corner).
+- Drawing, importing or pasting on another page's layer makes that page
+  the active page, as `ActivePage` and `ActiveSelectionRange` then show.
+- `ShapeRange.Group` of one object gives a group of one;
+  `ShapeRange.All`; `Layer.FindShape` and `Layer.FindShapes`.
+- `ObjectData("Name")` is the object's name.
+- Queries take `@com.Layer.Name`, `@com.Layer.Master`,
+  `@com.Layer.IsSpecialLayer`, the clip frame's `IsNull` (by its own
+  name or the suite's alias; the `com.` prefix is optional) and a bare `!@prop`; a recursive find does not
+  look inside a clip frame's own frame.
+- `Document.Duplicate` opens a copy in a new tab and goes on there;
+  `Document.Name = "..."` sets the tab's title (neither marks the drawing
+  changed).
+- `StructSaveAsOptions` and `StructImportOptions` with their
+  `CreateStruct...` functions; `ImportEx` raises "File not found" at once
+  when the file is missing.
+- `WshShell.SpecialFolders()` with no argument gives the (empty)
+  collection.
+- File paths written with backslashes work on Linux and macOS when no
+  file of that exact name exists.
+- `Unload` asks the form's `UserForm_QueryClose` first (CloseMode 1),
+  and a handler that sets Cancel keeps the form loaded.
+
+Left to keeping going: `FitToFrame`, `ConvertToParagraph`,
+`ConvertToArtistic`, `PrintSettings`, `PrintOut`, the export filter's
+profile flags, and the Windows functions a licence check calls.
 
 ### Other names for members
 
@@ -510,6 +584,7 @@ model is documented with scripting.
 | `__host_setting(op, app, section, key, value)` | GetSetting, SaveSetting, DeleteSetting, GetAllSettings; without it settings last for the run |
 | `__host_open(url)` | ShellExecute of a web or mail address; true when it was opened (without it, ShellExecute returns 2) |
 | `__host_download(url, path)` | URLDownloadToFile (into `path`) and URLDownloadToCacheFile (`path` empty): the file written, or "" (without it, they fail) |
+| `__host_fs(op, a, b, c)` | the file system for the file statements, file functions and FileSystemObject: `read`, `write` (`c` "1" appends), `exists` ("f", "d" or ""), `size`, `mtime`, `attr`, `list` (JSON of `{n, d, s}`), `kill` (wildcards; how many went), `mkdir`, `rmdir` (`b` "1": with its contents), `copy` (`c` "1" overwrites), `move`, `cwd`, `env`, `special`; a failure is "\u0001" and the VBA error number (without it, files are not available, error 445) |
 
 ### Supported
 
@@ -543,6 +618,55 @@ IIf, Choose, Switch, GetSetting, SaveSetting, DeleteSetting,
 GetAllSettings, Collection, `CreateObject("Scripting.Dictionary")`
 and the vb constants.
 
+Files (#4315), through `__host_fs`, with paths relative to `CurDir`
+(the user's documents folder until `ChDir`):
+
+- Statements: `Open path For Input | Output | Append | Binary | Random
+  As #n` (Access, Lock and Len are accepted), `Close` (some or all),
+  `Print #` (as `Debug.Print`, numbers with their sign space and a space
+  after), `Write #` (comma separated, text in quotes, `#TRUE#`, dates as
+  `#yyyy-mm-dd#`), `Input #` (fields back as text, numbers or those
+  values), `Line Input #`, `Kill` (wildcards), `MkDir`, `RmDir`,
+  `ChDir`, `FileCopy`, `Name ... As`; `SetAttr` does nothing.
+- Functions: `FreeFile`, `EOF`, `LOF`, `Loc`, `Input(n, #f)`,
+  `FileLen`, `FileDateTime`, `GetAttr` (16 folder, 32 file, plus 1 read
+  only), `CurDir`, `Environ(name)`, and `Dir(path, attributes)` with `*`
+  and `?`, folders with `vbDirectory`, and `Dir()` for the next match.
+- Text is read as UTF-8 when it is (or UTF-16 with its byte order
+  mark), else in the Windows Western code page, and written in that code
+  page when every character fits, else as UTF-8.
+- `CreateObject("Scripting.FileSystemObject")` (and `New
+  FileSystemObject`): `FileExists`, `FolderExists`, `GetFile`,
+  `GetFolder` (`Files`, `SubFolders`, `Name`, `Path`, `Size`,
+  `DateLastModified`, `ParentFolder`, `Copy`, `Move`, `Delete`),
+  `OpenTextFile` (1 read, 2 write, 8 append; `ReadLine`, `ReadAll`,
+  `Read`, `AtEndOfStream`, `Write`, `WriteLine`, `WriteBlankLines`,
+  `Close`), `CreateTextFile`, `CreateFolder`, `CopyFile`, `CopyFolder`,
+  `MoveFile`, `MoveFolder`, `DeleteFile`, `DeleteFolder`, `BuildPath`,
+  `GetFileName`, `GetBaseName`, `GetExtensionName`,
+  `GetParentFolderName`, `GetAbsolutePathName`, `GetTempName`,
+  `GetSpecialFolder` (2: the temporary folder).
+- `CreateObject("WScript.Shell")`: `SpecialFolders("Desktop")` and the
+  other folders, `ExpandEnvironmentStrings`, `Popup` (a message box),
+  `CurrentDirectory`; `Run` and `Exec` are not available.
+  `CreateObject("WScript.Network")`: `UserName`, `ComputerName`,
+  `UserDomain`.
+
+### Keeping going
+
+`Options::keep_going` (the Macro Manager's "Keep going past what
+TraceDraw can't do", on unless turned off) compiles every statement so
+that when it stops on something TraceDraw cannot do (error 445 "Not
+supported", 438 a member the object lacks, 429 an object of another
+program, 453 a Windows function, or a member the object model names as
+not available), and no error handler of the procedure takes the error,
+the statement is skipped and the macro goes on. "Object required"
+errors (91, 424) that come after such a skip are skipped too, as they
+follow from it. Any other error stops the macro as before. The skipped
+steps are kept in `__v.skipped` (number, description, module,
+procedure, line and how many times), and when the macro ends the app
+lists them; a click on one opens the Macro Editor at its line.
+
 ### Not supported
 
 These compile and fail at run time with error 445
@@ -561,10 +685,10 @@ These compile and fail at run time with error 445
   whose path goes back into the buffer the macro passed, and they
   return 0; when nothing comes they return INET_E_DOWNLOAD_FAILURE
   (-2146697200), without an error (#2165).
-- File statements: Open, Close, Print #, Write #, Input #, Line Input,
-  Get, Put, Kill, Name, MkDir, RmDir, ChDir, FileCopy, Dir.
-- COM objects other than `Scripting.Dictionary` (FileSystemObject,
-  Excel, Word, Shell...).
+- Binary file statements: Get, Put, Seek, Lock, Unlock, Width, and
+  LSet and RSet.
+- COM objects other than `Scripting.Dictionary`, `FileSystemObject`,
+  `WScript.Shell` and `WScript.Network` (Excel, Word, Shell.Application...).
 - GoSub/Return, On x GoTo/GoSub, AddressOf, Implements.
 - RaiseEvent does nothing; WithEvents is ignored; Class_Terminate is
   not called.
@@ -581,8 +705,16 @@ These compile and fail at run time with error 445
   selected shape is visited once (test `walks_the_selection...`).
 - Given `On Error GoTo H` and a handler that fixes the divisor and calls
   `Resume`, then the failed statement runs again and succeeds.
-- Given `Open "x" For Output As #1`, then the run stops with error 445
-  naming the Open statement.
+- Given a host without files, when `Open "x" For Output As #1` runs,
+  then the run stops with error 445 "Not supported in TraceDraw: files".
+- Given lines written with `Print #` and `Write #`, when they are read
+  with `Line Input #` and `Input #`, then the same text and values come
+  back (tests `files.rs`, also `Dir` through a folder, `FileCopy`,
+  `Name`, `Kill` and the FileSystemObject).
+- Given keep going, when a macro calls a member the object lacks, makes
+  an Excel object and uses it, then it goes on to the end and those
+  three steps are listed; a division by zero still stops it, and an
+  `On Error GoTo` handler still takes the error.
 - Given `Tool.Place(label:="L", y:=2, x:=1)` with `__params`, then the
   host receives `(1, 2, "L")`.
 
@@ -963,6 +1095,14 @@ JavaScript tabs, Compatibility and Fix.
 
 ### Checks (tests in `macros.rs` and `ui/macros_ui.rs`)
 
+- Given a macro that keeps a count in `GlobalUserData`, reads the volume
+  serial, splits into `parts()`, resizes the master page, walks pages,
+  draws on page 2, names through ObjectData, groups one object, queries,
+  fits the page, imports a missing file, then duplicates and renames the
+  document, then each step prints what VBA would and a second tab named
+  "Badges" opens (#4512).
+- `Unload` of a loaded form fires QueryClose with CloseMode 1; Cancel
+  keeps it, the next Unload goes through (#4512).
 - Given a macro that asks with MsgBox (vbYesNo + vbQuestion, title
   "Ask") and InputBox, when the test answers Yes and "Frame", then the
   box shows style 36 and the default text, the rectangle it draws is

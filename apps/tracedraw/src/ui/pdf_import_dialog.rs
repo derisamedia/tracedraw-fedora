@@ -5,6 +5,7 @@
 //! opened that way, the pages can be chosen and set to a page size
 //! (#2570).
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::ui::dialogs::{ok_cancel, window};
@@ -391,13 +392,13 @@ fn open_picture_choices(app: &App, ui: &mut egui::Ui, st: &mut PdfTextState) {
             .height(320.0)
             .show_ui(ui, |ui| {
                 if ui
-                    .selectable_label(st.page_size.is_none(), tr("pdf_import.size_as_file"))
+                    .iselectable(st.page_size.is_none(), "pdf_import.size_as_file")
                     .clicked()
                 {
                     st.page_size = None;
                 }
                 if ui
-                    .selectable_label(ticked.as_deref() == Some(""), tr("newdoc.preset_custom"))
+                    .iselectable(ticked.as_deref() == Some(""), "newdoc.preset_custom")
                     .clicked()
                 {
                     let s = st
@@ -458,6 +459,28 @@ fn open_picture_choices(app: &App, ui: &mut egui::Ui, st: &mut PdfTextState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4954: several PDFs picked together in File > Open each open, one
+    /// after the other: the next one waits until the question the one
+    /// before asked is answered, instead of taking its place.
+    #[test]
+    fn several_pdfs_picked_together_are_asked_in_turn() {
+        let mut app = App::headless();
+        app.settings.formats.pdf_ask_text = true;
+        let (a, b) = (std::path::PathBuf::from("a.pdf"), std::path::PathBuf::from("b.pdf"));
+        app.open_paths_in_turn(vec![a.clone(), b.clone()]);
+        let asked = |app: &App| match &app.dialog {
+            crate::ui::dialogs::Dialog::PdfText(st) => Some(st.path.clone()),
+            _ => None,
+        };
+        assert_eq!(asked(&app), Some(a));
+        assert_eq!(app.open_queue.len(), 1, "the second waits");
+        assert!(!app.open_next_queued(), "not while the question is open");
+        app.dialog = crate::ui::dialogs::Dialog::None;
+        assert!(app.open_next_queued());
+        assert_eq!(asked(&app), Some(b));
+        assert!(app.open_queue.is_empty());
+    }
 
     /// Opening a PDF asks how to read its text once; the answer is kept,
     /// and Do not ask again stops the question.

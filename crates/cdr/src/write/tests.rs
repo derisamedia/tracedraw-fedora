@@ -4,6 +4,8 @@ use tracedraw_core::{
     geometry::Size,
 };
 
+mod page_range_tests;
+
 fn doc_with(shapes: Vec<Shape>) -> Document {
     let mut doc = Document::new("w", Size::new(200.0, 100.0));
     doc.pages[0].layers[0].name = "Ink".into();
@@ -109,8 +111,13 @@ fn shapes_round_trip(doc: &Document, v: u16) {
         if let ShapeKind::Rect { radius, .. } = shapes[0].kind {
             assert!((radius - 2.0).abs() < 0.01, "{v}");
         }
+    } else if v >= 21 {
+        // A rectangle with its corners (#1238).
+        assert!(matches!(shapes[0].kind, ShapeKind::Rect { .. }), "{v}");
+        let page = shapes[0].page_corners().expect("corners");
+        assert!(page.radii.iter().all(|r| (r - 2.0).abs() < 0.01), "{v}: {page:?}");
     } else {
-        // Later rectangles are written as the curve they draw.
+        // Versions 15 to 20 write rectangles as the curve they draw.
         assert!(
             matches!(shapes[0].kind, ShapeKind::Path { closed: true, .. }),
             "{v}"
@@ -697,8 +704,21 @@ fn corners_one_radius_cannot_hold_are_written_as_curves_and_stretched_fixed_ones
                 "{v} {i}"
             );
         }
-        assert!(matches!(read[0].kind, ShapeKind::Path { closed: true, .. }));
-        assert!(matches!(read[1].kind, ShapeKind::Path { closed: true, .. }));
+        if v >= 21 {
+            // Scalloped corners and corners of their own sizes stay a
+            // rectangle's (#1238).
+            assert!(
+                matches!(&read[0].kind, ShapeKind::Rect { corners: Some(c), .. } if c.kind == CornerKind::Scallop),
+                "{v}: {:?}",
+                read[0].kind
+            );
+            let page = read[1].page_corners().expect("corners");
+            assert!((page.radii[Corners::TOP_LEFT] - 8.0).abs() < 0.01, "{v}: {page:?}");
+            assert!((page.radii[Corners::BOTTOM_RIGHT] - 2.0).abs() < 0.01, "{v}: {page:?}");
+        } else {
+            assert!(matches!(read[0].kind, ShapeKind::Path { closed: true, .. }));
+            assert!(matches!(read[1].kind, ShapeKind::Path { closed: true, .. }));
+        }
         if v < 15 {
             // A fixed radius on a stretched rectangle: the stretch goes into
             // the size, the corners stay 3 mm circles.
@@ -721,6 +741,11 @@ fn corners_one_radius_cannot_hold_are_written_as_curves_and_stretched_fixed_ones
             assert!(page.radii.iter().all(|r| (r - 3.0).abs() < 0.01), "{v}");
         } else {
             assert!(matches!(read[2].kind, ShapeKind::Path { closed: true, .. }));
+            if v >= 21 {
+                // Fixed corners on an evenly scaled rectangle: 3 mm on the page.
+                let page = read[3].page_corners().expect("corners");
+                assert!(page.radii.iter().all(|r| (r - 3.0).abs() < 0.01), "{v}: {page:?}");
+            }
         }
     }
 }
@@ -4109,12 +4134,12 @@ fn before_16_text_frames_take_their_objects_numbers_and_curves_end_padded() {
         vec![TextSpan::new("B", "Arial", 12.0)],
         TextAlign::Left,
     );
+    // A curve of its own (a rectangle of version 21 is a rectangle).
     let mut c = Shape::new(
         ids.shape(),
-        ShapeKind::Rect {
-            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
-            radius: 0.0,
-            corners: None,
+        ShapeKind::Path {
+            path: tracedraw_core::geometry::rect_path(Rect::new(0.0, 0.0, 10.0, 10.0), 0.0),
+            closed: true,
         },
     );
     c.fill = Fill::Solid(Color::BLACK);
@@ -5733,6 +5758,39 @@ fn character_outlines_round_trip() {
         }
         assert_eq!(outline_at(&read[1], 0), None, "{v}: the plain run");
     }
+}
+
+/// A character outline centred, inside or outside the letters keeps its
+/// place through a version 16+ save (#4356: every place was written as
+/// centred, and read as centred); the style string's `justification`
+/// is 0, 1 or 2, and a code not known reads centred.
+#[test]
+fn character_outline_places_round_trip() {
+    use tracedraw_core::{OutlinePosition, Stroke};
+    for place in OutlinePosition::ALL {
+        let mut doc = doc_with(Vec::new());
+        let mut ids = doc.ids().clone();
+        let mut rim = Stroke::new(Color::rgb8(255, 0, 0), 1.2);
+        rim.position = place;
+        let mut span = TextSpan::new("Outlined", "Arial", 40.0);
+        span.outline = Some(rim.clone());
+        doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, vec![span], TextAlign::Left)];
+        doc.set_ids(ids);
+        let code = crate::text::outline_position_code(place);
+        let json = character_outline_json(Ver(24), Some(&rim));
+        assert!(json.contains(&format!(r#""justification":"{code}""#)), "{json}");
+        for v in versions().into_iter().filter(|v| *v >= 16) {
+            let (back, _) =
+                crate::open_bytes(&document_to_cdr_version(&doc, v), "back").expect("reads back");
+            let ShapeKind::Text { spans, .. } = &back.pages[0].layers[0].shapes[0].kind else {
+                panic!("{v}: a text");
+            };
+            let got = spans[0].outline.as_ref().expect("the outline");
+            assert_eq!(got.position, place, "{v}");
+        }
+    }
+    assert_eq!(crate::text::outline_position(Some(7.0)), OutlinePosition::Center);
+    assert_eq!(crate::text::outline_position(None), OutlinePosition::Center);
 }
 
 /// A text of two colours in one line (two runs, each with a colour of
@@ -10174,6 +10232,63 @@ fn object_data_and_clone_links_open_again() {
     assert!(all.iter().all(|(_, s)| s.data.is_empty()));
 }
 
+/// The identities another object's data names come back (#4275: a live
+/// fit names its path, objects and copies by them), saved twice; an
+/// object nothing names keeps no saved identity.
+#[test]
+fn identities_named_by_object_data_open_again() {
+    use tracedraw_core::document::Uid;
+    let rect = |id: u64, x: f64, uid: u128| {
+        let mut s = Shape::new(
+            tracedraw_core::ShapeId(id),
+            ShapeKind::Rect {
+                rect: Rect::new(x, 10.0, x + 20.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        s.fill = Fill::Solid(Color::rgb8(200, 30, 30));
+        s.uid = Some(Uid(uid));
+        s
+    };
+    let (a, b, free) = (0xa1u128 << 64 | 7, 0xb2u128 << 64 | 9, 0xc3u128 << 64 | 1);
+    let mut guide = rect(201, 10.0, 0xd4u128 << 64 | 3);
+    guide.data = vec![(
+        "fit_path.live".into(),
+        format!("{{\"objects\":[\"{:032x}\"],\"copies\":[\"{:032x}\"]}}", a, b),
+    )];
+    let inner = rect(203, 90.0, b);
+    let group = Shape::new(
+        tracedraw_core::ShapeId(204),
+        ShapeKind::Group {
+            children: vec![inner],
+        },
+    );
+    let mut doc = doc_with(vec![guide, rect(202, 50.0, a), group, rect(205, 130.0, free)]);
+    doc.ids_mut().shape();
+    for v in [14u16, 17, 27] {
+        let mut d = doc.clone();
+        for _ in 0..2 {
+            let bytes = document_to_cdr_version(&d, v);
+            d = crate::open_bytes(&bytes, "back").expect("reads back").0;
+        }
+        let mut all = Vec::new();
+        shapes_on_page(&d.pages[0].layers[0].shapes, Affine::IDENTITY, &mut all);
+        let uid_at = |x: f64| {
+            all.iter()
+                .map(|(_, s)| s)
+                .find(|s| {
+                    (s.bounds().x0 - x).abs() < 0.5 && !matches!(s.kind, ShapeKind::Group { .. })
+                })
+                .unwrap_or_else(|| panic!("v{v}: object at {x}"))
+                .uid
+        };
+        assert_eq!(uid_at(50.0), Some(Uid(a)), "v{v}");
+        assert_eq!(uid_at(90.0), Some(Uid(b)), "v{v}");
+        assert_ne!(uid_at(130.0), Some(Uid(free)), "v{v}");
+    }
+}
+
 /// A rectangle with `fill` saved and opened again, alone on the page.
 fn kept_rect(fill: Fill) -> Document {
     let mut doc = effect_rect(Vec::new());
@@ -10504,6 +10619,7 @@ fn palette_inks_and_styles_open_again() {
         id: 3,
         parts: StyleParts::default(),
         opacity: 1.0,
+        text: None,
     }];
     doc.pages[0].layers[0].shapes[0].style = Some(3);
     for v in [14u16, 16, 27] {
@@ -10673,5 +10789,81 @@ fn a_clipped_object_s_graded_transparency_opens_as_saved() {
             _ => None,
         });
         assert_eq!(kept, Some(handles), "{v}");
+    }
+}
+
+/// A spot ink, which these files get as its process tint, and the
+/// registration colour, which they get as 100% of each process ink, come
+/// back as themselves in TraceDraw from version 14 (the package's own
+/// member keeps the object); other programs see the process colours.
+#[test]
+fn spot_and_registration_colours_open_again_as_saved() {
+    let spot = Color::Spot {
+        ink: 1,
+        tint: 0.6,
+        c: 0.0,
+        m: 0.8,
+        y: 1.0,
+        k: 0.0,
+    };
+    let mut doc = kept_rect(Fill::Solid(spot));
+    doc.pages[0].layers[0].shapes[0].stroke = Some(Stroke::new(Color::Registration, 0.5));
+    for v in versions() {
+        let bytes = document_to_cdr_version(&doc, v);
+        let shown = open_as_drawn(&bytes);
+        let s = &shown.pages[0].layers[0].shapes[0];
+        assert!(
+            matches!(s.fill, Fill::Solid(Color::Cmyk { .. })),
+            "{v}: {:?}",
+            s.fill
+        );
+        if v < 14 {
+            continue;
+        }
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        assert_eq!(s.fill, Fill::Solid(spot), "{v}");
+        assert_eq!(
+            s.stroke.as_ref().map(|st| st.color),
+            Some(Color::Registration),
+            "{v}"
+        );
+    }
+}
+
+/// #5076: a PDF's filled path whose last line comes back to its start
+/// without a close (the fill closes it in a PDF) was written open, and
+/// the program that opened the saved file drew it without its fill (the
+/// quarters of a colour ring and a white panel were missing). Such a
+/// subpath closes on its last node; one left open elsewhere stays open.
+#[test]
+fn a_subpath_back_at_its_start_is_written_closed() {
+    let mut p = BezPath::new();
+    p.move_to((0.0, 0.0));
+    p.line_to((10.0, 0.0));
+    p.curve_to((12.0, 4.0), (12.0, 6.0), (10.0, 10.0));
+    p.line_to((0.0, 0.0));
+    p.move_to((20.0, 0.0));
+    p.line_to((30.0, 0.0));
+    p.line_to((30.0, 10.0));
+    let coords = curve_coords(&p).expect("coords");
+    let n = u32::from_le_bytes([coords[0], coords[1], coords[2], coords[3]]) as usize;
+    let types: Vec<u8> = coords[4 + 8 * n..].iter().map(|t| t & !0x30).collect();
+    assert_eq!(types, [0x00, 0x40, 0xc0, 0xc0, 0x80, 0x48, 0x00, 0x40, 0x40]);
+    let mut ids = Document::new("w", Size::new(200.0, 100.0)).ids().clone();
+    let mut s = Shape::new(
+        ids.shape(),
+        ShapeKind::Path {
+            path: p,
+            closed: false,
+        },
+    );
+    s.fill = Fill::Solid(Color::cmyk_pct(100.0, 0.0, 0.0, 0.0));
+    s.transform = Affine::translate((50.0, 50.0));
+    let doc = doc_with(vec![s]);
+    for v in [15u16, 20, 27] {
+        let bytes = document_to_cdr_version(&doc, v);
+        let findings = crate::check::check_bytes(&bytes).expect("checks");
+        assert!(findings.is_empty(), "{v}: {findings:?}");
     }
 }

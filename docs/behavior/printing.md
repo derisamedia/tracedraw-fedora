@@ -28,7 +28,13 @@ destination picked meanwhile unless it names a printer the system does
 not have (#614).
 The printers come from CUPS (Linux and macOS): `lpstat -l -p -d` lists
 them with their state, description and location (`printers.rs`,
-`parse_lpstat`), and a print on one of them hands the PDF to `lp -d`
+`parse_lpstat`). Each query is limited to five seconds and 1 MiB of
+stdout; stderr is discarded instead of buffered, and an unfinished query
+is killed and reaped. If the verbose query fails or exceeds those
+bounds, the compact `lpstat -p -d` query is tried with the same bounds.
+That fallback retains names, states and the default, but has no
+description or location. Failed or partial output is not offered as a
+printer list. A print on a printer hands the PDF to `lp -d`
 with the number of copies and their collation (`lp_args`) and the
 drawing's name as the job title; the status bar says "Sent to printer
 name", or what `lp` complained about. The dialog starts on the printer
@@ -156,7 +162,7 @@ has one.
 - Color: Composite, with Grayscale under it, or Separations (one grey
   page per ink and sheet: C, M, Y, K, then the spot inks; black = full
   ink). Grayscale (#1657) prints every colour of the sheets as its grey,
-  its luminance `0.299 R + 0.587 G + 0.114 B` as Bitmaps > Mode >
+  its luminance `0.299 R + 0.587 G + 0.114 B` as Bitmaps > Color Mode >
   Grayscale gives it: fills, outlines, text, gradients, meshes, patterns,
   live effects, shadows, lens colours and the marks (registration colour
   stays), and every picture as its grey pixels (a CMYK picture's own
@@ -213,7 +219,7 @@ has one.
   its ink channels (a CMYK image of a `.cdr` file) prints each ink as it
   holds it, so cyan ink alone prints on the cyan plate alone and black
   ink alone on the black plate; any other picture (RGB, greyscale, or
-  made CMYK by Convert Colors or Image > Mode, whose pixels changed) has
+  made CMYK by Convert Colors or Image > Color Mode, whose pixels changed) has
   its pixels converted to CMYK with the drawing's colour management, the
   conversion vector colours take: RGB red prints magenta and yellow, a
   grey picture black ink alone (while neutral greys go to black). A spot
@@ -275,6 +281,11 @@ File > Print Preview, or Print Preview in the Print dialog (which hands
 over its settings), fills the window with the sheets exactly as Print
 sends them: the imposition, the marks, Mirror and Invert, built by the
 same function (`export::print_sheets`).
+
+- Print sends the job and leaves the preview open, so pages or sheets
+  can be sent one at a time (to collate by hand); Print and Close,
+  beside it, sends the job and closes the preview (#4072). Print This
+  Sheet leaves it open too.
 
 - The printer's unprintable edge (#1924): with a printer chosen (not a
   file), the strip along each side of the sheet that the printer cannot
@@ -359,7 +370,12 @@ same function (`export::print_sheets`).
   Prepress: Print separations, Bleed with its limit (the Print dialog's
   Bleed limit, the same setting: 0 to 50 mm, greyed while Bleed is off,
   #1653, `print_preview::tests::the_bleed_limit_is_set_beside_bleed`)
-  beside Crop marks, Registration
+  beside Crop marks; when Bleed is off and objects on the pages run past
+  their page's edges (a background made larger than the page), a button
+  Print bleed (n mm) turns Bleed on by that much, up to 50 mm, so the
+  print keeps what runs past the page and the crop marks stay at the page
+  edges outside it (#4071, `export::tests::the_overhang_is_how_far_objects_run_past_their_page`);
+  Registration
   marks beside Color bars, Densitometer scale beside Page information,
   Mirror beside Invert, Grayscale beside Reverse order (#1657, #1394),
   Transform and Artwork position; then the layout
@@ -491,6 +507,26 @@ same function (`export::print_sheets`).
     51 and 76 on the first sheet, 25, 50, 75 and 100 on the last; 10
     pages 4 up: 1 4 7 10, 2 5 8 and 3 6 9 over three sheets, the last
     cell of the last two empty.
+- Repeat the pages to fill the sheet (several pages per sheet, #4806,
+  `imposition::Options::repeat_sequence`,
+  `imposition::tests::a_page_sequence_repeats_until_the_sheet_is_full`):
+  the places run on past the last page and take the pages again from the
+  first, in the chosen page order, until every place of every sheet is
+  taken (three labels 2 x 3: 1 2 3 1 2 3). The sheets stay as many as
+  the pages need (ceil(T / N)); each copy is a page of its own with its
+  own crop marks and gaps.
+- Pages per sheet (#4735, `imposition::grid_for_count`,
+  `imposition::most_that_fit`,
+  `imposition::tests::up_to_108_pages_go_on_a_sheet_in_the_grid_that_fits_best`):
+  the menu beside the grid offers 2, 4, 8, 16, 32, 64 and 108 up. Each
+  sets the columns and rows whose product is that count and that print
+  the pages largest on the chosen sheet, min(sheet width / grid width,
+  sheet height / grid height), the gap counted (108 A7 pages on A0:
+  12 x 9); on a sheet fitted to the pages, the squarest grid. Most that
+  fit sets the most pages that fit at their own size: floor((room +
+  gap) / (page + 2 bleed + gap)) each way, the room being the sheet less
+  its margins and the marks' margin, and turns on Keep page size (A8 on
+  A0: 16 x 16). The grid goes up to 32 x 32.
 - Layout presets (#1796): the Preset row at the top of the layout fields
   (Print dialog's Layout tab and Print Preview) lists the layouts saved
   under a name; choosing one sets the imposition, columns and rows, page

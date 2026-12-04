@@ -76,7 +76,11 @@ mod documents;
 mod drawing_scale;
 mod drop_files;
 mod draw_inside;
+mod outline_presets;
+mod canvas_fx;
 mod rotate_lines;
+mod grid_axis;
+mod grid_geom;
 mod grid_handles;
 mod drag_copies;
 mod drop_menu;
@@ -89,6 +93,7 @@ mod envelope_edit;
 mod envelope_shapes;
 mod export;
 mod export_assets;
+mod quick_export;
 mod extrude_tool;
 mod eyedropper;
 mod screen_sample;
@@ -104,17 +109,28 @@ mod shape_gen_cells;
 mod shape_gen_curves;
 mod shape_gen_fill;
 mod shape_gen_growth;
+mod shape_gen_knots;
+mod shape_gen_pack;
+mod shape_gen_rd;
 mod shape_gen_slice;
 mod shape_gen_tool;
 mod shape_gen_warp;
 mod fill_tool;
 mod pattern_fill_tool;
+mod sprayer_presets;
 mod fit_live;
 mod fit_path;
+mod palette_gen;
+mod path_pattern_app;
 mod focus;
+mod chart;
 mod formula;
+mod pins;
+mod symbol_copies;
+mod weave;
 #[cfg(any(target_arch = "wasm32", test))]
 mod font_folder;
+mod font_install;
 #[cfg(not(target_arch = "wasm32"))]
 mod frame_stats;
 #[cfg(not(target_arch = "wasm32"))]
@@ -142,10 +158,13 @@ mod hunspell;
 mod i18n;
 mod image_dpi;
 mod insert_object;
+mod embed_file;
 mod import_place;
 mod imposition;
 #[cfg(test)]
 mod input_method_tests;
+#[cfg(test)]
+mod small_requests_tests;
 #[cfg(test)]
 mod stress_tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -156,6 +175,7 @@ mod join_tool;
 mod kind_nodes;
 mod knife;
 mod lens;
+mod live_fill_pick;
 mod live_guides;
 #[cfg(test)]
 mod macos_package;
@@ -163,14 +183,25 @@ mod macro_convert;
 mod macro_forms;
 mod macros;
 mod mcp;
+mod external_panel;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp_link;
 mod media;
 mod mesh_tool;
 mod color_points;
 mod text_curve;
+mod text_height;
+mod blur_bar;
 mod trace_sketch;
 mod mixed;
+mod math_expr;
+mod math_shapes;
+#[cfg(test)]
+mod math_shapes_tests;
+mod mockup;
+mod mockup_photos;
+#[cfg(test)]
+mod mockup_gen_tests;
 #[cfg(test)]
 mod mockup_tests;
 mod multipage;
@@ -205,12 +236,15 @@ mod picture_plates;
 mod pixel_adjust;
 mod pixel_edit;
 mod pixel_edit_app;
+mod pixel_keep;
 mod pixel_light;
 mod pixel_liquify;
 mod pixel_ops;
 mod pixel_paint;
 mod pixel_spray;
+mod pixel_style;
 mod pixel_surface;
+mod pixel_text;
 mod pixel_view;
 mod pixel_warp;
 mod placeholder;
@@ -219,18 +253,27 @@ mod pmd_open;
 mod preflight;
 mod prefs;
 mod print_merge;
+#[cfg(all(unix, not(any(target_arch = "wasm32", target_os = "android"))))]
+mod printer_query;
 mod printers;
 mod qr;
+mod quick_commands;
 mod raster;
 mod recognize;
 mod recovery;
 mod resample;
 mod script_debug;
 mod script_filters;
+mod scale_known;
+mod table_shapes;
+mod clip_copy;
+mod effect_drag_preview;
 mod scripting;
 mod segment_delete;
 mod select_region;
+mod select_same;
 mod select_similar;
+mod slices;
 mod settings;
 mod shadow_tool;
 #[cfg(test)]
@@ -249,6 +292,8 @@ mod soft_keyboard;
 mod spell;
 #[cfg(windows)]
 mod spell_windows;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_splash;
 #[cfg(not(target_arch = "wasm32"))]
 mod splash;
 #[cfg(not(target_arch = "wasm32"))]
@@ -269,8 +314,16 @@ mod system_prefs;
 #[cfg(any(target_os = "macos", test))]
 mod system_quit;
 mod tab_ruler;
+mod spreadsheet_editor;
 mod spreadsheet_import;
 mod table;
+mod table_clipboard;
+mod table_external;
+mod table_graphics;
+mod master_pages;
+mod page_batch;
+mod table_parts;
+mod table_templates;
 mod table_tool;
 mod templates;
 mod text_editing;
@@ -306,8 +359,13 @@ mod trace_fonts;
 mod trace_job;
 mod trace_preview;
 mod trace_progress;
+mod trace_shapes;
+mod trace_smooth;
 mod trace_strokes;
 mod trace_text;
+mod curves_to_text;
+#[cfg(test)]
+mod tiny_text_strips_tests;
 mod tracecut;
 mod tracecut_cut;
 mod tracecut_make;
@@ -319,6 +377,7 @@ mod upscale;
 #[cfg(not(target_arch = "wasm32"))]
 mod upscale_net;
 mod variable_outline;
+mod symbol_brush;
 mod symbol_scatter;
 mod vector_mosaic;
 mod view;
@@ -422,6 +481,23 @@ fn roomy_thread_stacks() {
     }
 }
 
+/// Windows answers a look at an empty card reader or disc drive with a
+/// "no disk" box of its own that can sit behind the window and leave
+/// TraceDraw waiting on it (#4706); the look just fails instead.
+#[cfg(windows)]
+fn quiet_drive_errors() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX,
+    };
+    // SAFETY: SetErrorMode only sets this process's error mode flags.
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    }
+}
+
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+fn quiet_drive_errors() {}
+
 /// The desktop program: the window, with the command line's files and
 /// options (see `docs/behavior/about-and-startup.md`).
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -444,6 +520,7 @@ pub fn run() -> eframe::Result<()> {
     // The log in a file too and panics reported: the Windows build has no
     // console to show them (#570).
     startup_log::init();
+    quiet_drive_errors();
     updates::clean_leftovers();
     tracedraw_text::install();
     tracedraw_io::emf::install();
@@ -549,6 +626,7 @@ pub fn run() -> eframe::Result<()> {
         log::info!("opening the window through X11 for the desktop's title bar");
     }
     let splash = settings.show_splash && !plain;
+    let splash_seconds = f64::from(settings.splash_seconds);
     let viewport = if splash {
         // The splash has no frame, so it cannot be dragged larger; it is
         // still created resizable: some window managers (Xfwm4) keep a
@@ -561,6 +639,8 @@ pub fn run() -> eframe::Result<()> {
             .with_title("TraceDraw")
             .with_app_id(splash::APP_ID)
             .with_icon(splash::window_icon())
+            // In front of the windows already open (#4584).
+            .with_window_level(egui::WindowLevel::AlwaysOnTop)
     } else {
         splash::main_window_builder(&settings, plain)
     };
@@ -578,6 +658,17 @@ pub fn run() -> eframe::Result<()> {
         .is_none()
         .then_some(last_failed)
         .flatten();
+    // The splash drawn by the system, at once and without the graphics
+    // card, while the renderer is set up (#4321): the other splash is
+    // drawn by that renderer, so nothing showed while it was tried.
+    let retrying = native_splash::retrying(failed.is_some());
+    if native_splash::wanted(plain, settings.show_splash, retrying) {
+        native_splash::show(if retrying {
+            native_splash::Status::TryingAnother
+        } else {
+            native_splash::Status::SettingUp
+        });
+    }
     let mode = gpu::Mode::for_start(&args, &settings, failed);
     let first = gpu::Mode::first(&settings);
     let next = mode.next(first);
@@ -632,7 +723,7 @@ pub fn run() -> eframe::Result<()> {
                     let _ = w.set(cc.egui_ctx.clone());
                 }
                 let mut shell = if splash {
-                    Shell::with_splash(cc, open_path)
+                    Shell::with_splash(cc, open_path, splash_seconds)
                 } else {
                     Shell::new(cc, open_path)
                 };
@@ -665,7 +756,7 @@ pub fn run() -> eframe::Result<()> {
             log::warn!(
                 "the window opened with {mode:?} but its frames came back nearly black; trying {next:?}"
             );
-            if !gpu::restart_with(next, &args) {
+            if !gpu::restart_with(next, &args, true) {
                 let what = format!(
                     "the window opened with {mode:?} but what it drew came back nearly black, and TraceDraw could not start again with {next:?}"
                 );
@@ -675,7 +766,7 @@ pub fn run() -> eframe::Result<()> {
         } else if let Some(next) = gpu::take_restart_after_exit() {
             // Help > Benchmark: with or without the graphics card.
             log::info!("starting again with {next:?} for the benchmark");
-            if !gpu::restart_with(next, &args) {
+            if !gpu::restart_with(next, &args, false) {
                 log::error!("TraceDraw could not start again with {next:?}");
             }
         }
@@ -685,7 +776,7 @@ pub fn run() -> eframe::Result<()> {
     // new start (a window system cannot be set up twice in one).
     if let Some(next) = next {
         log::warn!("the window did not open with {mode:?} ({e}); trying {next:?}");
-        if gpu::restart_with(next, &args) {
+        if gpu::restart_with(next, &args, true) {
             return Ok(());
         }
     }
@@ -770,6 +861,12 @@ impl Shell {
         system_prefs::watch(&cc.egui_ctx);
         #[cfg(target_arch = "wasm32")]
         theme::install_fonts(&cc.egui_ctx);
+        // Old Type 1 fonts converted once and kept, not at every start
+        // (#4025).
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = settings::config_dir() {
+            tracedraw_text::type1::set_cache_dir(dir.join("font-cache"));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let wait = !tracedraw_text::fonts_loaded() && tracedraw_text::load_in_background();
         #[cfg(not(target_arch = "wasm32"))]
@@ -819,10 +916,16 @@ impl Shell {
 
     /// The splash screen first; the editor is built when it is done.
     #[cfg(not(target_arch = "wasm32"))]
-    fn with_splash(cc: &eframe::CreationContext<'_>, open: Option<std::path::PathBuf>) -> Self {
+    fn with_splash(
+        cc: &eframe::CreationContext<'_>,
+        open: Option<std::path::PathBuf>,
+        least_seconds: f64,
+    ) -> Self {
         Shell {
             app: None,
-            splash: Some(splash::Splash::start(&cc.egui_ctx, open.as_deref())),
+            splash: Some(
+                splash::Splash::start(&cc.egui_ctx, open.as_deref()).at_least(least_seconds),
+            ),
             open,
             handed_over: None,
             pacer: gpu::Pacer::new(cc),
@@ -882,6 +985,13 @@ impl Shell {
         }
         let frame = self.check_frames;
         self.check_frames += 1;
+        if frame == 0 && gpu::gl_drawn_before() {
+            // Read back drawn by an earlier start on this computer: a dark
+            // first frame now is a drawing still loading, not the driver
+            // (#4236).
+            self.renderer_check = RendererCheck::Done;
+            return;
+        }
         match self.renderer_check {
             RendererCheck::Done => return,
             RendererCheck::At(at) => {
@@ -924,6 +1034,7 @@ impl Shell {
         if !gpu::renderer_blind(&image, probe) {
             self.renderer_check = RendererCheck::Done;
             log::info!("the window ({w} x {h} px) read back drawn");
+            gpu::note_gl_drawn();
             return;
         }
         if ctx.input(|i| i.viewport().focused) == Some(false) {
@@ -1175,14 +1286,29 @@ impl eframe::App for Shell {
         app.sync_document_colors();
         // File dialogs that finished in the background.
         files::run_finished(app, ui.ctx());
-        // Pictures, files and text a browser handed over for a paste.
-        app.take_handed_pastes();
+        // Clipboard pictures are read and encoded away from the UI thread.
+        app.poll_clipboard_paste();
+        app.poll_text_paste_read();
+        // A paste shortcut next frame goes to a field or a table cell,
+        // which take the text read with the key; else the paste reads the
+        // clipboard off this thread (#4636).
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        clipboard::note_paste_reads_text_now(
+            ui.ctx().egui_wants_keyboard_input()
+                || (app.table_edit.is_some()
+                    && matches!(app.tool, crate::tools::Tool::Table | crate::tools::Tool::Text)),
+        );
         // Files a later start handed over (one try_recv when none came).
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(inbox) = &mut self.handed_over {
             if instance::take_handed_over(app, ui.ctx(), inbox) {
                 ui.ctx().request_repaint();
             }
+        }
+        // Files picked together in File > Open, each once the question
+        // the one before asked is answered (#4954).
+        if !app.open_queue.is_empty() && app.open_next_queued() {
+            ui.ctx().request_repaint();
         }
         // Files the system opened with the installed browser app (#646).
         #[cfg(target_arch = "wasm32")]
@@ -1254,7 +1380,12 @@ impl eframe::App for Shell {
         hang_watch::poll(app);
         frame_mark("before the interface");
         ui::root(app, ui);
+        // Another program's window docked as a panel follows it.
+        external_panel::sync(app, ui.ctx(), _frame);
         ui::text_field_menu::show(ui.ctx());
+        // Keyboard handling captures a browser paste's target before its
+        // files are applied, even if their promise finished before this frame.
+        app.take_handed_pastes();
         frame_mark("the dialogs");
         // The frame around the safe area (#1917).
         ui::screen_margins::paint(ui.ctx(), &app.settings);
@@ -1273,6 +1404,8 @@ impl eframe::App for Shell {
         app.refresh_blends();
         // Live fits follow their paths and objects.
         app.refresh_live_fits();
+        // Patterns along paths follow their pattern objects (#4586).
+        app.refresh_path_patterns();
         // Texts set to follow their paths are fitted again (#3571).
         app.refresh_text_follow();
         // Objects of the facing page selected with the current page's go
@@ -1291,6 +1424,11 @@ impl eframe::App for Shell {
         app.autosave_settings(Some(ui.ctx()));
         // Bitmaps edited outside follow their files.
         app.watch_linked_bitmaps(Some(ui.ctx()), web_time::Instant::now());
+        if app.clipboard_paste_busy() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Progress);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
         // A pointer left hidden shows as a blank image on Windows, where
         // hiding it waits for the mouse to move (#1124).
         ui::cursors::finish_frame(ui.ctx());
@@ -1335,6 +1473,8 @@ impl eframe::App for Shell {
     /// Keep the toolbox, dockers and other preferences for the next
     /// session; drawings left unsaved stay backed up for it.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A docked window goes back to its program before ours closes.
+        external_panel::release();
         if let Some(app) = self.app.as_mut() {
             app.wait_for_saving();
             app.wait_for_exporting();

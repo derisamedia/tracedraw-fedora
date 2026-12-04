@@ -463,12 +463,76 @@ impl App {
         });
     }
 
+    /// The Interactive Fill bar's Reverse (#4274): every selected object
+    /// with a gradient gets its colours the other way round (each its own
+    /// gradient, nodes and midpoints mirrored), one undo step. The number
+    /// of objects changed.
+    pub fn reverse_selection_gradients(&mut self) -> usize {
+        let changes: Vec<(tracedraw_core::ShapeId, Fill)> = self
+            .selected_shapes()
+            .iter()
+            .filter_map(|s| match &s.fill {
+                Fill::Fountain(f) if f.stops.len() > 1 => {
+                    let mut f = f.clone();
+                    crate::ui::edit_fill::reverse(&mut f);
+                    Some((s.id, Fill::Fountain(f)))
+                }
+                _ => None,
+            })
+            .collect();
+        if changes.is_empty() {
+            return 0;
+        }
+        let mark = self.engine.begin_group();
+        for (id, fill) in &changes {
+            self.run(Command::SetFill {
+                shapes: vec![*id],
+                fill: fill.clone(),
+            });
+        }
+        self.engine.end_group(mark, "Reverse Gradient");
+        changes.len()
+    }
+
     /// The transparency of each object the Transparency part changes.
     pub fn selection_transparency(&self) -> Vec<ShapeTransparency> {
         self.selected_shapes()
             .iter()
             .map(ShapeTransparency::of)
             .collect()
+    }
+
+    /// Show the selection's transparency in merge mode `want` while a
+    /// list points at it, as a preview the history does not keep
+    /// (#4469); `None` shows it as it is.
+    pub fn preview_merge(&mut self, owner: egui::Id, want: Option<tracedraw_core::live::MergeMode>) {
+        if self.live_merge.map(|(shown, _, by)| (shown, by)) == want.map(|m| (m, owner)) {
+            return;
+        }
+        if want.is_none() && self.live_merge.is_some_and(|(_, _, by)| by != owner) {
+            return;
+        }
+        self.end_merge_preview();
+        let Some(m) = want else {
+            return;
+        };
+        let (mut set, _, mixed, has) = crate::ui::toolbar::transparency_state(self);
+        if !has || (set.merge == m && !mixed.contains(&TransparencyField::Merge)) {
+            return;
+        }
+        let saved = set.merge;
+        self.engine.begin_preview();
+        set.merge = m;
+        self.patch_transparency(&set, &[TransparencyField::Merge]);
+        self.live_merge = Some((m, saved, owner));
+    }
+
+    /// End a merge mode preview: the selection as it was, the history
+    /// untouched.
+    pub fn end_merge_preview(&mut self) {
+        if self.live_merge.take().is_some() {
+            self.engine.withdraw_preview();
+        }
     }
 
     /// Set the transparency `fields` from `settings` on every selected
@@ -746,6 +810,46 @@ mod tests {
         app.doc().find_shape(id).unwrap().stroke.clone().unwrap()
     }
 
+    /// Reverse on the Interactive Fill bar turns each selected gradient
+    /// round on its own (#4274): blue to white becomes white to blue,
+    /// red to black black to red; an object without a gradient stays as
+    /// it is; one undo step puts all back.
+    #[test]
+    fn reverse_turns_each_selected_gradient_round() {
+        let mut app = App::headless();
+        let (a, b) = two_rects(&mut app);
+        let red = Color::rgb8(255, 0, 0);
+        app.run(Command::SetFill {
+            shapes: vec![a],
+            fill: Fill::linear(BLUE, Color::WHITE, 0.0),
+        });
+        app.run(Command::SetFill {
+            shapes: vec![b],
+            fill: Fill::linear(red, Color::BLACK, 0.0),
+        });
+        let c = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(60.0, 0.0, 80.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .unwrap();
+        let plain = app.doc().find_shape(c).unwrap().fill.clone();
+        app.select(vec![a, b, c]);
+        assert_eq!(app.reverse_selection_gradients(), 2);
+        let ends = |app: &App, id| match &app.doc().find_shape(id).unwrap().fill {
+            Fill::Fountain(f) => (f.stops[0].color, f.stops[f.stops.len() - 1].color),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(ends(&app, a), (Color::WHITE, BLUE));
+        assert_eq!(ends(&app, b), (Color::BLACK, red));
+        assert_eq!(app.doc().find_shape(c).unwrap().fill, plain);
+        assert_eq!(app.engine.undo_label(), Some("Reverse Gradient"));
+        app.undo();
+        assert_eq!(ends(&app, a), (BLUE, Color::WHITE));
+        assert_eq!(ends(&app, b), (red, Color::BLACK));
+    }
+
     #[test]
     fn a_width_change_keeps_each_outline_colour() {
         let mut app = App::headless();
@@ -937,6 +1041,37 @@ mod tests {
         });
         let mix = app.selection_fill_mix();
         assert!(!mix.kind && mix.has(FillField::All));
+    }
+
+    /// Pointing at a merge mode in the list shows it on the selection
+    /// without a step in the history; pointing away, or the list closing,
+    /// puts the mode back (#4469).
+    #[test]
+    fn a_merge_mode_previews_without_a_history_step() {
+        let mut app = App::headless();
+        let (a, _b) = two_rects(&mut app);
+        app.select(vec![a]);
+        app.run(Command::SetEffects {
+            shape: a,
+            effects: vec![Effect::Transparency {
+                mask: Fill::Solid(Color::BLACK),
+                merge: MergeMode::Normal,
+                target: 0,
+            }],
+        });
+        let steps = app.engine.undo_label();
+        let list = egui::Id::new("list");
+        app.preview_merge(list, Some(MergeMode::Multiply));
+        assert_eq!(app.selection_transparency()[0].merge, MergeMode::Multiply);
+        app.preview_merge(list, Some(MergeMode::Add));
+        assert_eq!(app.selection_transparency()[0].merge, MergeMode::Add);
+        // Another list closing leaves this preview alone.
+        app.preview_merge(egui::Id::new("other"), None);
+        assert_eq!(app.selection_transparency()[0].merge, MergeMode::Add);
+        app.preview_merge(list, None);
+        assert_eq!(app.selection_transparency()[0].merge, MergeMode::Normal);
+        assert_eq!(app.engine.undo_label(), steps, "no step");
+        assert!(!app.engine.in_preview());
     }
 
     #[test]

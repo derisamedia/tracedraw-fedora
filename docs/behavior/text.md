@@ -13,7 +13,7 @@ baseline point; paragraph text: a frame with wrapping. Shortcut F8.
 | Tracking (range kerning) | 0% of em |
 | Baseline shift | 0 pt |
 | Alignment | left; justify stretches the spaces and the gaps beside Chinese and Japanese characters (a line with neither, between its letters), last line left |
-| Hyphenation | off; when on, at least 2 letters before and 3 after a break, from a compact pattern set (a vowel and consonant rule for words it leaves whole); digraphs (ch, ck, gh, ph, sh, th, wh, qu) stay together; words with a capital letter (names, acronyms) are never broken. Options > Text > Paragraph Text > Hyphenation patterns picks a hyphenation dictionary instead (`hyph_*.dic`, found where the spelling dictionaries are, see `writing-tools.md`): its first line names the character set; `LEFTHYPHENMIN` and `RIGHTHYPHENMIN` set the minimums (else 2 and 3); `%` and `#` lines are comments; `NEXTLEVEL` starts a second level of patterns, a word breaking where either level allows; patterns with a replacement (`/`) are left out. With a dictionary a capital first letter no longer stops a break (nouns in some languages); other capitals still do. A dictionary that is gone at start-up leaves the built-in patterns and a status message (`hyphen::tests::pattern_files`, `spell::tests::real_hyphenation_files`, ignored, over English, Brazilian Portuguese, German and Italian files: hy-phen-ation, com-pu-ta-dor, Haus-tür, Schiff-fahrt, in-for-ma-zione). Punctuation before or after a word (a comma at a line's end, quotation marks) is left aside and the letters between break; an apostrophe inside a word (' or ’) is kept for the patterns, and without a pattern file only the part after the last apostrophe breaks (#255, `hyphen::tests::punctuation_round_a_word_and_apostrophes_inside_it`). Text > Use Hyphenation turns hyphenation on or off for the selected texts (off when they all have it); while a text is edited it is the setting of the paragraphs at the caret, its check following them; with no text selected it is the setting new text takes (`writing_tools::tests::use_hyphenation_acts_on_the_selected_text`). Typing keeps a text's own hyphenation; it took the setting for new text, so editing a text turned its hyphenation on or off (#470, `writing_tools::tests::editing_a_text_keeps_its_hyphenation`) |
+| Hyphenation | off; when on, at least 2 letters before and 3 after a break, from a compact pattern set (a vowel and consonant rule for words it leaves whole); digraphs (ch, ck, gh, ph, sh, th, wh, qu) stay together; words with a capital letter (names, acronyms) are never broken. Options > Text > Paragraph Text > Hyphenation patterns picks a hyphenation dictionary instead (`hyph_*.dic`, found where the spelling dictionaries are, see `writing-tools.md`): its first line names the character set; `LEFTHYPHENMIN` and `RIGHTHYPHENMIN` set the minimums (else 2 and 3); `%` and `#` lines are comments; `NEXTLEVEL` starts a second level of patterns, a word breaking where either level allows; patterns with a replacement (`/`) are left out. With a dictionary a capital first letter no longer stops a break (nouns in some languages); other capitals still do. A dictionary that is gone at start-up leaves the built-in patterns and a status message (`hyphen::tests::pattern_files`, `spell::tests::real_hyphenation_files`, ignored, over English, Brazilian Portuguese, German and Italian files: hy-phen-ation, com-pu-ta-dor, Haus-tür, Schiff-fahrt, in-for-ma-zione). Punctuation before or after a word (a comma at a line's end, quotation marks) is left aside and the letters between break; an apostrophe inside a word (' or ’) is kept for the patterns, and without a pattern file only the part after the last apostrophe breaks (#255, `hyphen::tests::punctuation_round_a_word_and_apostrophes_inside_it`). Text > Hyphenation > Use Hyphenation turns hyphenation on or off for the selected texts (off when they all have it); while a text is edited it is the setting of the paragraphs at the caret, its check following them; with no text selected it is the setting new text takes (`writing_tools::tests::use_hyphenation_acts_on_the_selected_text`). Typing keeps a text's own hyphenation; it took the setting for new text, so editing a text turned its hyphenation on or off (#470, `writing_tools::tests::editing_a_text_keeps_its_hyphenation`) |
 | Chinese and Japanese line breaks | text written without spaces breaks between any two characters when one of them is Chinese or Japanese (ideographs, kana, full-width forms and their punctuation), except before a character that may not start a line (，。、；：？！ and their half-width forms, closing brackets and quotes such as ）」』】”’, iteration marks, ー and small kana) and after one that may not end a line (opening brackets and quotes such as （「『【“‘, and ￥ ＄ £ before a sum); the character before goes down to the next line with it. Latin text keeps breaking at spaces and hyphenation points (#847, `tests::cjk_punctuation_never_starts_a_line`) |
 | Columns | 1, gutter 5 mm, equal widths, left to right. With Equal column width off (Text > Columns) each column has a width and the gap after it as typed (mm); the frame's width is shared in those proportions, so resizing the frame scales them. Right to left (horizontal text) fills the right-hand column first (#2192, `document::tests::column_boxes_share_the_frame`, `tests::uneven_columns_take_their_own_widths_and_order`) |
 | Bullets | off; indent 5 mm, bullet "*" from the paragraph font. Style: the symbol, or numbers 1, 2, 3 / a, b, c / A, B, C / i, ii, iii / I, II, III with a prefix (none) and suffix (".") and a start (1); a run of numbered paragraphs counts on, a paragraph without bullets or with a symbol ends it. Own font (off: the paragraph's first letter's), size 100 %, baseline shift 0, text frame to bullet 0 (the bullet sits that far past the left indent, the text a further indent past it), hanging indent on (off: the lines after the first start at the left indent, under the bullet) (#1443, `document::tests::bullet_numbers_count_runs_of_paragraphs`, `tests::numbered_bullets_count_the_paragraphs`). Own colour, bold and italic (off: the first letter's); a bullet of its own colour is drawn as a part of its own (#3682, `document::tests::bullets_of_their_own_colour_are_a_part_of_their_own`). List level 1 (up to 21), each level set in 6.35 mm and counting on its own, starting again under each paragraph of the level above; Restart starts a number again within a run, Continue goes on from the last number of its level after paragraphs without bullets; Text > Increase List Level and Decrease List Level move the bulleted paragraphs, a number taking the next of 1, a, i and a symbol the next of the plain bullets (#3685, `document::tests::list_levels_number_on_their_own`, `pick_drag_tests::list_level_menu_items_move_bulleted_paragraphs`) |
@@ -347,6 +347,7 @@ concatenated spans; the layout's line boxes give its place on the page.
 | Undo of typing | the typing of one editing session of one text is one step ("Edit Text"); a session folds keystrokes only into its own step, while it is the last one, so editing another text never touches it (#373, `text_editing::tests::editing_a_second_text_keeps_the_edit_of_the_first`) |
 | Undo of a new text | a text started with a click of the Text tool is made in one step with its first characters ("Create Object"): the font, size or colour picked for it before typing and the typing that follows while nothing else happens join that step, so one Undo takes the whole text back and never leaves an empty text object. An artistic text started and left with no characters leaves no object and no undo step (an empty paragraph text frame stays, #1822); a text emptied by deleting its characters goes in the step that emptied it, so Undo gives it back with its characters (#1481, `text_editing::tests::undoing_a_new_text_leaves_no_empty_text`, `text_editing::tests::a_style_given_before_typing_joins_the_new_text`, `text_editing::tests::a_new_text_left_empty_leaves_no_step`, `text_editing::tests::a_text_emptied_comes_back_with_its_characters`) |
 | Typing while a field has the keyboard (the font search field, a docker's box) | goes to the field only; the text waits until the field lets the keyboard go (#342, `pick_drag_tests::typing_in_a_focused_field_leaves_the_edited_text_alone`) |
+| Drawing while typing | the rest of the page stays as drawn; only the edited text is drawn anew, in a small picture over it (#3904). A text inside plain groups is drawn the same way, where its groups put it; inside a see-through group, or one with effects, a shadow or a mask, or inside a clip frame, the whole page is drawn (#4156, `text_editing::tests::grouped_text_is_typed_with_the_overlay`). Editing a text already on the page starts drawing the page without it; until that is done the text's box is drawn with all it holds over the paper, so each letter shows at once (#4156, `text_editing::tests::existing_text_shows_typing_before_the_page_without_it_is_drawn`). The caret, the marks of non-printing characters and the letters drawn share one layout of the text (#4172) |
 
 The caret is a black bar on a white edge, so it shows on the white page
 and on dark fills whatever the interface theme; selected characters are
@@ -645,7 +646,8 @@ on its own line, which is why the lines are joined first.
   `cutting_a_frame_of_a_chain_keeps_its_text`,
   `deleting_a_group_holding_a_frame_of_a_chain_keeps_its_text`,
   `deleting_a_page_or_layer_holding_a_frame_of_a_chain_keeps_its_text`).
-- Text > Convert keeps the letters in place both ways: the new frame
+- Text > Convert (named Convert to Paragraph Text or Convert to
+  Artistic Text, after what the selected text turns into, #4570) keeps the letters in place both ways: the new frame
   (paragraph text) is the text's own box plus 2 mm, and the new text is
   moved so that its first letter sits where the old one's did, in the
   text's own space; a text with a transform of its own (moved, scaled or
@@ -1150,7 +1152,7 @@ alternates (`salt`), Swash (`swsh`); then Superscript and Subscript.
 - Paragraph: Character spacing (percent of the width of a space, -100 to
   2000, added after every character) and Word spacing (percent of the
   space's own width, 0 to 2000), besides line spacing.
-- Text > Straighten Text puts the characters back (no offsets, no
+- Text > Baseline > Straighten Text puts the characters back (no offsets, no
   angle) and takes text fitted to a path off it; Text > Align to
   Baseline (Alt+F12) removes the vertical offsets only.
 
@@ -1521,6 +1523,22 @@ stand-in next to each missing family: "Arial (Liberation Sans)".
   `0.35 size` above the baseline; the advance grows to at least
   `1.3 size`.
 
+## Text height and sorted lines
+
+- Text > Text Height... (#4094, `text_height.rs`): the size typed as
+  the height of the capitals on the page, mm in the model: the outline
+  of an H in the first character's font and size (an x when the text
+  has no capital letter), times the object's vertical scale. Every
+  span's `size_pt` and `baseline_shift_pt` are multiplied by
+  `wanted / measured`; one undo step for all the selected texts.
+- Text > Sort Lines (#4078, `quick_commands.rs`): A to Z, Z to A
+  (lower-cased, runs of digits compared by value), or by the first
+  number of each line (an optional minus sign before it, a decimal part
+  after a point or a comma), smallest or largest first; lines without
+  a number after the others, blank lines last, the sort stable. Lines
+  are split at `\n`; each keeps its spans, so its formatting and its
+  paragraph format go with it. No undo step when no line moves.
+
 ## Checks
 
 - Character styles (#1209):
@@ -1717,7 +1735,14 @@ stand-in next to each missing family: "Arial (Liberation Sans)".
   changed it: moved, resized or reshaped, the distance, offset and
   placement kept; on a closed path the start keeps its share of the
   outline's length. Undo takes both back; a deleted path leaves the text
-  as it is (#3571, `text_follow::tests`). Mirror horizontally flips the letters left to right
+  as it is (#3571, `text_follow::tests`).
+  The three lists show the current setting as a small
+  diagram next to a separate arrow area in the bar. Open a list to see
+  the diagrams and hover over a choice to read its name. The guide line
+  shows how the letters turn, which part of the
+  letters touches the guide, or where along the guide the text sits.
+  Use Up or Down to move between choices and Enter to apply one.
+  Mirror horizontally flips the letters left to right
   (the text reads the other way along the path), Mirror vertically
   turns them upside down onto the path's other side, and both together
   turn the text round by 180 degrees. The mirrors keep the letters where they are along
@@ -1846,3 +1871,20 @@ frame as Fit Text to Frame is). On, paragraph text is laid out by
 
 Test: `tracedraw_text::tests::a_type_block_fills_the_frame_width_line_by_line`.
 
+## Select every text
+
+- A double click on the Text tool's toolbox button, and Edit > Select
+  All > Text, select every text object of the page (artistic text,
+  paragraph text, text on a path), each one on its own, and nothing
+  else; the Text tool stays chosen, so the property bar sets the font,
+  size and style of them all at once (#4575).
+- It works in the place being edited: on the page, the loose texts of
+  its unlocked layers (a group or a clip frame holding text is not taken
+  in place of its texts); with a group in focus, the texts among the
+  group's objects and nothing outside it; while a clip frame's contents
+  are edited, the texts among the contents.
+- Hidden and locked texts are left alone.
+- Shift held on the double click keeps what is selected and adds the
+  texts to it.
+- The Text tool's status bar hint names the double click.
+- Check: `select_similar::tests::select_all_text_takes_the_texts_of_the_place_being_edited`.

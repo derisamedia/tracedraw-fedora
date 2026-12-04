@@ -176,10 +176,13 @@ pub fn for_key(key: &str) -> Option<Glyph> {
         "menu.edit.duplicate" => Duplicate,
         "menu.edit.clone" => Clone,
         "menu.edit.select_all_objects" => SelectAll,
+        "docker.select_same" => SelectAll,
         "menu.edit.find_and_replace" => Find,
         "menu.edit.step_and_repeat" => StepRepeat,
-        "menu.edit.copy_properties_from" => CopyProperties,
-        "menu.edit.paste_special" | "menu.edit.paste_in_view" => PasteSpecial,
+        "menu.edit.copy_properties_from" | "menu.edit.copy_fill_from" => CopyProperties,
+        "menu.edit.paste_special" | "menu.edit.paste_in_view" | "menu.edit.paste_at_pointer" => {
+            PasteSpecial
+        }
         "menu.edit.repeat" => Repeat,
         "menu.layout.insert_page" => PageInsert,
         "menu.layout.delete_page" | "page_tab.delete" => PageDelete,
@@ -193,6 +196,8 @@ pub fn for_key(key: &str) -> Option<Glyph> {
         "menu.layout.document_options" | "menu.layout.page_layout" => DocOptions,
         "menu.layout.page_background" | "menu.effects.frame_generator" => PageBackground,
         "menu.layout.page_size" => PageSize,
+        "pages.master_menu" | "pages.master_new_menu" | "menu.layout.master_pages" => PageDuplicate,
+        "menu.layout.select_pages" | "menu.layout.select_all_pages" => Multipage,
         "menu.object.align_left" | "menu.object.align_distribute" => AlignLeft,
         "menu.object.align_right" => AlignRight,
         "menu.object.align_top" => AlignTop,
@@ -219,7 +224,7 @@ pub fn for_key(key: &str) -> Option<Glyph> {
         "menu.object.unlock_all" => UnlockAll,
         "menu.object.convert_outline_to_object" => OutlineToObject,
         "menu.object.join_curves" => JoinCurves,
-        "menu.object.add_perspective" => Perspective,
+        "menu.object.add_perspective" | "menu.effects.mockup" => Perspective,
         "menu.object.clear_transformations" => ClearTransform,
         "menu.object.properties" => Properties,
         "menu.object.objects" => ObjectsDocker,
@@ -696,7 +701,10 @@ pub fn draw(painter: &Painter, r: Rect, g: Glyph, color: Color32) {
             arrow((2.0, 1.5), (14.0, 1.5), thin);
             arrow((14.0, 1.5), (2.0, 1.5), thin);
         }
-        AlignLeft | AlignRight | AlignCenterH => {
+        // Align Centers Vertically lines the centres up on an upright
+        // line, with Left and Right; Horizontally on a level line, with
+        // Top and Bottom, as the Align panel's buttons show (D#4816).
+        AlignLeft | AlignRight | AlignCenterV => {
             let x = match g {
                 AlignLeft => 2.0,
                 AlignRight => 14.0,
@@ -713,7 +721,7 @@ pub fn draw(painter: &Painter, r: Rect, g: Glyph, color: Color32) {
             let (a, b) = place(6.0);
             blk(a, 9.5, b, 13.0, color);
         }
-        AlignTop | AlignBottom | AlignCenterV => {
+        AlignTop | AlignBottom | AlignCenterH => {
             let y = match g {
                 AlignTop => 2.0,
                 AlignBottom => 14.0,
@@ -1196,6 +1204,37 @@ pub fn draw(painter: &Painter, r: Rect, g: Glyph, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two Align Centers commands on a toolbar show the pictures of
+    /// what they do, as the Align panel's buttons: Vertically an upright
+    /// line, Horizontally a level one (D#4816).
+    #[test]
+    fn the_align_centers_pictures_are_not_swapped() {
+        let line_of = |key: &str| {
+            let ctx = crate::theme::ui_context();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let r = Rect::from_min_size(Pos2::ZERO, Vec2::splat(16.0));
+                assert!(crate::ui::menus::draw_menu_picture(
+                    ui.painter(),
+                    r,
+                    key,
+                    Color32::GRAY
+                ));
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::LineSegment { points, .. } => Some(*points),
+                    _ => None,
+                })
+                .expect("the line the centres meet on")
+        };
+        let v = line_of("menu.object.align_centers_v");
+        assert!((v[0].x - v[1].x).abs() < 0.01, "upright: {v:?}");
+        let h = line_of("menu.object.align_centers_h");
+        assert!((h[0].y - h[1].y).abs() < 0.01, "level: {h:?}");
+    }
 
     #[test]
     fn tracecut_has_its_own_picture() {

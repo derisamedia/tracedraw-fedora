@@ -209,6 +209,11 @@ pub struct Fountain {
     /// placed round the middle (see [`Fountain::point_places`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<Point>,
+    /// Colour points: how far each stop's colour reaches (#3947), 1 by
+    /// default, from [`Fountain::MIN_SPREAD`] to [`Fountain::MAX_SPREAD`];
+    /// a stop without one has 1 (see [`Fountain::point_spread`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spreads: Vec<f64>,
 }
 
 /// The nodes of a fountain fill placed freely (see [`Fountain::handles`]),
@@ -296,6 +301,7 @@ impl Fountain {
             handles: None,
             dither: false,
             points: Vec::new(),
+            spreads: Vec::new(),
         }
     }
 
@@ -398,19 +404,35 @@ impl Fountain {
             .collect()
     }
 
+    /// The smallest and largest spread of a colour point (#3947).
+    pub const MIN_SPREAD: f64 = 0.1;
+    pub const MAX_SPREAD: f64 = 10.0;
+
+    /// How far colour point `i` reaches: its spread, 1 when it has none.
+    pub fn point_spread(&self, i: usize) -> f64 {
+        self.spreads
+            .get(i)
+            .copied()
+            .filter(|s| s.is_finite())
+            .unwrap_or(1.0)
+            .clamp(Self::MIN_SPREAD, Self::MAX_SPREAD)
+    }
+
     /// The colour and opacity of a Points fill at the page point `p` for
-    /// the object's box `b`: every point's colour weighed by one over its
-    /// squared distance, so the nearest point counts the most; on a point,
-    /// its own colour.
+    /// the object's box `b`: every point's colour weighed by its spread
+    /// squared over its squared distance, so the nearest point counts the
+    /// most and a point with twice the spread reaches as far as one with
+    /// 1 at half the distance (#3947); on a point, its own colour.
     pub fn points_sample(&self, places: &[Point], b: Rect, p: Point) -> (Color, f32) {
         let scale = b.width().hypot(b.height()).max(1e-9);
         let (mut rgb, mut op, mut sum) = ([0.0f64; 3], 0.0f64, 0.0f64);
-        for (stop, r) in self.stops.iter().zip(places) {
+        for (i, (stop, r)) in self.stops.iter().zip(places).enumerate() {
             let d = Self::rel_to_page(b, *r).distance(p) / scale;
             if d < 1e-6 {
                 return (stop.color, stop.opacity);
             }
-            let w = 1.0 / (d * d);
+            let k = self.point_spread(i);
+            let w = k * k / (d * d);
             let c = stop.color.to_rgb8();
             for k in 0..3 {
                 rgb[k] += w * f64::from(c[k]);
@@ -945,6 +967,7 @@ impl Fountain {
             handles: None,
             dither: self.dither,
             points: Vec::new(),
+            spreads: Vec::new(),
         }
     }
 }
@@ -1011,6 +1034,24 @@ pub fn sample_stop(stops: &[Stop], t: f64) -> Stop {
 }
 
 pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let f = |x: f32, y: f32| x + (y - x) * t;
+    // Two CMYK (or two grey) ends keep their model, so the steps of a
+    // blend between them stay CMYK (#4576).
+    match (a, b) {
+        (
+            Color::Cmyk { c: c1, m: m1, y: y1, k: k1 },
+            Color::Cmyk { c: c2, m: m2, y: y2, k: k2 },
+        ) => {
+            return Color::Cmyk {
+                c: f(c1, c2),
+                m: f(m1, m2),
+                y: f(y1, y2),
+                k: f(k1, k2),
+            }
+        }
+        (Color::Gray { v: v1 }, Color::Gray { v: v2 }) => return Color::Gray { v: f(v1, v2) },
+        _ => {}
+    }
     let [r1, g1, b1] = a.to_rgb8();
     let [r2, g2, b2] = b.to_rgb8();
     let l = |x: u8, y: u8| {
@@ -1019,6 +1060,24 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
             .clamp(0.0, 255.0) as u8
     };
     Color::rgb8(l(r1, r2), l(g1, g2), l(b1, b2))
+}
+
+#[cfg(test)]
+mod lerp_color_model_tests {
+    use super::*;
+
+    #[test]
+    fn a_blend_between_two_cmyk_colours_stays_cmyk() {
+        let a = Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 };
+        let b = Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 1.0 };
+        match lerp_color(a, b, 0.3) {
+            Color::Cmyk { c, m, y, k } => {
+                assert_eq!((c, m, y), (0.0, 0.0, 1.0));
+                assert!((k - 0.3).abs() < 1e-6);
+            }
+            other => panic!("expected CMYK, got {other:?}"),
+        }
+    }
 }
 
 /// Built-in two-colour pattern tiles (the two-colour pattern fill).
@@ -4439,20 +4498,28 @@ fn head_outline(kind: &Arrowhead, size: f64, w: f64) -> Option<crate::geometry::
             p = Affine::scale(size) * outline.clone();
         }
         Arrowhead::Arrow => {
+            // A plain solid triangle with a flat back, like its picture in
+            // the list: three nodes, no notch, so the line under it never
+            // shows a gap where it meets the back (#4175).
             p.move_to((0.0, 0.0));
             p.line_to((-size, size * 0.4));
-            p.line_to((-size * 0.7, 0.0));
             p.line_to((-size, -size * 0.4));
             p.close_path();
         }
         Arrowhead::OpenArrow => {
+            // Two strokes at 45 degrees, each as wide as the line, joined
+            // in a sharp point at the tip (#4176: the wings were blunt and
+            // wide, their width taken straight down instead of across).
             let t = w.max(0.2);
+            let r = std::f64::consts::FRAC_1_SQRT_2;
+            let arm = size * 0.6;
+            let (ax, ay) = (-arm * r, arm * r);
             p.move_to((0.0, 0.0));
-            p.line_to((-size, size * 0.45));
-            p.line_to((-size - t, size * 0.45 - t));
-            p.line_to((-t * 1.4, 0.0));
-            p.line_to((-size - t, -size * 0.45 + t));
-            p.line_to((-size, -size * 0.45));
+            p.line_to((ax, ay));
+            p.line_to((ax - t * r, ay - t * r));
+            p.line_to((-t * std::f64::consts::SQRT_2, 0.0));
+            p.line_to((ax - t * r, -ay + t * r));
+            p.line_to((ax, -ay));
             p.close_path();
         }
         Arrowhead::Circle => {
@@ -4488,6 +4555,35 @@ fn head_outline(kind: &Arrowhead, size: f64, w: f64) -> Option<crate::geometry::
     Some(p)
 }
 
+#[cfg(test)]
+mod open_arrow_tests {
+    use super::*;
+
+    /// #4176: the open arrow is two strokes at 45 degrees as wide as the
+    /// line, with a sharp point at the tip.
+    #[test]
+    fn the_open_arrow_has_45_degree_strokes_of_the_line_width() {
+        let p = head_outline(&Arrowhead::OpenArrow, 10.0, 1.0).expect("a head");
+        let pts: Vec<crate::geometry::Point> = p
+            .elements()
+            .iter()
+            .filter_map(|e| match e {
+                crate::geometry::PathEl::MoveTo(q) | crate::geometry::PathEl::LineTo(q) => Some(*q),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pts.len(), 6);
+        // The outer edge of each wing runs at 45 degrees from the tip.
+        let a = pts[1];
+        assert!((a.x + a.y).abs() < 1e-9 && a.x < 0.0, "{a:?}");
+        // The wing is one line width across.
+        let d = (pts[2] - pts[1]).hypot();
+        assert!((d - 1.0).abs() < 1e-9, "{d}");
+        // The inner corner lies on the line, one width across from the edges.
+        assert!(pts[3].y.abs() < 1e-9 && (pts[3].x + std::f64::consts::SQRT_2).abs() < 1e-9);
+    }
+}
+
 /// The preset head size in millimetres for an outline `width`:
 /// [`HEAD_SIZE_PER_WIDTH`] widths, hairlines counting as 0.25 mm, at least
 /// 1 mm. The second value is the width the thin parts of a head are
@@ -4505,7 +4601,7 @@ pub fn head_size_for_width(width: f64) -> (f64, f64) {
 /// enough to hide the line's end, in the head's own frame (`size` the
 /// preset head size, `w` the width of its thin parts): the line is cut
 /// there so neither its end nor its cap shows past or beside the head
-/// (#2981). An arrow hides it up to its notch, round, square and diamond
+/// (#2981). An arrow hides it well inside its triangle, round, square and diamond
 /// heads up to their middle, a bar up to its middle, an open arrow up to
 /// the inside of its point. Custom heads keep the whole line.
 fn head_cover(kind: &Arrowhead, size: f64, w: f64) -> f64 {
@@ -4513,7 +4609,7 @@ fn head_cover(kind: &Arrowhead, size: f64, w: f64) -> f64 {
     match kind {
         Arrowhead::None | Arrowhead::Custom { .. } => 0.0,
         Arrowhead::Arrow => size * 0.7,
-        Arrowhead::OpenArrow => t * 1.4,
+        Arrowhead::OpenArrow => t * std::f64::consts::SQRT_2,
         Arrowhead::Circle | Arrowhead::Square => size * 0.35,
         Arrowhead::Bar => t * 0.5,
         Arrowhead::Diamond => size * 0.5,
@@ -4586,6 +4682,27 @@ fn point_back(sub: &crate::geometry::BezPath, len: f64, from_end: bool) -> Optio
     })
 }
 
+/// The outward direction of `sub` at its end (or its start), as its last
+/// (first) segment leaves it: the direction of the end node's control
+/// handle, or of a straight segment. `None` when the segment gives none
+/// there (a handle drawn into its node).
+fn end_direction(sub: &crate::geometry::BezPath, from_end: bool) -> Option<Vec2> {
+    use kurbo::{ParamCurve, ParamCurveDeriv, PathSeg};
+    let segs: Vec<PathSeg> = sub.segments().collect();
+    let seg = if from_end { *segs.last()? } else { *segs.first()? };
+    let len = (seg.end() - seg.start()).hypot().max(1e-9);
+    let d = match seg {
+        PathSeg::Line(l) => l.p1 - l.p0,
+        PathSeg::Quad(q) => q.deriv().eval(if from_end { 1.0 } else { 0.0 }).to_vec2(),
+        PathSeg::Cubic(c) => c.deriv().eval(if from_end { 1.0 } else { 0.0 }).to_vec2(),
+    };
+    if d.hypot() <= len * 1e-6 {
+        return None;
+    }
+    let d = d.normalize();
+    Some(if from_end { d } else { -d })
+}
+
 /// Arrowhead outlines (page space) for an open path's ends, sized by the
 /// outline width (hairlines use 0.25 mm) and each end's placement (size,
 /// offset, mirror, rotation; the end takes the start's head and
@@ -4627,11 +4744,18 @@ pub fn arrowhead_paths(
      -> Option<BezPath> {
         let outline = head_outline(kind, size, w)?;
         let reach = (-outline.bounding_box().x0).max(0.0) * at.scale();
+        // Along the line's direction at its very end: the way the end
+        // node's control handle points, so the head turns with the handle
+        // as it is dragged (#5094). A handle drawn into its node gives no
+        // direction there: then from the point the head's length reaches
+        // back to on the line (#2981).
+        let along = sub.and_then(|s| end_direction(s, from_end));
         let back = sub
-            .filter(|_| reach > 1e-6 && !at.mirror_h)
+            .filter(|_| along.is_none() && reach > 1e-6 && !at.mirror_h)
             .and_then(|s| point_back(s, reach, from_end));
-        let dir = match back {
-            Some(b) if (tip - b).hypot() > 1e-9 => (tip - b).normalize(),
+        let dir = match (along, back) {
+            (Some(d), _) => d,
+            (None, Some(b)) if (tip - b).hypot() > 1e-9 => (tip - b).normalize(),
             _ => last.normalize(),
         };
         if !dir.x.is_finite() {
@@ -4759,9 +4883,34 @@ mod arrowhead_tests {
 
     /// #2981: the line is cut back under each head as far as the head
     /// hides it, so neither its end nor its cap shows at the tip: an
-    /// arrow up to its notch, a circle up to its middle. Custom heads,
+    /// arrow well inside its triangle, a circle up to its middle. Custom heads,
     /// heads turned back along the line, closed paths and lines no longer
     /// than their heads keep the whole line.
+    /// #4175: the filled arrow is a plain triangle with a flat back
+    /// (three nodes, no notch), and the line it sits on ends inside it.
+    #[test]
+    fn the_filled_arrow_is_a_plain_triangle() {
+        use crate::geometry::PathEl;
+        let (size, w) = head_size_for_width(1.0);
+        let head = head_outline(&Arrowhead::Arrow, size, w).expect("a head");
+        let pts: Vec<_> = head
+            .elements()
+            .iter()
+            .filter_map(|e| match e {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => Some(*p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pts.len(), 3, "{pts:?}");
+        let back: Vec<_> = pts.iter().filter(|p| (p.x + size).abs() < 1e-9).collect();
+        assert_eq!(back.len(), 2, "flat back: {pts:?}");
+        // The line is cut where the triangle is wider than the line and
+        // its round cap, and short of the back.
+        let cover = head_cover(&Arrowhead::Arrow, size, w);
+        assert!(cover < size);
+        assert!(0.4 * (cover - w * 0.5) >= w * 0.5);
+    }
+
     #[test]
     fn the_line_ends_under_its_arrowheads() {
         use crate::geometry::ParamCurveArclen as _;
@@ -4839,54 +4988,49 @@ mod arrowhead_tests {
         assert!(arrowhead_stroke_path(&triangle(), &stroke).is_none());
     }
 
-    /// #2981: on a curve a head points from where its length reaches back
-    /// to on the curve, so its back sits on the line; along the tangent
-    /// at the very end it stood off a tight curve.
+    /// #5094: a head on a curve lies along the line's direction at its
+    /// end, the way the end node's control handle points, so it turns
+    /// with the handle as that is dragged; with the handle drawn into its
+    /// node it points from where its length reaches back to on the curve
+    /// (#2981). The tip stays at the curve's end.
     #[test]
-    fn a_head_on_a_curve_sits_on_the_curve() {
-        use crate::geometry::{Circle, Shape as _};
-        // A quarter circle of radius 8 mm, ending going up.
-        let arc = Circle::new((0.0, 0.0), 8.0).to_path(1e-4);
-        let mut quarter = BezPath::new();
-        let mut started = false;
-        for seg in arc.segments() {
-            use kurbo::ParamCurve as _;
-            let (a, b) = (seg.start(), seg.end());
-            if a.y >= -1e-9 && b.y >= -1e-9 && a.x >= -1e-9 && b.x >= -1e-9 {
-                if !started {
-                    quarter.move_to(a);
-                    started = true;
-                }
-                quarter.push(seg.as_path_el());
-            }
-        }
+    fn a_head_on_a_curve_follows_the_end_handle() {
         let stroke = Stroke {
             end_arrow: Arrowhead::Arrow,
             ..Stroke::new(Color::BLACK, 1.0)
         };
-        let heads = arrowhead_paths(&quarter, &stroke);
-        assert_eq!(heads.len(), 1);
-        // The middle of the arrow's two back corners lies on the circle.
-        let pts: Vec<Point> = heads[0]
-            .elements()
-            .iter()
-            .filter_map(|e| match e {
-                crate::geometry::PathEl::MoveTo(p) | crate::geometry::PathEl::LineTo(p) => Some(*p),
-                _ => None,
-            })
-            .collect();
-        let back = pts[1].midpoint(pts[3]);
-        let r = back.to_vec2().hypot();
-        // (A chord as long as the head, not its arc: a hundredth of a
-        // millimetre out; along the tangent it was most of a millimetre.)
-        assert!((r - 8.0).abs() < 0.05, "{back:?} at {r}");
-        // The tip stays at the curve's end.
-        let end = quarter
-            .elements()
-            .last()
-            .and_then(|e| e.end_point())
-            .unwrap();
-        assert!((pts[0] - end).hypot() < 1e-6);
+        let axis = |curve: &BezPath| {
+            let heads = arrowhead_paths(curve, &stroke);
+            assert_eq!(heads.len(), 1);
+            let pts: Vec<Point> = heads[0]
+                .elements()
+                .iter()
+                .filter_map(|e| match e {
+                    crate::geometry::PathEl::MoveTo(p) | crate::geometry::PathEl::LineTo(p) => {
+                        Some(*p)
+                    }
+                    _ => None,
+                })
+                .collect();
+            (pts[0], (pts[0] - pts[1].midpoint(pts[2])).normalize())
+        };
+        let end = Point::new(40.0, 0.0);
+        for handle in [Point::new(40.0, 20.0), Point::new(20.0, -15.0), Point::new(55.0, 10.0)] {
+            let mut c = BezPath::new();
+            c.move_to((0.0, 0.0));
+            c.curve_to(Point::new(10.0, 20.0), handle, end);
+            let (tip, dir) = axis(&c);
+            assert!((tip - end).hypot() < 1e-6);
+            let want = (end - handle).normalize();
+            assert!((dir - want).hypot() < 1e-6, "{handle:?}: {dir:?} vs {want:?}");
+        }
+        // The handle drawn into the node: along the chord the head's
+        // length reaches back over, which turns towards the curve.
+        let mut c = BezPath::new();
+        c.move_to((0.0, 0.0));
+        c.curve_to(Point::new(10.0, 20.0), end, end);
+        let (_, dir) = axis(&c);
+        assert!(dir.x.is_finite() && dir.y < 0.0, "{dir:?}");
     }
 
     /// A triangle pointing right: tip at (30, 15), base from (10, 5) to (10, 25).

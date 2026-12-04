@@ -4,6 +4,7 @@
 //! palette under the canvas, status bar at the bottom.
 
 pub mod about;
+pub mod hover_open;
 pub mod ai_bar;
 pub mod ai_docker;
 pub mod ai_generate_docker;
@@ -18,6 +19,7 @@ pub mod benchmark;
 pub mod bitmap_dialogs;
 pub mod bitmap_preview;
 pub mod brand;
+pub mod btn_icons;
 pub mod brush_bars;
 pub mod callout_bar;
 pub mod chrome;
@@ -30,6 +32,10 @@ pub mod command_search;
 pub mod comments_docker;
 pub mod connector_bar;
 pub mod context;
+pub mod context_menu_branches;
+pub mod context_menu_editor;
+pub mod context_menu_filter;
+pub mod context_menus;
 pub mod contour_bar;
 pub mod convert_colors;
 pub mod coords_docker;
@@ -43,6 +49,7 @@ pub mod dimension_bar;
 pub mod distort_bar;
 pub mod doc_properties;
 pub mod docker_form;
+pub mod form_grid;
 pub mod dockers;
 pub mod dockers2;
 pub mod drawing_bars;
@@ -53,15 +60,23 @@ pub mod effect_picker;
 pub mod effects_docker;
 pub mod envelope_ui;
 pub mod export_docker;
+pub mod quick_export_docker;
 pub mod extrude_bar;
 pub mod field;
+pub mod calendar;
 pub mod flare;
+pub mod impact;
+pub mod contact_sheet;
+pub mod collage;
+pub mod serials;
 pub mod fill_tool_bars;
 pub mod focus_bar;
 pub mod font_list;
-pub mod formula_dialog;
+pub mod chart_dialog;
 pub mod font_manager;
 pub mod font_sampler;
+pub mod formula_dialog;
+pub mod pins_dialog;
 pub mod fountain_place;
 pub mod fx_icons;
 pub mod github_dialogs;
@@ -81,6 +96,7 @@ pub mod menu_glyphs;
 pub mod menu_pics;
 pub mod menus;
 pub mod missing_fonts;
+pub mod fx_panel;
 pub mod objects_docker;
 pub mod options;
 pub mod options_global;
@@ -109,21 +125,26 @@ pub mod replace_color;
 pub mod rulers;
 pub mod save_as;
 pub mod screen_margins;
+pub mod select_same_docker;
 pub mod shaping_docker;
 pub mod shelf_docker;
+pub mod simple;
 pub mod sizes;
 pub mod slider;
 pub mod status;
 pub mod straighten_dialog;
 pub mod stretch_zones_dialog;
 pub mod pixel_bar;
+pub mod pixel_canvas;
 pub mod pixel_layers;
 pub mod pixel_cmds;
 pub mod pixel_icons;
 pub mod pixel_menu_icons;
 pub mod pixel_mode;
+pub mod pixel_styles;
 pub mod pixel_lights;
 pub mod symmetry_bar;
+pub mod font_size_popup;
 pub mod tab_focus;
 pub mod table_bar;
 pub mod tabs;
@@ -152,8 +173,14 @@ pub mod transform_docker;
 pub mod transform_each;
 pub mod transparency_docker;
 pub mod shape_gen_docker;
+pub mod path_pattern_docker;
+pub mod palette_gen_docker;
+pub mod fill_gallery;
+pub mod grid_docker;
+pub mod math_shapes_docker;
 pub mod symbol_scatter_docker;
 pub mod frame_gen_docker;
+pub mod mockup_docker;
 pub mod shape3d_docker;
 pub mod vector_mosaic_docker;
 pub mod welcome;
@@ -333,6 +360,9 @@ pub fn root(app: &mut App, ui: &mut Ui) {
     let steps = app.step_merge_start();
     // The Color Eyedropper's sample of the window's pixels (#3040).
     app.screen_sample_frame(ui.ctx());
+    // Shift pressed and let go alone switches the Colour Eyedropper
+    // between Select and Apply (#4723).
+    app.eyedropper_shift_tap_frame(ui.ctx());
     // Tab and Shift+Tab stay in the window that has the focus (#1258).
     tab_focus::begin(ui.ctx());
     // The interface keeps inside the screen's safe area: clear of the
@@ -414,6 +444,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     app.step_preview_shown = false;
     app.doc_palette_rect = None;
     app.color_styles_rect = None;
+    app.objects_layer_rows.clear();
+    app.objects_docker_rect = None;
     app.palette_strip_rects.clear();
     app.docker_preview_point = None;
     let ctx = ui.ctx().clone();
@@ -453,6 +485,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             Some((app.status.clone(), crate::ui::dialogs::OptionsPage::General));
     }
     crate::ui::icons::set_colored(app.settings.colored_icons);
+    crate::ui::field::set_drag_on_box(app.settings.drag_number_boxes);
     menus::invoke::set_bindings(&app.settings.shortcuts);
     menus::set_command_icons(&app.settings.command_icons);
     // F1: the Help page of the open dialog, the docker or the tool.
@@ -494,10 +527,13 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         // out without closing the window (#1669).
         #[cfg(target_os = "macos")]
         crate::system_quit::SYSTEM_QUIT.frame(app);
-        if ctx.input(|i| i.viewport().close_requested())
-            && !app.quit_now
-            && !app.dirty_documents().is_empty()
-        {
+        let close_asked = ctx.input(|i| i.viewport().close_requested()) && !app.quit_now;
+        // While Print Preview fills the window, its close button sits
+        // where the window's is: closing the window closes the preview
+        // first, back to the Print dialog when it came from there (#4531).
+        if close_asked && crate::ui::print_preview::close_on_window_close(app) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if close_asked && !app.dirty_documents().is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             app.request_exit();
         }
@@ -524,6 +560,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     if ctx.global_style().interaction.tooltip_delay != delay {
         ctx.all_styles_mut(|s| s.interaction.tooltip_delay = delay);
     }
+    // Options > Display > Open lists on hover.
+    crate::ui::hover_open::set_enabled(&ctx, app.settings.hover_opens_lists);
     // Combo box lists as tall as the window allows before they scroll
     // (#3492).
     let room = crate::ui::keynav::list_height(ctx.content_rect().height());
@@ -954,10 +992,12 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
 
     if app.has_document() && !app.show_welcome {
         symmetry_bar::show(app, &ctx);
+        font_size_popup::show(app, &ctx);
         pixel_bar::show(app);
         clip_bar::show(app, &ctx);
         focus_bar::show(app, &ctx);
         effect_picker::show(app, &ctx);
+        crate::sprayer_presets::library_window(app, &ctx);
         crate::cut_tools::grid_cut_window(app, &ctx);
         crate::perspective_draw::show_bar(app, &ctx);
     }
@@ -1318,7 +1358,9 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
             } else if mods.ctrl && notches != 0.0 {
                 app.view.zoom_at(anchor, zoom_factor);
             } else if scroll != egui::Vec2::ZERO {
-                app.view.pan(if mods.shift {
+                // Shift+wheel sideways; a system (Windows) that sends it
+                // sideways already is not turned back up and down (#4114).
+                app.view.pan(if mods.shift && scroll.y != 0.0 {
                     egui::vec2(scroll.y, scroll.x)
                 } else {
                     scroll
@@ -1361,7 +1403,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
 
     // A guideline or the ruler origin dragged out of the rulers
     // follows the pointer until release.
-    if app.shows_other_pages() && two_fingers.is_none() {
+    if app.shows_other_pages() && two_fingers.is_none() && !app.page_batch.picking {
         let press = ui.input(|i| {
             i.pointer
                 .primary_pressed()
@@ -1383,6 +1425,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         && !rulers::ruler_drag(app, ui)
         && !app.comments_pointer(&response)
         && !app.perspective_pointer(&response)
+        && !app.page_pick_pointer(&response, mods)
     {
         app.canvas_input(&response, mods);
     }
@@ -1412,12 +1455,18 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     canvas::draw_live_guides(app, &painter, canvas_rect);
     canvas::draw_snap_mark(app, &painter);
     crate::brushes::draw_resize(app, &painter);
-    app.draw_right_drag(&painter);
+    let text_drop_target = app.right_drag_text_target(mods);
+    app.draw_right_drag(&painter, mods, text_drop_target);
     crate::touch_modifiers::keys_on_drawing(app, ui, canvas_rect);
     crate::touch_bars::bars_on_drawing(app, ui, canvas_rect);
     context::context_menu(app, ui, &response);
     crate::drop_menu::drop_menu_ui(app, ui);
     crate::fill_tool::node_bar(app, ui);
+    let listen = response.hovered()
+        && matches!(app.dialog, crate::ui::dialogs::Dialog::None)
+        && !app.editing_text()
+        && !ui.ctx().egui_wants_keyboard_input();
+    crate::canvas_fx::tick(ui, canvas_rect, listen);
 
     // Scrollbars, document navigator, page tabs, Navigator button.
     window_bars::window_bars(app, ui, full, canvas_rect, ruler);
@@ -1430,17 +1479,32 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     // move goes on while the left button is held): the pointer keeps
     // being drawn until the move ends.
     if response.hovered() || response.dragged() || app.transforming() {
-        let (shift, ctrl, primary, middle, pos) = ui.input(|i| {
+        let (shift, ctrl, alt, primary, middle, pos) = ui.input(|i| {
             (
                 i.modifiers.shift,
                 i.modifiers.ctrl,
+                i.modifiers.alt,
                 i.pointer.primary_down(),
                 i.pointer.middle_down(),
                 i.pointer.hover_pos().or(i.pointer.latest_pos()),
             )
         });
-        let cursor = cursors::for_tool_with_ctrl(app, shift, ctrl, primary, middle, pos);
-        cursors::show(ui.ctx(), cursor, pos);
+        let cursor = if text_drop_target.is_some() {
+            cursors::ToolCursor::System(egui::CursorIcon::PointingHand)
+        } else {
+            let c = cursors::for_tool_with_ctrl(app, shift, ctrl, primary, middle, pos);
+            cursors::with_builder_minus(app, c, alt)
+        };
+        if app.settings.crosshair_to_edges
+            && app.settings.crosshair_with_lines
+            && cursors::has_cross_hair(cursor)
+        {
+            // Drawn with its lines in the same frame, so the two never
+            // part (#2996).
+            cursors::show_painted(ui.ctx(), cursor, pos);
+        } else {
+            cursors::show(ui.ctx(), cursor, pos);
+        }
         if app.settings.crosshair_to_edges {
             if let Some(p) = pos.filter(|p| canvas_rect.contains(*p)) {
                 cursors::paint_edge_lines(&painter, cursor, p, canvas_rect);

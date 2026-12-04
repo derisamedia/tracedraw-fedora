@@ -81,14 +81,19 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 ui.separator();
                                 cancel_symbol_button(app, ui);
                             }
-                            return;
+                            // A clip frame inside the contents being
+                            // edited has its buttons too (#4864).
+                            if clip.is_none() || app.tool != crate::tools::Tool::Pick {
+                                return;
+                            }
+                            ui.separator();
                         }
                         let Some(clip) = clip else {
                             return;
                         };
                         let button = |ui: &mut egui::Ui, key: &str| {
                             ui.add(
-                                egui::Button::new(RichText::new(tr(key)).color(Tokens::text()))
+                                crate::ui::btn_icons::Ib::with_text(key, RichText::new(tr(key)).color(Tokens::text()))
                                     .frame(false),
                             )
                             .rich_tip(tr(&format!("{key}_tip")))
@@ -108,10 +113,14 @@ pub fn show(app: &mut App, ctx: &Context) {
                         }
                         let locked = app.clip_frame_locked(clip);
                         if ui
-                            .add(egui::Button::selectable(
-                                locked,
-                                RichText::new(tr("clip.lock")).color(Tokens::text()),
-                            ))
+                            .add(
+                                crate::ui::btn_icons::Ib::with_text(
+                                    "clip.lock",
+                                    RichText::new(tr("clip.lock")).color(Tokens::text()),
+                                )
+                                .selected(locked)
+                                .frame(locked),
+                            )
                             .rich_tip(tr("clip.lock_tip"))
                             .clicked()
                         {
@@ -119,7 +128,8 @@ pub fn show(app: &mut App, ctx: &Context) {
                         }
                         ui.separator();
                         let resp = ui.add(
-                            egui::Button::new(
+                            crate::ui::btn_icons::Ib::with_text(
+                                "clip.fit_contents",
                                 RichText::new(format!("{} \u{23F7}", tr("clip.fit_contents")))
                                     .color(Tokens::text()),
                             )
@@ -144,11 +154,17 @@ pub fn show(app: &mut App, ctx: &Context) {
 
 /// The Finish button with its green tick, as the symmetry bar has it.
 fn finish_button(app: &mut App, ui: &mut egui::Ui) {
+    // Inside a frame inside another, how many levels Finish goes back
+    // out of in all (#4864).
+    let depth = app.clip_edit_outer.len();
+    let label = if depth > 0 {
+        format!("      {} ({})", tr("clip.finish"), depth + 1)
+    } else {
+        format!("      {}", tr("clip.finish"))
+    };
     let finish = ui
         .add(
-            egui::Button::new(
-                RichText::new(format!("      {}", tr("clip.finish"))).color(Tokens::text()),
-            )
+            egui::Button::new(RichText::new(label).color(Tokens::text()))
             .frame(false),
         )
         .rich_tip(tr(if app.symbol_edit_index().is_some() {
@@ -174,8 +190,11 @@ fn finish_button(app: &mut App, ui: &mut egui::Ui) {
 fn cancel_symbol_button(app: &mut App, ui: &mut egui::Ui) {
     if ui
         .add(
-            egui::Button::new(RichText::new(tr("docker.cancel_symbol_edit")).color(Tokens::text()))
-                .frame(false),
+            crate::ui::btn_icons::Ib::with_text(
+                "docker.cancel_symbol_edit",
+                RichText::new(tr("docker.cancel_symbol_edit")).color(Tokens::text()),
+            )
+            .frame(false),
         )
         .rich_tip(tr("docker.cancel_symbol_edit_tip"))
         .clicked()

@@ -100,6 +100,8 @@ impl Preset {
             recolored: Vec::new(),
             pixel_scale: 1.0,
             clean_sketch: false,
+            geometric: false,
+            color_tolerance: 0.0,
         }
     }
 }
@@ -193,6 +195,18 @@ pub struct Settings {
     /// made solid, construction lines and specks gone, edges smoothed)
     /// and traced black on white: see [`crate::trace_sketch`].
     pub clean_sketch: bool,
+    /// Geometric shapes: the thin bands a compressed picture leaves along
+    /// an edge cleaned away, every border fitted with straight lines, arcs
+    /// and sharp corners, rings
+    /// that nearly mirror themselves made symmetric, and whole circles,
+    /// ellipses and rounded rectangles drawn as such (see
+    /// [`crate::trace_shapes`]). Off, the trace is as before.
+    pub geometric: bool,
+    /// Colours nearer each other than this share of the widest colour
+    /// difference (percent, 0 to 50) are one colour, solid or not: the
+    /// shades the noise of a compressed picture splits a flat colour
+    /// into (#4661). 0: only the shades the detail joins by itself.
+    pub color_tolerance: f64,
 }
 
 impl Settings {
@@ -224,6 +238,7 @@ impl Settings {
         }
         if t.mode == ColorMode::BlackWhite {
             t.colors = 2;
+            t.color_tolerance = 0.0;
         }
         if t.centerline {
             // A centreline trace reads the detail and the smoothing only.
@@ -236,6 +251,8 @@ impl Settings {
             t.remove_overlap = false;
             t.merged.clear();
             t.optimize = false;
+            t.geometric = false;
+            t.color_tolerance = 0.0;
         }
         t
     }
@@ -407,6 +424,79 @@ const SAMPLES: usize = 4;
 /// node for each pixel of the samples' sides.
 const NODE_COST: f64 = 0.3;
 
+/// The most pixels [`is_photo`] looks at: every nth of a larger picture.
+const PHOTO_LOOK: usize = 160_000;
+/// A picture is a photo when its eight commonest colours (sixteen
+/// levels a channel) hold less than this share of it, and at least
+/// [`PHOTO_GRAIN`] of its pixels differ a little from the one beside
+/// them: a drawing is mostly a few flat colours, and the steps of a
+/// drawn gradient are smaller than a photo's grain.
+const PHOTO_TOP: f64 = 0.5;
+const PHOTO_GRAIN: f64 = 0.25;
+/// The grain: a difference of at least this much and less than
+/// [`PHOTO_EDGE`] in a channel.
+const PHOTO_GRAIN_LEAST: i32 = 4;
+const PHOTO_EDGE: i32 = 40;
+
+/// Whether `img` is a photo (or painted like one) and no drawing of
+/// flat colours: what the Optimized preset and Quick Trace choose the
+/// colours by.
+pub fn is_photo(img: &RgbaImage) -> bool {
+    spread_and_grain(img).is_some_and(|(top, grain)| top < PHOTO_TOP && grain >= PHOTO_GRAIN)
+}
+
+/// The share of grainy pixels ([`PHOTO_GRAIN_LEAST`]) from which a
+/// picture that is no photo counts as compressed: the ripples a lossy
+/// format leaves beside every edge.
+const COMPRESSED_GRAIN: f64 = 0.07;
+
+/// Whether `img` is a drawing saved with lossy compression: no photo,
+/// yet grainy.
+fn is_compressed(img: &RgbaImage) -> bool {
+    spread_and_grain(img)
+        .is_some_and(|(top, grain)| grain >= COMPRESSED_GRAIN && !(top < PHOTO_TOP && grain >= PHOTO_GRAIN))
+}
+
+/// The share of `img`'s opaque pixels its eight commonest colours hold
+/// and the share that differ a little from the pixel beside them; none
+/// for a picture too small to tell.
+fn spread_and_grain(img: &RgbaImage) -> Option<(f64, f64)> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 2 || h < 2 {
+        return None;
+    }
+    let step = ((w * h) as f64 / PHOTO_LOOK as f64).sqrt().ceil().max(1.0) as usize;
+    let mut bins = vec![0u32; 4096];
+    let (mut seen, mut grain) = (0u32, 0u32);
+    for y in (0..h).step_by(step) {
+        for x in (0..w - 1).step_by(step) {
+            let p = img.get_pixel(x as u32, y as u32);
+            if p[3] < 128 {
+                continue;
+            }
+            seen += 1;
+            let bin = ((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4);
+            if let Some(b) = bins.get_mut(bin) {
+                *b += 1;
+            }
+            let q = img.get_pixel(x as u32 + 1, y as u32);
+            let d = (0..3)
+                .map(|k| (p[k] as i32 - q[k] as i32).abs())
+                .max()
+                .unwrap_or(0);
+            if q[3] >= 128 && (PHOTO_GRAIN_LEAST..PHOTO_EDGE).contains(&d) {
+                grain += 1;
+            }
+        }
+    }
+    if seen < 400 {
+        return None;
+    }
+    bins.sort_unstable_by(|a, b| b.cmp(a));
+    let top: u32 = bins.iter().take(8).sum();
+    Some((top as f64 / seen as f64, grain as f64 / seen as f64))
+}
+
 /// The settings `s` with the detail that draws `img` best: each
 /// detail of [`OPTIMIZE_DETAILS`] traces samples of the picture at its
 /// own size (the [`SAMPLES`] squares of its art with the most edges, or
@@ -421,6 +511,15 @@ pub fn optimize(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Optio
     base.optimize = false;
     if s.centerline {
         return Some(base);
+    }
+    // A photo traced with the preset as it comes takes the photo
+    // preset's colours and smoothing: thirty-two colours draw a drawing,
+    // not a face. A colour count the user set stays.
+    let own = Preset::Optimized.settings();
+    if s.mode == own.mode && s.colors == own.colors && is_photo(img) {
+        let photo = Preset::HighQualityImage.settings();
+        base.colors = photo.colors;
+        base.smoothing = photo.smoothing;
     }
     let samples = samples_of(img);
     if samples.is_empty() {
@@ -783,6 +882,16 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
     for _ in 0..denoise_passes(s.detail) {
         quiet = denoise(&quiet, cancel)?;
     }
+    // A photo's grain makes the line between two shades of a soft
+    // surface ragged and speckled: it is evened out inside each
+    // surface, across no edge, so skin and sky come out as calm
+    // shapes while eyes and lettering keep their place.
+    let photo = s.mode != ColorMode::BlackWhite && enlarged <= 1.0 && is_photo(img);
+    if photo && s.detail < NOISE_STAYS {
+        for _ in 0..PHOTO_EVEN_PASSES {
+            quiet = evened(&quiet, cancel)?;
+        }
+    }
     let mut src = if s.detail < 50.0 {
         image::imageops::blur(&quiet, (50.0 - s.detail as f32) / 25.0)
     } else {
@@ -868,6 +977,9 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
                 break;
             }
         }
+        if s.color_tolerance > 0.0 {
+            palette = merge_within(&mut labels, palette, &colors, tolerance_reach(s.color_tolerance));
+        }
         snap_to_commonest(&labels, &colors, &mut palette);
     }
     // Colours no pixel has any more (joined into others) leave the
@@ -887,6 +999,13 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
         &palette,
         &colors,
         FRINGE_WIDTH * enlarged,
+        // Geometric shapes: the thin bands of other colours a compressed
+        // picture leaves along an edge go too, so the edge is one border.
+        if s.geometric {
+            LOOSE_FRINGE_WIDTH * enlarged
+        } else {
+            0.0
+        },
         cancel,
     )?;
     // An end takes the label the cleaning left it when that is its
@@ -1011,6 +1130,28 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
             cancel,
         )?;
     }
+    // Geometric shapes: the fringes the ends gave back go again, so a
+    // shape's edge with the colour beside it is one border.
+    if s.geometric {
+        dissolve_fringes_of(
+            &mut labels,
+            w,
+            h,
+            &palette,
+            &colors,
+            0.0,
+            LOOSE_FRINGE_WIDTH * enlarged,
+            cancel,
+        )?;
+    }
+    // The specks a compressed picture leaves along its edges (the
+    // rings of lighter and darker pixels beside a strong edge) go to
+    // the colour beside them they are a shade of (#5087).
+    if speck_area(s.detail) > 1 && !black_white {
+        let most = area((3 * speck_area(s.detail)).max(EDGE_SPECK_AREA));
+        let ringing = enlarged <= 1.0 && is_compressed(img);
+        join_edge_specks(&mut labels, w, h, &palette, most, ringing);
+    }
     // The one-pixel bumps and notches left along the edges go, so the
     // curves fitted to them are smooth (#1250).
     if speck_area(s.detail) > 1 {
@@ -1079,6 +1220,9 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
             // And only paper: a dark or strongly coloured surround is part
             // of the design (the dark square behind a gold emblem), kept
             // unless its colour is specified (#2928).
+            // A photo has no paper: the pale wall or sky along its edge
+            // is part of it, and stays unless its colour is specified.
+            None if photo => None,
             None => border_counts
                 .iter()
                 .enumerate()
@@ -1100,10 +1244,16 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
     if let (Remove::Background, Some(bg)) = (s.remove, background) {
         spread_background(&mut labels, w, h, bg, &palette, &raw_colors, &edges);
     }
+    let seen = crate::trace_smooth::Seen::of(img);
     // The curves of a labelling: made once, and again for each round of
     // the check below.
     let build = |labels: &[usize], mut background: Option<usize>| -> Option<Vec<Traced>> {
-        let hard = crate::trace_fine::hard_edges(labels, &edges, w, h);
+        // The background colour where it is left inside the picture (the
+        // insides of letters, an O's counter), when it was found along the
+        // edge: a hole it fills goes with the background (#4328).
+        let mut paper = background.filter(|_| s.remove == Remove::Background);
+        let hard_share = crate::trace_fine::hard_share(labels, &edges, w, h);
+        let hard = hard_share >= crate::trace_fine::HARD_SHARE;
         // The labels on a finer grid, where the edges run inside the pixels
         // blending two colours (`trace_fine`); everything from here on is in
         // that grid, and the curves are brought back to the picture's at the
@@ -1111,8 +1261,19 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
         // An enlarged picture has sharp edges already: twice as fine places
         // them within its pixels, and no finer grid is worth its time.
         let fine = crate::trace_fine::scale_for(w, h);
+        // A picture traced as it is: its borders are placed by the
+        // picture and drawn with even curves (`trace_smooth`).
+        let even = enlarged <= 1.0 && !s.geometric;
+        // Stair steps all over say where the edges run by themselves
+        // (`trace_smooth::unstepped`): a finer grid would only round
+        // their corners. A picture with some soft edges among the hard
+        // ones (thin grey strokes beside flat shapes) keeps the finer
+        // grid, which is what keeps its thin strokes whole.
+        let stepped = even && hard_share >= STEPPED_SHARE;
         let fine = if enlarged > 1.0 {
             fine.min(ENLARGED_FINE)
+        } else if stepped {
+            1
         } else {
             fine
         };
@@ -1139,6 +1300,9 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
         if let (Remove::Background, Some(bg)) = (s.remove, background) {
             clear_border_region(&mut labels, w, h, bg);
             background = None;
+            if !labels.contains(&usize::MAX) {
+                paper = None;
+            }
         }
         // The small thin letters of an enlarged picture are drawn again
         // by their strokes (`trace_strokes`).
@@ -1271,6 +1435,8 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
             fit.reach *= ENLARGED_REACH;
             fit.cap_near = ENLARGED_CAP_NEAR;
         }
+        fit.even = even;
+        fit.stepped = stepped;
         let fit = fit;
         let mut rank = vec![0usize; palette.len()];
         for (k, ci) in order.iter().enumerate() {
@@ -1282,7 +1448,7 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
         // curve beside the first (#611, #1250).
         // An enlarged picture's borders are fitted faithfully, each checked
         // against the border it was made from (`trace_fit`).
-        let faithful = (enlarged > 1.0).then(|| crate::trace_fit::Faithful {
+        let faithful = (enlarged > 1.0 || s.geometric).then(|| crate::trace_fit::Faithful {
             k: fine as f64,
             tolerance: FAITHFUL_TOLERANCE * fit.tolerance / ENLARGED_TOLERANCE,
             corner: fit.corner,
@@ -1318,8 +1484,48 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
             redrawn: redrawn.as_deref(),
         });
         report(cancel, Step::Curves, 0.0);
-        let shared = SharedBorders::new(&regions, w, h, &fit, source.as_ref(), cancel)?;
+        let geometric = s.geometric.then_some(fine as f64 * enlarged);
+        let shared = SharedBorders::new(
+            &regions,
+            w,
+            h,
+            &fit,
+            source.as_ref(),
+            geometric,
+            fit.even.then_some(&seen),
+            cancel,
+        )?;
         report(cancel, Step::Curves, 0.5);
+        // A hole that the background colour fills (more than a few specks
+        // of it, and most of the hole) is a counter, the inside of an O:
+        // it stays a hole in the shape around, and the background colour
+        // in it goes with the rest of the background, so a letter comes
+        // out as one shape with a real hole, ready to cut, with nothing
+        // stacked on it (#4328). Specks of the background colour (the
+        // noise of a compressed picture inside a stroke) are no counter.
+        let blots_max = BLOTS_AREA * fine * fine;
+        let counter = |colours: &[(usize, usize)], len: usize| {
+            colours
+                .iter()
+                .any(|(l, n)| Some(*l) == paper && *n > blots_max && 2 * *n >= len)
+        };
+        let mut counters = vec![false; if paper.is_some() { w * h } else { 0 }];
+        if let Some(p) = paper {
+            for ci in 0..palette.len() {
+                let (x0, y0, x1, _) = boxes[ci];
+                let cw = x1.wrapping_sub(x0).wrapping_add(1);
+                for (pixels, colours) in &holes[ci] {
+                    if counter(colours, pixels.len()) {
+                        for &i in pixels {
+                            let g = (y0 + i as usize / cw) * w + x0 + i as usize % cw;
+                            if labels[g] == p {
+                                counters[g] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut out = Vec::new();
         let colours = order.len().max(1);
         for (k, ci) in order.into_iter().enumerate() {
@@ -1340,16 +1546,34 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
             // leave no page showing between them and it. Remove overlap keeps
             // every region to its own pixels (no holes were looked for).
             let mut mask = own;
+            // The background colour in counters is taken out with the
+            // background.
+            if Some(ci) == paper {
+                for (i, m) in mask.iter_mut().enumerate() {
+                    if counters[(y0 + i / cw) * w + x0 + i % cw] {
+                        *m = false;
+                    }
+                }
+                if !mask.contains(&true) {
+                    continue;
+                }
+            }
             for (pixels, colours) in &holes[ci] {
+                // A counter stays a hole (#4328).
+                if counter(colours, pixels.len()) {
+                    continue;
+                }
                 // Filled when what is drawn below the region in it is no
                 // more than a few blots: they go under it, hidden, and the
-                // regions drawn over it meet it with no page between.
+                // regions drawn over it meet it with no page between. Thin
+                // lines in a large hole are no blots, however small their
+                // share of it: filled over, they were lost (#4327).
                 let below: usize = colours
                     .iter()
                     .filter(|(l, _)| rank[*l] <= rank[ci])
                     .map(|(_, n)| *n)
                     .sum();
-                if below * BLOTS_SHARE <= pixels.len() {
+                if below * BLOTS_SHARE <= pixels.len() && below <= blots_max {
                     for &i in pixels {
                         mask[i as usize] = true;
                     }
@@ -1441,12 +1665,176 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
     Some(out)
 }
 
+/// The share of a picture's borders drawn hard
+/// ([`crate::trace_fine::hard_share`]) for the whole picture to be
+/// taken as stair steps.
+const STEPPED_SHARE: f64 = 0.97;
+
+/// The largest patch (pixels) along an edge that is taken for a speck
+/// of the picture's compression at least, and how many times nearer the
+/// colour beside it a speck is than the two colours of the edge are to
+/// each other.
+const EDGE_SPECK_AREA: usize = 12;
+const EDGE_SPECK_NEAR: f64 = 0.35;
+/// How far (pixels) from a patch with one colour round it an edge is
+/// looked for in a compressed picture, and how unlike that colour the
+/// patch may be, as a share of how unlike it the colour across the edge
+/// is, to be a ripple of the edge.
+const RING_REACH: usize = 6;
+const RING_NEAR: f64 = 0.8;
+
+/// Whether `own` differs from `round` along the way from `round` to
+/// `across` (lighter or darker on that line, as a ripple of the edge
+/// between the two is) and not by a hue of its own: at most
+/// [`RING_ASIDE`] of the difference lies off the line. A difference
+/// too small to have a direction ([`RING_FAINT`]) counts as a shade.
+fn is_shade_towards(own: [u8; 3], round: [u8; 3], across: [u8; 3]) -> bool {
+    let v: [f64; 3] = std::array::from_fn(|k| own[k] as f64 - round[k] as f64);
+    let u: [f64; 3] = std::array::from_fn(|k| across[k] as f64 - round[k] as f64);
+    let vv: f64 = v.iter().map(|a| a * a).sum();
+    let uu: f64 = u.iter().map(|a| a * a).sum();
+    if vv <= RING_FAINT * RING_FAINT || uu <= 0.0 {
+        return true;
+    }
+    let along: f64 = v.iter().zip(&u).map(|(a, b)| a * b).sum();
+    let aside = (vv - along * along / uu).max(0.0);
+    aside <= RING_ASIDE * RING_ASIDE * vv
+}
+const RING_ASIDE: f64 = 0.5;
+const RING_FAINT: f64 = 24.0;
+
+/// The specks along the edges of `labels` (`w` x `h`) joined to the
+/// region beside them: a patch of at most `most` pixels that lies
+/// between two regions of other colours and whose own colour is a
+/// shade of the one's (much nearer it than the two are to each other)
+/// is the ringing a compressed picture shows beside a strong edge, not
+/// a part of the drawing. A patch with one colour all round it (the
+/// glint in an eye) stays, and so does one whose colour is its own (a
+/// red dot between yellow and black).
+fn join_edge_specks(
+    labels: &mut [usize],
+    w: usize,
+    h: usize,
+    palette: &[[u8; 3]],
+    most: usize,
+    ringing: bool,
+) {
+    if labels.len() != w * h || most == 0 {
+        return;
+    }
+    let mut seen = vec![false; w * h];
+    let mut patch: Vec<usize> = Vec::new();
+    let mut beside: Vec<(usize, usize)> = Vec::new();
+    for start in 0..w * h {
+        let own = labels[start];
+        if seen[start] || own == usize::MAX || own >= palette.len() {
+            continue;
+        }
+        patch.clear();
+        beside.clear();
+        patch.push(start);
+        seen[start] = true;
+        let mut k = 0;
+        let mut small = true;
+        while k < patch.len() {
+            let i = patch[k];
+            k += 1;
+            let (x, y) = (i % w, i / w);
+            for j in [
+                (x > 0).then(|| i - 1),
+                (x + 1 < w).then(|| i + 1),
+                (y > 0).then(|| i - w),
+                (y + 1 < h).then(|| i + w),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let l = labels[j];
+                if l == own {
+                    if !seen[j] {
+                        seen[j] = true;
+                        patch.push(j);
+                    }
+                } else if small && l != usize::MAX && l < palette.len() {
+                    match beside.iter_mut().find(|(b, _)| *b == l) {
+                        Some((_, n)) => *n += 1,
+                        None => beside.push((l, 1)),
+                    }
+                }
+            }
+            // A large region is walked to its end (so it is not begun
+            // again) without counting what lies beside it.
+            if patch.len() > most {
+                small = false;
+            }
+        }
+        if !small || beside.is_empty() {
+            continue;
+        }
+        if beside.len() == 1 {
+            // One colour all round it. In a compressed picture a patch
+            // within a few pixels of an edge, no more unlike the colour
+            // round it than the colour across that edge is, is a ripple
+            // of the edge; the glint in an eye, brighter than anything
+            // near it, stays.
+            if !ringing {
+                continue;
+            }
+            let round = beside[0].0;
+            let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+            for &i in &patch {
+                let (x, y) = (i % w, i / w);
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+            let (x0, y0) = (x0.saturating_sub(RING_REACH), y0.saturating_sub(RING_REACH));
+            let (x1, y1) = ((x1 + RING_REACH).min(w - 1), (y1 + RING_REACH).min(h - 1));
+            let d = distance2(palette[own], palette[round]) as f64;
+            let mut ripple = false;
+            'near: for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let l = labels[y * w + x];
+                    if l != own && l != round && l < palette.len() {
+                        let across = distance2(palette[l], palette[round]) as f64;
+                        if d.sqrt() <= RING_NEAR * across.sqrt()
+                            && is_shade_towards(palette[own], palette[round], palette[l])
+                        {
+                            ripple = true;
+                            break 'near;
+                        }
+                    }
+                }
+            }
+            if ripple {
+                for &i in &patch {
+                    labels[i] = round;
+                }
+            }
+            continue;
+        }
+        beside.sort_by(|a, b| b.1.cmp(&a.1));
+        let (a, b) = (beside[0].0, beside[1].0);
+        let c = palette[own];
+        let (da, db) = (distance2(c, palette[a]) as f64, distance2(c, palette[b]) as f64);
+        let (near, d) = if da <= db { (a, da) } else { (b, db) };
+        let apart = distance2(palette[a], palette[b]) as f64;
+        if d.sqrt() < EDGE_SPECK_NEAR * apart.sqrt() {
+            for &i in &patch {
+                labels[i] = near;
+            }
+        }
+    }
+}
+
 /// How many times more of one colour must lie in the other's holes than
 /// of the other in its for the first to be taken as the one around.
 const MUTUAL_RATIO: usize = 4;
 /// A hole of a region is filled when the colours drawn below the region
 /// cover at most this share of it (one part in this many).
 const BLOTS_SHARE: usize = 20;
+/// And when they hold no more than this many pixels of the picture: more
+/// is a drawing of its own (the fine lines of a quill in a logo), which a
+/// filled hole hid (#4327).
+const BLOTS_AREA: usize = 40;
 
 /// How many times at most a trace is drawn, compared with its picture
 /// and made again where it differs.
@@ -1865,6 +2253,8 @@ fn rings_path(
         h,
         &crate::trace_fine::Fit::of(s, 1.0, true, 0.0),
         None,
+        None,
+        None,
         cancel,
     )?;
     let path = fitted.rings(mask, (0, 0), w, h, cancel)?;
@@ -2064,6 +2454,8 @@ impl SharedBorders {
         h: usize,
         fit: &crate::trace_fine::Fit,
         faithful: Option<&FaithfulSource>,
+        geometric: Option<f64>,
+        seen: Option<&crate::trace_smooth::Seen>,
         cancel: Option<&Cancel>,
     ) -> Option<SharedBorders> {
         let borders = borders(labels, w, h, cancel)?;
@@ -2072,7 +2464,7 @@ impl SharedBorders {
             if k % 256 == 0 && cancelled(cancel) {
                 return None;
             }
-            curves.push(fit_border(b, fit, faithful, labels));
+            curves.push(fit_border(b, fit, faithful, geometric, seen, labels));
         }
         let tiles_across = w / BORDER_TILE as usize + 1;
         let mut tiles = vec![Vec::new(); tiles_across * (h / BORDER_TILE as usize + 1)];
@@ -2274,12 +2666,38 @@ fn fit_border(
     b: &Border,
     fit: &crate::trace_fine::Fit,
     faithful: Option<&FaithfulSource>,
+    geometric: Option<f64>,
+    seen: Option<&crate::trace_smooth::Seen>,
     labels: &[usize],
 ) -> BezPath {
     let mut pts = b.corners();
     if b.closed {
         pts.pop();
     }
+    // Geometric shapes (`trace_shapes`): a ring all round one region is
+    // made symmetric where it nearly is, and a whole circle, ellipse or
+    // rounded rectangle where it draws one. `geometric` is the border's
+    // points per pixel of the art.
+    let Some(unit) = geometric.filter(|_| b.closed) else {
+        return fit_border_points(b, &pts, fit, faithful, seen, labels);
+    };
+    let curve = match crate::trace_shapes::mirrored(&pts, unit) {
+        Some(even) => fit_border_points(b, &even, fit, faithful, seen, labels),
+        None => fit_border_points(b, &pts, fit, faithful, seen, labels),
+    };
+    crate::trace_shapes::snapped(&pts, &curve, unit).unwrap_or(curve)
+}
+
+/// [`fit_border`] of the border `b` walked along `pts` (its corners, the
+/// last one left out of a closed border).
+fn fit_border_points(
+    b: &Border,
+    pts: &[Point],
+    fit: &crate::trace_fine::Fit,
+    faithful: Option<&FaithfulSource>,
+    seen: Option<&crate::trace_smooth::Seen>,
+    labels: &[usize],
+) -> BezPath {
     if let Some(f) = faithful {
         let side = |pixel: Option<usize>| {
             pixel
@@ -2314,9 +2732,9 @@ fn fit_border(
                 .any(|i| r.get(*i) == Some(&true))
         });
         let picture = (!drawn).then_some(&picture);
-        return crate::trace_fit::fit(&pts, b.closed, f.fit, picture).path;
+        return crate::trace_fit::fit(pts, b.closed, f.fit, picture).path;
     }
-    crate::trace_fine::fit(&pts, b.closed, fit)
+    crate::trace_fine::fit_seen(pts, b.closed, fit, seen)
 }
 
 /// Call `f` with the pixels of each hole of `mask` (`w` x `h`): each
@@ -2661,6 +3079,11 @@ fn open_gaps(
 /// How thick (twice the area over the edge count, pixels) a band along
 /// the edge of two colours can be and still be their soft edge.
 const FRINGE_WIDTH: f64 = 5.0;
+/// The thickest band (pixels) of any colour along an edge between two
+/// others that Geometric shapes takes for a fringe, and how much darker
+/// or lighter than both sides it may be.
+const LOOSE_FRINGE_WIDTH: f64 = 2.5;
+const LOOSE_FRINGE_LUMA: f64 = 40.0;
 
 /// Give the patches that are the soft edge of two colours to those two
 /// colours, each pixel to the one its own colour is nearer: a band no
@@ -2681,11 +3104,15 @@ fn dissolve_fringes(
     colors: &[[u8; 3]],
     cancel: Option<&Cancel>,
 ) -> Option<()> {
-    dissolve_fringes_of(labels, w, h, palette, colors, FRINGE_WIDTH, cancel)
+    dissolve_fringes_of(labels, w, h, palette, colors, FRINGE_WIDTH, 0.0, cancel)
 }
 
 /// [`dissolve_fringes`] for bands up to `width` thick (a picture
-/// enlarged has its soft edges as many times wider).
+/// enlarged has its soft edges as many times wider). Bands up to `loose`
+/// thick go whatever their colour, as long as it is neither much darker
+/// nor much lighter than both sides (an outline drawn between them
+/// stays).
+#[allow(clippy::too_many_arguments)]
 fn dissolve_fringes_of(
     labels: &mut [usize],
     w: usize,
@@ -2693,6 +3120,7 @@ fn dissolve_fringes_of(
     palette: &[[u8; 3]],
     colors: &[[u8; 3]],
     width: f64,
+    loose: f64,
     cancel: Option<&Cancel>,
 ) -> Option<()> {
     if labels.len() != w * h || colors.len() != w * h || w < 3 || h < 3 {
@@ -2716,7 +3144,8 @@ fn dissolve_fringes_of(
     for (k, t) in to.iter_mut().enumerate() {
         let (area, edges) = (p.area[k] as f64, p.edges[k] as f64);
         let touch = &p.touches[k];
-        if edges <= 0.0 || touch.len() < 2 || 2.0 * area / edges > width {
+        let thick = if edges > 0.0 { 2.0 * area / edges } else { f64::MAX };
+        if edges <= 0.0 || touch.len() < 2 || thick > width.max(loose) {
             continue;
         }
         let ((a, na, sa), (b, nb, sb)) = (touch[0], touch[1]);
@@ -2728,7 +3157,16 @@ fn dissolve_fringes_of(
         // The band's colour lies between the two, or near one of them
         // (the ringing of a compressed edge overshoots the colour beside
         // it: a cream band along a yellow's edge with black).
-        let explained = between_loosely(cl, ca, cb, 2.0)
+        let lum = |c: [u8; 3]| 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64;
+        let (la, lb, ll) = (lum(ca), lum(cb), lum(cl));
+        let loosely = thick <= loose
+            && ll >= la.min(lb) - LOOSE_FRINGE_LUMA
+            && ll <= la.max(lb) + LOOSE_FRINGE_LUMA;
+        if thick > width && !loosely {
+            continue;
+        }
+        let explained = loosely
+            || between_loosely(cl, ca, cb, 2.0)
             || within_blend(cl, ca, cb)
             || distance2(cl, ca) < EDGE_CONTRAST * EDGE_CONTRAST
             || distance2(cl, cb) < EDGE_CONTRAST * EDGE_CONTRAST;
@@ -3046,6 +3484,87 @@ fn near_reach(detail: f64) -> f64 {
     } else {
         10.0 + (100.0 - detail.clamp(0.0, 100.0)) * 0.5
     }
+}
+
+/// The RGB distance of a colour tolerance (percent of the widest
+/// difference, black to white).
+fn tolerance_reach(percent: f64) -> f64 {
+    if percent.is_finite() {
+        percent.clamp(0.0, 50.0) / 100.0 * (3.0f64 * 255.0 * 255.0).sqrt()
+    } else {
+        0.0
+    }
+}
+
+/// Join every two palette colours nearer each other than `reach` (RGB
+/// distance), solid or not, nearest pairs first, while the means of the
+/// groups' pixels stay within `reach` so a gradient does not chain into
+/// one colour. Each group takes the colour of its commonest member.
+fn merge_within(labels: &mut [usize], palette: Vec<[u8; 3]>, colors: &[[u8; 3]], reach: f64) -> Vec<[u8; 3]> {
+    let n = palette.len();
+    if labels.len() != colors.len() || n < 2 || reach <= 0.0 {
+        return palette;
+    }
+    let mut total = vec![(0f64, [0f64; 3]); n];
+    for (l, c) in labels.iter().zip(colors) {
+        if let Some(t) = total.get_mut(*l) {
+            t.0 += 1.0;
+            for (sum, v) in t.1.iter_mut().zip(c) {
+                *sum += *v as f64;
+            }
+        }
+    }
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for a in 0..n {
+        for b in a + 1..n {
+            let d = (distance2(palette[a], palette[b]) as f64).sqrt();
+            if d < reach && total[a].0 > 0.0 && total[b].0 > 0.0 {
+                pairs.push((d, a, b));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return palette;
+    }
+    pairs.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut root: Vec<usize> = (0..n).collect();
+    fn find(root: &mut [usize], mut i: usize) -> usize {
+        while root[i] != i {
+            root[i] = root[root[i]];
+            i = root[i];
+        }
+        i
+    }
+    // The commonest colour of each group, and its pixel count.
+    let mut lead: Vec<(usize, f64)> = (0..n).map(|i| (i, total[i].0)).collect();
+    let mean = |t: &(f64, [f64; 3])| -> [f64; 3] { std::array::from_fn(|d| t.1[d] / t.0) };
+    for (_, a, b) in pairs {
+        let (ra, rb) = (find(&mut root, a), find(&mut root, b));
+        if ra == rb {
+            continue;
+        }
+        let (ma, mb) = (mean(&total[ra]), mean(&total[rb]));
+        let d2: f64 = (0..3).map(|d| (ma[d] - mb[d]).powi(2)).sum();
+        if d2 >= reach * reach {
+            continue;
+        }
+        root[rb] = ra;
+        let t = total[rb];
+        total[ra].0 += t.0;
+        for d in 0..3 {
+            total[ra].1[d] += t.1[d];
+        }
+        if lead[rb].1 > lead[ra].1 {
+            lead[ra] = lead[rb];
+        }
+    }
+    for l in labels.iter_mut() {
+        if *l < n {
+            let r = find(&mut root, *l);
+            *l = lead[r].0;
+        }
+    }
+    palette
 }
 
 /// `palette` without the colours no label uses, the labels renumbered to
@@ -3491,6 +4010,69 @@ fn nearer_first(c: [u8; 3], a: [u8; 3], b: [u8; 3]) -> bool {
     let dot: i32 = (0..3).map(|k| ab[k] * ac[k]).sum();
     let len2: i32 = (0..3).map(|k| ab[k] * ab[k]).sum();
     2 * dot < len2
+}
+
+/// How far (pixels) either side [`evened`] looks, how near (the
+/// largest difference in a channel) a pixel must be to the one in the
+/// middle to count as the same surface, and how many times a photo
+/// goes through it.
+const PHOTO_EVEN_REACH: i64 = 2;
+const PHOTO_EVEN_NEAR: i32 = 24;
+const PHOTO_EVEN_PASSES: usize = 2;
+
+/// `img` with each pixel the mean of those around it that are nearly
+/// its colour: grain goes from inside a surface, and an edge, across
+/// which the colours differ by more, stays as sharp as it was. Alpha
+/// is left as it is, and transparent pixels take no part. `None` once
+/// `cancel` is set.
+fn evened(img: &RgbaImage, cancel: Option<&Cancel>) -> Option<RgbaImage> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let mut out = img.clone();
+    if w < 3 || h < 3 {
+        return Some(out);
+    }
+    let px: &[u8] = img.as_raw();
+    let rows: &mut [u8] = &mut out;
+    par_chunks(rows, w * 4 * 16, |start, part| {
+        if cancelled(cancel) {
+            return;
+        }
+        for (k, o) in part.chunks_exact_mut(4).enumerate() {
+            let i = start / 4 + k;
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            let own = &px[i * 4..i * 4 + 4];
+            if own[3] < 128 {
+                continue;
+            }
+            let (mut sum, mut n) = ([0u32; 3], 0u32);
+            for dy in -PHOTO_EVEN_REACH..=PHOTO_EVEN_REACH {
+                for dx in -PHOTO_EVEN_REACH..=PHOTO_EVEN_REACH {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                        continue;
+                    }
+                    let j = (ny as usize * w + nx as usize) * 4;
+                    let q = &px[j..j + 4];
+                    if q[3] < 128 || (0..3).any(|c| (q[c] as i32 - own[c] as i32).abs() > PHOTO_EVEN_NEAR) {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        sum[c] += q[c] as u32;
+                    }
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                for c in 0..3 {
+                    o[c] = ((sum[c] + n / 2) / n) as u8;
+                }
+            }
+        }
+    });
+    if cancelled(cancel) {
+        return None;
+    }
+    Some(out)
 }
 
 /// `img` with the noise of photos and compressed images taken out (#611):
@@ -4356,7 +4938,41 @@ fn centerline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<
         }
         v
     };
+    // Zhang-Suen leaves the steps of a slanted stroke two pixels thick:
+    // the pixel in the corner of each step goes (its two neighbours
+    // touch by their corners), so every pixel of a line has two
+    // neighbours and a walk along it leaves none behind.
+    for y in 0..h as i64 {
+        for x in 0..w as i64 {
+            if !mask[idx(x as usize, y as usize)] {
+                continue;
+            }
+            let on = |dx: i64, dy: i64, mask: &[bool]| {
+                let (nx, ny) = (x + dx, y + dy);
+                nx >= 0
+                    && ny >= 0
+                    && (nx as usize) < w
+                    && (ny as usize) < h
+                    && mask[ny as usize * w + nx as usize]
+            };
+            // The four ways a step's corner lies: two neighbours at
+            // right angles, nothing on the three pixels across.
+            for (ax, ay, bx, by) in [(0, -1, 1, 0), (1, 0, 0, 1), (0, 1, -1, 0), (-1, 0, 0, -1)] {
+                if on(ax, ay, &mask)
+                    && on(bx, by, &mask)
+                    && !on(-ax, -ay, &mask)
+                    && !on(-bx, -by, &mask)
+                    && !on(-ax - bx, -ay - by, &mask)
+                {
+                    mask[idx(x as usize, y as usize)] = false;
+                    break;
+                }
+            }
+        }
+    }
+    // A line, and whether its start and its end lie against another.
     let mut lines: Vec<Vec<Point>> = Vec::new();
+    let mut joined: Vec<(bool, bool)> = Vec::new();
     // Start from endpoints first (one neighbour), then anything left.
     let mut starts: Vec<(usize, usize)> = Vec::new();
     for y in 0..h {
@@ -4373,43 +4989,107 @@ fn centerline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<
             }
         }
     }
+    let middle = |x: usize, y: usize| Point::new(x as f64 + 0.5, y as f64 + 0.5);
     for (sx, sy) in starts {
         if visited[idx(sx, sy)] {
             continue;
         }
-        let mut line = vec![Point::new(sx as f64 + 0.5, sy as f64 + 0.5)];
+        let mut line = vec![middle(sx, sy)];
         visited[idx(sx, sy)] = true;
-        let (mut x, mut y) = (sx, sy);
-        loop {
-            let next = neighbours(x, y, &mask)
-                .into_iter()
-                .find(|(nx, ny)| !visited[idx(*nx, *ny)]);
-            let Some((nx, ny)) = next else { break };
-            visited[idx(nx, ny)] = true;
-            line.push(Point::new(nx as f64 + 0.5, ny as f64 + 0.5));
-            x = nx;
-            y = ny;
+        // Walked one way to its end, then the other way from the start
+        // (a line begun in its middle), each end carried on to the
+        // pixel of the line it runs into, so lines meet where they
+        // branch and a loop closes.
+        let mut ends = [false, false];
+        for way in 0..2 {
+            let p = line[line.len() - 1];
+            let (mut x, mut y) = (p.x as usize, p.y as usize);
+            loop {
+                let next = neighbours(x, y, &mask)
+                    .into_iter()
+                    .find(|(nx, ny)| !visited[idx(*nx, *ny)]);
+                let Some((nx, ny)) = next else { break };
+                visited[idx(nx, ny)] = true;
+                line.push(middle(nx, ny));
+                x = nx;
+                y = ny;
+            }
+            // A pixel walked before that is none of this line's last
+            // few: another line, or this one's far end.
+            let n = line.len();
+            let meets = neighbours(x, y, &mask).into_iter().find(|(nx, ny)| {
+                let q = middle(*nx, *ny);
+                line[n.saturating_sub(4)..].iter().all(|r| *r != q)
+            });
+            if let Some((nx, ny)) = meets {
+                line.push(middle(nx, ny));
+                ends[way] = true;
+            }
+            if way == 0 {
+                line.reverse();
+            }
         }
         if line.len() >= 2 {
             lines.push(line);
+            joined.push((ends[1], ends[0]));
         }
     }
     if cancelled(cancel) {
         return None;
     }
-    let tolerance = 0.5 + (100.0 - s.detail) / 100.0 * 2.0;
+    // A spur: a line shorter than the stroke is wide that hangs from
+    // another by one end, which thinning grows at the bumps of a
+    // stroke's edge.
+    {
+        let least = width.max(4.0) as usize;
+        let mut k = 0;
+        lines.retain(|l| {
+            let (a, b) = joined[k];
+            k += 1;
+            l.len() >= least || a == b
+        });
+    }
+    // Each line of the skeleton is a staircase of pixel middles that
+    // sways a little inside its stroke: its sharp corners are found
+    // first, then each stretch between two of them is smoothed by a
+    // share of the stroke's width and drawn with the fewest lines and
+    // curves that fit (`trace_smooth`).
+    let tolerance = 0.5 + (100.0 - s.detail.clamp(0.0, 100.0)) / 100.0 * 1.5;
+    let sigma = (width / 4.0).clamp(1.0, 6.0) * (0.5 + s.smoothing.clamp(0.0, 100.0) / 50.0);
+    let passes = (2.0 * sigma * sigma).round().max(1.0) as usize;
     let mut out = Vec::new();
     let c = s.shown_color([0, 0, 0]);
-    for l in lines {
-        let simplified = tracedraw_core::geometry::simplify(&l, tolerance);
-        if simplified.len() < 2 {
-            continue;
+    for mut l in lines {
+        if cancelled(cancel) {
+            return None;
         }
-        let path = if s.smoothing > 0.0 && simplified.len() > 2 {
-            tracedraw_core::geometry::smooth_path(&simplified, false)
-        } else {
-            tracedraw_core::geometry::polyline_path(&simplified, false)
-        };
+        // A line that ends beside its start is a loop.
+        let n = l.len();
+        let looped = n > 8 && (l[0] - l[n - 1]).hypot() < 1.5;
+        if looped && l[0] != l[n - 1] {
+            l.push(l[0]);
+        }
+        let light = crate::trace_smooth::eased(&l, CENTER_LIGHT, false);
+        let corners = crate::trace_smooth::sharp_corners(&light, false, 1.0, CENTER_CORNER);
+        let mut path = BezPath::new();
+        path.move_to(l[0]);
+        let mut from = (0usize, l[0], 0usize);
+        let last = l.len() - 1;
+        let stops = corners
+            .into_iter()
+            .chain(std::iter::once((last, l[last], 0)));
+        for (at, point, leave) in stops {
+            let (a, pa, left) = from;
+            let mut piece = vec![pa];
+            if at > a + left + leave {
+                piece.extend_from_slice(&light[a + left + 1..at - leave]);
+            }
+            piece.push(point);
+            let soft = crate::trace_smooth::eased(&piece, passes, false);
+            let ring = looped && a == 0 && at == last;
+            crate::trace_smooth::stretch(&soft, tolerance, 1.0, ring, &mut path);
+            from = (at, point, leave);
+        }
         out.push(Traced {
             path,
             color: Color::rgb8(c[0], c[1], c[2]),
@@ -4422,6 +5102,11 @@ fn centerline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<
     STROKE_WIDTH.with(|c| c.set(width));
     Some(out)
 }
+
+/// How many rounds a centreline is smoothed before its corners are
+/// looked for, and the least turn (radians) of one.
+const CENTER_LIGHT: usize = 3;
+const CENTER_CORNER: f64 = 0.7;
 
 thread_local! {
     static STROKE_WIDTH: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
@@ -4654,7 +5339,29 @@ fn paint_traced_at(
 pub fn to_rect(path: &BezPath, img_w: u32, img_h: u32, rect: Rect) -> BezPath {
     let sx = rect.width() / img_w.max(1) as f64;
     let sy = rect.height() / img_h.max(1) as f64;
-    tracedraw_core::geometry::Affine::new([sx, 0.0, 0.0, -sy, rect.x0, rect.y1]) * path.clone()
+    tracedraw_core::geometry::Affine::new([sx, 0.0, 0.0, -sy, rect.x0, rect.y1]) * well_formed(path)
+}
+
+/// `path` without a close that closes nothing (at its start, or right
+/// after another close): measuring such a path (its box, its segments)
+/// stops the program, and a trace's curves are measured as they are
+/// placed (#4119).
+pub fn well_formed(path: &BezPath) -> BezPath {
+    use tracedraw_core::geometry::PathEl;
+    let els = path.elements();
+    let stray = |i: usize| {
+        matches!(els[i], PathEl::ClosePath)
+            && (i == 0 || matches!(els[i - 1], PathEl::ClosePath))
+    };
+    if !(0..els.len()).any(stray) {
+        return path.clone();
+    }
+    BezPath::from_vec(
+        (0..els.len())
+            .filter(|i| !stray(*i))
+            .map(|i| els[i])
+            .collect(),
+    )
 }
 
 /// The fill of a traced region drawn as a blend: a linear fountain fill
@@ -4889,6 +5596,156 @@ mod tests {
             "area {area} vs {expect}"
         );
         assert_eq!(t[0].color.to_rgb8(), [0, 0, 0]);
+    }
+
+    /// Even curves (#5087): a large round shape is a handful of nodes
+    /// lying on it, as many at twice the size, and its node count does
+    /// not grow with the picture.
+    #[test]
+    fn a_large_shape_takes_few_nodes_at_any_size() {
+        let mut counts = Vec::new();
+        for n in [240u32, 480] {
+            let m = n as f64;
+            let (c, r) = (Point::new(0.5 * m + 0.3, 0.5 * m - 0.4), 0.36 * m);
+            let img = antialiased(n, |x, y| {
+                if (Point::new(x, y) - c).hypot() <= r {
+                    [200, 30, 30]
+                } else {
+                    WHITE
+                }
+            });
+            for preset in [Preset::Logo, Preset::Clipart, Preset::HighQualityImage] {
+                let t = trace(&img, &preset.settings());
+                let disc = t
+                    .iter()
+                    .find(|t| t.color.to_rgb8()[0] > 150 && t.color.to_rgb8()[1] < 100)
+                    .unwrap_or_else(|| panic!("{preset:?} at {n}: the disc is gone"));
+                let nodes = tracedraw_core::nodes::nodes(&disc.path).len();
+                assert!(nodes <= 8, "{preset:?} at {n}: {nodes} nodes");
+                tracedraw_core::geometry::flatten(&disc.path, 0.05, &mut |e| {
+                    if let tracedraw_core::geometry::PathEl::LineTo(p) = e {
+                        let off = ((p - c).hypot() - r).abs();
+                        assert!(off < 0.6, "{preset:?} at {n}: {off} px off the circle");
+                    }
+                });
+                counts.push(nodes);
+            }
+        }
+        let (small, large) = counts.split_at(3);
+        for (a, b) in small.iter().zip(large) {
+            assert!(b.abs_diff(*a) <= 3, "{counts:?}");
+        }
+    }
+
+    /// A picture drawn without anti-aliasing (#5087): the stair steps
+    /// of a slanted side and of a circle are gone, the slanted side is
+    /// one straight line and the circle a few curves on the circle.
+    #[test]
+    fn a_picture_of_stair_steps_is_traced_without_them() {
+        use tracedraw_core::geometry::PathEl;
+        let c = Point::new(150.3, 150.6);
+        let disc: RgbaImage = ImageBuffer::from_fn(300, 300, |x, y| {
+            if (Point::new(x as f64 + 0.5, y as f64 + 0.5) - c).hypot() <= 100.0 {
+                Rgba([0, 0, 0, 255])
+            } else {
+                Rgba([255, 255, 255, 255])
+            }
+        });
+        let t = trace(&disc, &Preset::Logo.settings());
+        let shape = t
+            .iter()
+            .find(|t| t.color.to_rgb8() == [0, 0, 0])
+            .expect("the disc");
+        let nodes = tracedraw_core::nodes::nodes(&shape.path).len();
+        assert!(nodes <= 10, "{nodes} nodes");
+        tracedraw_core::geometry::flatten(&shape.path, 0.05, &mut |e| {
+            if let PathEl::LineTo(p) = e {
+                let off = ((p - c).hypot() - 100.0).abs();
+                assert!(off < 0.8, "{off} px off the circle");
+            }
+        });
+        // A triangle with one side slanted two across for each one up.
+        let triangle: RgbaImage = ImageBuffer::from_fn(300, 200, |x, y| {
+            let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+            if (40.0..240.0).contains(&x) && y < 150.0 && y > 150.0 - (x - 40.0) / 2.0 {
+                Rgba([0, 0, 0, 255])
+            } else {
+                Rgba([255, 255, 255, 255])
+            }
+        });
+        let t = trace(&triangle, &Preset::Logo.settings());
+        let shape = t
+            .iter()
+            .find(|t| t.color.to_rgb8() == [0, 0, 0])
+            .expect("the triangle");
+        let nodes = tracedraw_core::nodes::nodes(&shape.path).len();
+        assert!(nodes <= 4, "{nodes} nodes: {:?}", shape.path.elements());
+    }
+
+    /// The centre line of a ring (#5087): one closed curve of a few
+    /// nodes through the middle of its stroke.
+    #[test]
+    fn centerline_of_a_ring_is_one_closed_curve() {
+        use tracedraw_core::geometry::PathEl;
+        let c = Point::new(100.2, 99.7);
+        let img = antialiased(200, |x, y| {
+            let r = (Point::new(x, y) - c).hypot();
+            if (57.0..63.0).contains(&r) {
+                BLACK
+            } else {
+                WHITE
+            }
+        });
+        for preset in [Preset::Technical, Preset::LineDrawing] {
+            let t = trace(&img, &preset.settings());
+            assert_eq!(t.len(), 1, "{preset:?}");
+            // The line ends where it begins.
+            let els = t[0].path.elements();
+            let ends = match (els.first(), els.last()) {
+                (Some(PathEl::MoveTo(a)), Some(PathEl::CurveTo(_, _, b) | PathEl::LineTo(b))) => {
+                    Some((*a, *b))
+                }
+                _ => None,
+            };
+            assert!(
+                ends.is_some_and(|(a, b)| (a - b).hypot() < 1e-6),
+                "{preset:?}: the loop is closed: {els:?}"
+            );
+            let nodes = tracedraw_core::nodes::nodes(&t[0].path).len();
+            assert!(nodes <= 8, "{preset:?}: {nodes} nodes");
+            tracedraw_core::geometry::flatten(&t[0].path, 0.05, &mut |e| {
+                if let PathEl::LineTo(p) = e {
+                    let off = ((p - c).hypot() - 60.0).abs();
+                    // Within a quarter of the stroke's six pixels.
+                    assert!(off < 1.5, "{preset:?}: {off} px off the middle");
+                }
+            });
+        }
+    }
+
+    /// The specks a compressed picture leaves along an edge (#5087): a
+    /// small patch between two colours, of a colour near one of them,
+    /// joins that one; a patch of a colour of its own stays.
+    #[test]
+    fn specks_along_an_edge_join_the_side_they_are_near() {
+        let (w, h) = (20usize, 10usize);
+        let palette = [[250, 250, 250], [20, 20, 20], [40, 40, 40], [220, 30, 30]];
+        let mut labels: Vec<usize> = (0..w * h).map(|i| (i % w >= 10) as usize).collect();
+        // A dark grey speck and a red one, each on the edge.
+        for (x, y, l) in [(9, 2, 2), (9, 3, 2), (9, 6, 3), (9, 7, 3)] {
+            labels[y * w + x] = l;
+        }
+        join_edge_specks(&mut labels, w, h, &palette, 12, false);
+        assert_eq!(labels[2 * w + 9], 1);
+        assert_eq!(labels[3 * w + 9], 1);
+        assert_eq!(labels[6 * w + 9], 3);
+        assert_eq!(labels[7 * w + 9], 3);
+        // A region too large to be a speck is left alone.
+        let mut wide: Vec<usize> = (0..w * h).map(|i| if i % w >= 10 { 1 } else { 2 }).collect();
+        wide[0] = 0;
+        let before = wide.clone();
+        join_edge_specks(&mut wide, w, h, &palette, 12, false);
+        assert_eq!(wide, before);
     }
 
     #[test]
@@ -5420,8 +6277,9 @@ mod tests {
     }
 
     /// A disc on white with white patches inside it (the whites of eyes):
-    /// Remove Background takes out the white reaching the edge and traces
-    /// the patches inside as white curves, Entire color takes every
+    /// Remove Background takes out the white reaching the edge, and the
+    /// white patches inside the disc are holes in it, taken out with the
+    /// background (#4328), Entire color takes every
     /// white out, None traces the white too; a colour given is removed
     /// instead of the one found; a colour given that is not the picture's
     /// takes the palette colour nearest it.
@@ -5441,14 +6299,14 @@ mod tests {
         s.remove = Remove::Background;
         let t = trace(&img, &s);
         let colours: Vec<[u8; 3]> = t.iter().map(|t| t.color.to_rgb8()).collect();
-        assert_eq!(colours, vec![[0, 0, 0], [255, 255, 255]], "the eyes stay");
-        let white_rings = t[1]
+        assert_eq!(colours, vec![[0, 0, 0]], "the eyes are holes");
+        let rings = t[0]
             .path
             .elements()
             .iter()
             .filter(|e| matches!(e, tracedraw_core::geometry::PathEl::MoveTo(_)))
             .count();
-        assert_eq!(white_rings, 2, "two eyes, no outer white");
+        assert_eq!(rings, 3, "the disc and its two eyes");
         s.remove = Remove::EntireColor;
         let t = trace(&img, &s);
         assert_eq!(t.len(), 1);
@@ -6167,6 +7025,122 @@ mod tests {
         assert_eq!(found[0], want);
     }
 
+    /// A logo of flat shapes saved with noise: a red dot, and a blue badge
+    /// with rounded corners holding a green dot.
+    fn shapes_logo() -> RgbaImage {
+        const W: u32 = 240;
+        const H: u32 = 150;
+        let mut seed = 777u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            ((seed >> 16) % 13) as i32 - 6
+        };
+        let in_badge = |x: f32, y: f32| {
+            let (dx, dy) = ((x - 160.0).abs() - 60.0 + 12.0, (y - 75.0).abs() - 40.0 + 12.0);
+            let out = dx.max(0.0).hypot(dy.max(0.0));
+            out + dx.max(dy).min(0.0) - 12.0 < 0.0
+        };
+        ImageBuffer::from_fn(W, H, |x, y| {
+            let (mut c, mut n) = ([0.0f32; 3], 0.0);
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let (px, py) = (x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0);
+                    let col = if (px - 50.0).hypot(py - 75.0) < 30.0 {
+                        [220.0, 30.0, 40.0]
+                    } else if (px - 160.0).hypot(py - 75.0) < 22.0 {
+                        [30.0, 170.0, 60.0]
+                    } else if in_badge(px, py) {
+                        [30.0, 60.0, 200.0]
+                    } else {
+                        [255.0, 255.0, 255.0]
+                    };
+                    for k in 0..3 {
+                        c[k] += col[k];
+                    }
+                    n += 1.0;
+                }
+            }
+            let mut v = |k: usize| ((c[k] / n) as i32 + noise()).clamp(0, 255) as u8;
+            Rgba([v(0), v(1), v(2), 255])
+        })
+    }
+
+    /// How far the points along `path` lie from the circle round `c`.
+    fn off_circle(path: &BezPath, c: Point, r: f64) -> f64 {
+        crate::trace_shapes::sampled(path, 0.25)
+            .iter()
+            .map(|p| ((*p - c).hypot() - r).abs())
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn geometric_shapes_draw_true_circles_and_rounded_rectangles() {
+        use tracedraw_core::geometry::PathEl;
+        let img = shapes_logo();
+        let plain = Preset::Logo.settings();
+        assert!(!plain.geometric, "off at first");
+        let s = Settings {
+            geometric: true,
+            ..plain.clone()
+        };
+        let t = trace(&img, &s);
+        let of = |want: [u8; 3]| {
+            t.iter()
+                .find(|t| distance2(t.color.to_rgb8(), want) < 60 * 60)
+                .unwrap_or_else(|| panic!("no {want:?} in {:?}", t.iter().map(|t| t.color.to_rgb8()).collect::<Vec<_>>()))
+        };
+        let count = |p: &BezPath, curves: bool| {
+            p.elements()
+                .iter()
+                .filter(|e| {
+                    if curves {
+                        matches!(e, PathEl::CurveTo(..))
+                    } else {
+                        matches!(e, PathEl::LineTo(..))
+                    }
+                })
+                .count()
+        };
+        // The red dot: a true circle, four cubics and no lines.
+        let red = of([220, 30, 40]);
+        assert_eq!((count(&red.path, true), count(&red.path, false)), (4, 0), "{:?}", red.path);
+        assert!(off_circle(&red.path, Point::new(50.0, 75.0), 30.0) < 0.35);
+        // The green dot inside the badge too.
+        let green = of([30, 170, 60]);
+        assert_eq!(count(&green.path, true), 4, "{:?}", green.path);
+        assert!(off_circle(&green.path, Point::new(160.0, 75.0), 22.0) < 0.35);
+        // The badge: straight sides, four rounded corners.
+        let blue = of([30, 60, 200]);
+        let outer = blue
+            .path
+            .elements()
+            .iter()
+            .skip(1)
+            .take_while(|e| !matches!(e, PathEl::MoveTo(_)))
+            .copied()
+            .collect::<Vec<_>>();
+        let cubics = outer.iter().filter(|e| matches!(e, PathEl::CurveTo(..))).count();
+        assert!(cubics == 4 || cubics == 8, "{outer:?}");
+        let b = blue.path.bounding_box();
+        assert!((b.x0 - 100.0).abs() < 0.5 && (b.x1 - 220.0).abs() < 0.5, "{b:?}");
+        assert!((b.y0 - 35.0).abs() < 0.5 && (b.y1 - 115.0).abs() < 0.5, "{b:?}");
+        // The green dot and the badge share their edge: no page between.
+        for k in 0..360 {
+            let a = (k as f64).to_radians();
+            for r in [21.5, 22.0, 22.5] {
+                let p = Point::new(160.0 + r * a.cos(), 75.0 + r * a.sin());
+                assert!(top_colour_at(&t, p).is_some(), "page shows at {p:?}");
+            }
+        }
+        // Off, the shapes are traced as before: not whole circles.
+        let before = trace(&img, &plain);
+        let red = before
+            .iter()
+            .find(|t| distance2(t.color.to_rgb8(), [220, 30, 40]) < 60 * 60)
+            .expect("red");
+        assert!(red.path.elements().len() > 0);
+    }
+
     /// The colour of the topmost curve whose fill holds `p` (even-odd).
     fn top_colour_at(t: &[Traced], p: Point) -> Option<[u8; 3]> {
         t.iter()
@@ -6731,6 +7705,68 @@ mod tests {
                 .expect("the square");
             let b = blue_shape.path.bounding_box();
             assert!(b.x0 > 90.0, "detail {detail}: blue reaches {b:?}");
+        }
+    }
+
+    /// An O on a light background with the Logo preset (#4328): the
+    /// letter is one curve with a real hole, ready to cut, not a disc
+    /// under a patch of the background colour.
+    #[test]
+    fn the_inside_of_a_letter_is_a_hole() {
+        use tracedraw_core::geometry::PathEl;
+        let cream = [246, 238, 220];
+        let img = antialiased(120, |x, y| {
+            let r = (Point::new(x, y) - Point::new(60.0, 60.0)).hypot();
+            if (22.0..40.0).contains(&r) {
+                BLACK
+            } else {
+                cream
+            }
+        });
+        let t = trace(&img, &Preset::Logo.settings());
+        let o = t
+            .iter()
+            .find(|t| t.color.to_rgb8() == [0, 0, 0])
+            .expect("the letter");
+        let rings = o
+            .path
+            .elements()
+            .iter()
+            .filter(|e| matches!(e, PathEl::MoveTo(_)))
+            .count();
+        assert_eq!(rings, 2, "the O has its hole");
+        assert_eq!(o.path.winding(Point::new(60.0, 60.0)), 0);
+    }
+
+    /// Thin dark lines inside a light area that a dark frame holds, with
+    /// the Logo preset (#4327): the lines show, as they do with Remove
+    /// object overlap, not hidden under the light area filled over them.
+    #[test]
+    fn thin_lines_in_a_framed_area_stay_with_the_logo_preset() {
+        let cream = [235, 205, 150];
+        let img = antialiased(200, |x, y| {
+            let r = (Point::new(x, y) - Point::new(100.0, 100.0)).hypot();
+            // Fine lines across the middle, a pixel and a half wide.
+            let line = r < 55.0 && ((x - y).abs() < 1.1 || (x + y - 200.0).abs() < 1.1);
+            if (80.0..92.0).contains(&r) || line {
+                BLACK
+            } else if (60.0..80.0).contains(&r) {
+                cream
+            } else {
+                WHITE
+            }
+        });
+        for overlap in [false, true] {
+            let mut s = Preset::Logo.settings();
+            s.remove_overlap = overlap;
+            let t = trace(&img, &s);
+            for p in [Point::new(80.0, 80.0), Point::new(120.0, 80.0), Point::new(90.0, 110.0)] {
+                assert_eq!(
+                    top_colour_at(&t, p),
+                    Some([0, 0, 0]),
+                    "overlap {overlap}: the line at {p:?}"
+                );
+            }
         }
     }
 
@@ -7463,5 +8499,211 @@ mod page_gaps_tests {
                 .expect("the blue ground");
             assert_eq!(ground, 0, "the ground goes under everything");
         }
+    }
+}
+
+/// #4661: a colour tolerance joins near colours into one.
+#[cfg(test)]
+mod color_tolerance_tests {
+    use super::*;
+
+    /// Two greys a little apart, each a solid half, saved as a JPEG.
+    fn two_greys() -> RgbaImage {
+        let img = RgbaImage::from_fn(160, 120, |x, _| {
+            let g = if x < 80 { 118 } else { 134 };
+            Rgba([g, g, g + 2, 255])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 60)
+            .encode_image(&image::DynamicImage::ImageRgba8(img).to_rgb8())
+            .unwrap();
+        image::load_from_memory(&jpeg).unwrap().to_rgba8()
+    }
+
+    fn colors_of(t: &[Traced]) -> usize {
+        let mut c: Vec<[u8; 3]> = t.iter().map(|t| t.color.to_rgb8()).collect();
+        c.sort_unstable();
+        c.dedup();
+        c.len()
+    }
+
+    #[test]
+    fn a_tolerance_makes_near_colours_one() {
+        let img = two_greys();
+        let mut s = Preset::Logo.settings();
+        s.remove = Remove::None;
+        let plain = trace(&img, &s);
+        assert_eq!(colors_of(&plain), 2, "two solid greys are both meant");
+        s.color_tolerance = 8.0;
+        let joined = trace(&img, &s);
+        assert_eq!(colors_of(&joined), 1);
+        // A colour far beyond the tolerance stays apart.
+        let far = RgbaImage::from_fn(160, 120, |x, _| {
+            if x < 80 {
+                Rgba([20, 20, 20, 255])
+            } else {
+                Rgba([230, 230, 230, 255])
+            }
+        });
+        assert_eq!(colors_of(&trace(&far, &s)), 2);
+        assert_eq!(tolerance_reach(0.0), 0.0);
+        assert!((tolerance_reach(10.0) - 44.17).abs() < 0.01);
+        assert_eq!(tolerance_reach(f64::NAN), 0.0);
+    }
+
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+    use image::{ImageBuffer, Rgba};
+    use tracedraw_core::geometry::Shape as _;
+
+    /// A drawing of three flat colours.
+    fn logo_image() -> RgbaImage {
+        ImageBuffer::from_fn(200, 200, |x, y| {
+            let d = (x as f64 - 100.0).hypot(y as f64 - 100.0);
+            if d < 40.0 {
+                Rgba([220, 30, 30, 255])
+            } else if d < 70.0 {
+                Rgba([20, 60, 160, 255])
+            } else {
+                Rgba([255, 255, 255, 255])
+            }
+        })
+    }
+
+    /// A picture like a photo: colours that change everywhere, grain on
+    /// top, and a pale grainy backdrop round the border.
+    fn photo_like(n: u32) -> RgbaImage {
+        let grain = |x: u32, y: u32, k: u32| -> i32 {
+            let h = (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ k.wrapping_mul(83_492_791))
+                .wrapping_mul(2_654_435_761);
+            ((h >> 24) % 17) as i32 - 8
+        };
+        ImageBuffer::from_fn(n, n, |x, y| {
+            let edge = n / 10;
+            let inside = x >= edge && y >= edge && x < n - edge && y < n - edge;
+            let base = if inside {
+                [
+                    30 + (x * 160 / n) as i32,
+                    50 + (y * 150 / n) as i32,
+                    200 - ((x + y) * 70 / n) as i32,
+                ]
+            } else {
+                [236, 234, 230]
+            };
+            let c = |k: usize| (base[k] + grain(x, y, k as u32)).clamp(0, 255) as u8;
+            Rgba([c(0), c(1), c(2), 255])
+        })
+    }
+
+    /// A photo is told from a drawing by its many colours and its grain
+    /// (#5085): flat art is no photo, and saved with lossy compression
+    /// it counts as compressed, not as a photo.
+    #[test]
+    fn a_photo_is_told_from_a_drawing() {
+        assert!(is_photo(&photo_like(256)));
+        assert!(!is_compressed(&photo_like(256)));
+        assert!(!is_photo(&logo_image()));
+        assert!(!is_compressed(&logo_image()));
+        // Too small to tell: no photo.
+        assert!(!is_photo(&photo_like(8)));
+        // A flat drawing with ripples beside its edge.
+        let rippled: RgbaImage = ImageBuffer::from_fn(200, 200, |x, y| {
+            let v = if x < 100 { 250 } else { 20 };
+            let near = (x as i32 - 100).abs() < 12;
+            let ripple = if near && (x + y) % 2 == 0 { 9 } else { 0 };
+            let v = if x < 100 { v - ripple } else { v + ripple };
+            Rgba([v as u8, v as u8, v as u8, 255])
+        });
+        assert!(!is_photo(&rippled));
+        assert!(is_compressed(&rippled));
+    }
+
+    /// The preset that chooses by itself takes a photo's colours for a
+    /// photo, and keeps its own for a drawing (#5085).
+    #[test]
+    fn the_automatic_preset_takes_photo_colours_for_a_photo() {
+        let own = Preset::Optimized.settings();
+        let photo = Preset::HighQualityImage.settings();
+        let s = optimize(&photo_like(256), &own, None).expect("not cancelled");
+        assert_eq!(s.colors, photo.colors);
+        assert_eq!(s.smoothing, photo.smoothing);
+        let s = optimize(&logo_image(), &own, None).expect("not cancelled");
+        assert_eq!(s.colors, own.colors);
+        // Colours the user set are kept.
+        let mut set = own.clone();
+        set.colors = 12;
+        let s = optimize(&photo_like(256), &set, None).expect("not cancelled");
+        assert_eq!(s.colors, 12);
+    }
+
+    /// A photo's pale backdrop is part of the picture: it is traced,
+    /// not removed as a background (#5085).
+    #[test]
+    fn a_photo_keeps_its_backdrop() {
+        let img = photo_like(256);
+        let t = trace(&img, &Preset::HighQualityImage.settings());
+        let corner = tracedraw_core::geometry::Point::new(4.5, 4.5);
+        assert!(
+            t.iter().any(|s| s.path.contains(corner)),
+            "nothing drawn over the backdrop"
+        );
+    }
+
+    /// The grain inside a surface is evened out and the edge between
+    /// two surfaces stays as sharp as it was.
+    #[test]
+    fn evening_removes_grain_and_keeps_edges() {
+        let img: RgbaImage = ImageBuffer::from_fn(40, 20, |x, y| {
+            let base: i32 = if x < 20 { 60 } else { 190 };
+            let g = ((x * 7 + y * 13) % 11) as i32 - 5;
+            let v = (base + g) as u8;
+            Rgba([v, v, v, 255])
+        });
+        let out = evened(&img, None).expect("not cancelled");
+        let spread = |im: &RgbaImage, x0: u32, x1: u32| {
+            let vals: Vec<i32> = (x0..x1)
+                .flat_map(|x| (3..17).map(move |y| (x, y)))
+                .map(|(x, y)| im.get_pixel(x, y)[0] as i32)
+                .collect();
+            vals.iter().max().copied().unwrap_or(0) - vals.iter().min().copied().unwrap_or(0)
+        };
+        assert!(spread(&out, 3, 17) < spread(&img, 3, 17) / 2);
+        assert!(spread(&out, 23, 37) < spread(&img, 23, 37) / 2);
+        // The step from one side to the other is as high as before.
+        let step = out.get_pixel(20, 10)[0] as i32 - out.get_pixel(19, 10)[0] as i32;
+        assert!(step > 115, "the edge was blurred: {step}");
+        assert_eq!(out.get_pixel(5, 5)[3], 255);
+    }
+
+    /// In a compressed picture a small patch inside one colour, within
+    /// a few pixels of an edge and no more unlike its surround than the
+    /// colour across the edge, is a ripple and joins the surround; far
+    /// from every edge, or brighter than anything near (a glint), it
+    /// stays, and so do all in a picture that is not compressed.
+    #[test]
+    fn ripples_beside_an_edge_join_what_surrounds_them() {
+        let (w, h) = (40usize, 12usize);
+        let palette = [[250, 250, 250], [20, 20, 20], [200, 200, 200], [255, 40, 40]];
+        let base: Vec<usize> = (0..w * h).map(|i| (i % w >= 30) as usize).collect();
+        let mut labels = base.clone();
+        // A grey ripple 3 px from the edge, the same grey far from it,
+        // and a patch inside the dark side more unlike it than the white
+        // across the edge is.
+        labels[3 * w + 26] = 2;
+        labels[4 * w + 26] = 2;
+        labels[8 * w + 5] = 2;
+        labels[6 * w + 34] = 3;
+        let marked = labels.clone();
+        join_edge_specks(&mut labels, w, h, &palette, 12, true);
+        assert_eq!(labels[3 * w + 26], 0);
+        assert_eq!(labels[4 * w + 26], 0);
+        assert_eq!(labels[8 * w + 5], 2, "far from every edge");
+        assert_eq!(labels[6 * w + 34], 3, "a colour of its own");
+        let mut plain = marked.clone();
+        join_edge_specks(&mut plain, w, h, &palette, 12, false);
+        assert_eq!(plain, marked);
     }
 }

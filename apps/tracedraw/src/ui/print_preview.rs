@@ -3,6 +3,7 @@
 //! and the print options at hand beside them (see
 //! `docs/behavior/printing.md`, Print Preview).
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::export::{plate_page, plates, print_sheets};
 use crate::i18n::{tr, trf};
@@ -16,6 +17,12 @@ use tracedraw_core::Document;
 /// and what was last built from them.
 pub struct PrintPreview {
     pub st: PrintState,
+    /// Opened from the Print dialog: Close goes back to it, with the
+    /// choices made here (#4531), not straight to the drawing.
+    pub back_to_print: bool,
+    /// How far the drawing runs past its pages (#4071), worked out for
+    /// the drawing's revision it holds.
+    pub overhang: Option<(u64, f64)>,
     /// Index of the sheet shown.
     pub sheet: usize,
     /// With Print separations on, the plate of the sheet shown: 0 the
@@ -115,6 +122,8 @@ impl PrintPreview {
     pub fn new(st: PrintState) -> Self {
         PrintPreview {
             st,
+            back_to_print: false,
+            overhang: None,
             sheet: 0,
             plate: 0,
             inks: Vec::new(),
@@ -255,6 +264,8 @@ fn settings_key(st: &PrintState) -> String {
     let mut st = st.clone();
     st.preflight = None;
     st.copies = 1;
+    // The tiles on the page change no sheet.
+    st.show_tiles = false;
     // Naming, deleting or choosing a layout preset changes no sheet.
     st.layout_preset.clear();
     st.layout_preset_typed = None;
@@ -512,6 +523,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut close = false;
     let mut print = false;
     let mut print_one = false;
+    let mut print_close = false;
     let ctx = ui.ctx().clone();
 
     egui::Panel::top("print_preview_bar")
@@ -541,11 +553,25 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.allocate_ui_with_layout(row, wrapped, |ui| {
                     // Whole labels go to the next row, never half of one.
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    if ui.button(tr("dialog.print")).clicked() {
+                    // Print leaves the preview open, so pages can go out
+                    // one at a time; Print and Close closes it (#4072).
+                    if ui
+                        .ibutton("dialog.print")
+                        .rich_tip(tr("print.print_keep_tip"))
+                        .clicked()
+                    {
                         print = true;
                     }
                     if ui
-                        .button(tr("print.print_sheet"))
+                        .ibutton("print.print_and_close")
+                        .rich_tip(tr("print.print_and_close_tip"))
+                        .clicked()
+                    {
+                        print = true;
+                        print_close = true;
+                    }
+                    if ui
+                        .ibutton("print.print_sheet")
                         .rich_tip(tr("print.print_sheet_tip"))
                         .clicked()
                     {
@@ -640,7 +666,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             zoom_at(&mut pv, center, center, ZOOM_STEP);
                         }
                         if ui
-                            .button(tr("print.fit"))
+                            .ibutton("print.fit")
                             .rich_tip(tr("print.fit_tip"))
                             .clicked()
                         {
@@ -648,7 +674,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             pv.pan = egui::Vec2::ZERO;
                         }
                         if ui
-                            .button(tr("print.fit_width"))
+                            .ibutton("print.fit_width")
                             .rich_tip(tr("print.fit_width_tip"))
                             .clicked()
                         {
@@ -663,7 +689,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     ui.separator();
                     // What the view shows: the rulers, the strip of
                     // sheets and the options panel.
-                    ui.menu_button(tr("print.view"), |ui| {
+                    ui.imenu_button("print.view", |ui| {
                         ui.checkbox(&mut pv.rulers, tr("menu.view.rulers"));
                         ui.checkbox(&mut pv.strip, tr("print.show_strip"))
                             .rich_tip(tr("print.show_strip_tip"));
@@ -827,6 +853,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             .rich_tip(crate::ui::tips::keyed("print.skip_empty_plates"));
                     });
                 }
+                let rev = app.engine.revision();
+                let overhang = match pv.overhang {
+                    Some((r, v)) if r == rev => v,
+                    _ => {
+                        let v = crate::export::page_overhang(app.doc());
+                        pv.overhang = Some((rev, v));
+                        v
+                    }
+                };
                 let st = &mut pv.st;
                 egui::Grid::new("print_preview_marks")
                     .num_columns(2)
@@ -847,6 +882,25 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         });
                         ui.checkbox(&mut st.crop_marks, tr("dialog.crop_marks"));
                         ui.end_row();
+                        // Objects run past the pages but Bleed is off: the
+                        // print cuts them at the page edge, where the crop
+                        // marks are, so the marks seem to sit on their
+                        // edge (#4071). One click prints the bleed.
+                        if !st.bleed && overhang > 0.05 {
+                            let label = trf(
+                                "print.use_bleed",
+                                &[("n", &format!("{overhang:.1}"))],
+                            );
+                            if ui
+                                .add(crate::ui::btn_icons::Ib::with_text("print.use_bleed_title", label))
+                                .rich_tip(crate::ui::tips::pair("print.use_bleed_title", "print.use_bleed_desc"))
+                                .clicked()
+                            {
+                                st.bleed = true;
+                                st.bleed_limit = overhang;
+                            }
+                            ui.end_row();
+                        }
                         ui.checkbox(&mut st.registration_marks, tr("dialog.registration_marks"));
                         ui.checkbox(&mut st.color_bars, tr("print.color_bars"));
                         ui.end_row();
@@ -938,7 +992,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     if ui
                         .add_enabled(
                             st.art_stretch != (1.0, 1.0),
-                            egui::Button::new(tr("print.art_reset")).small(),
+                            crate::ui::btn_icons::Ib::new("print.art_reset").small(),
                         )
                         .clicked()
                     {
@@ -967,7 +1021,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                     let turned = *rotation_of(st, chosen) != 0.0;
                     if ui
-                        .add_enabled(turned, egui::Button::new(tr("print.art_reset")).small())
+                        .add_enabled(turned, crate::ui::btn_icons::Ib::new("print.art_reset").small())
                         .clicked()
                     {
                         *rotation_of(st, chosen) = 0.0;
@@ -1042,7 +1096,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     if ui
                         .add_enabled(
                             st.art_offset != (0.0, 0.0),
-                            egui::Button::new(tr("print.art_reset")).small(),
+                            crate::ui::btn_icons::Ib::new("print.art_reset").small(),
                         )
                         .clicked()
                     {
@@ -1762,11 +1816,27 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             app.settings.printing.remember(&pv.st);
             app.settings.save();
         }
-        close = true;
+        close |= print_close;
     }
     if !close {
         app.print_preview = Some(pv);
+    } else if pv.back_to_print && !print_close {
+        // Back to the Print dialog it was opened from (#4531).
+        app.dialog = crate::ui::dialogs::Dialog::Print(pv.st);
     }
+}
+
+/// The window asked to close while Print Preview is open: the preview
+/// closes instead, back to the Print dialog when it was opened from
+/// there (#4531). Whether there was a preview to close.
+pub fn close_on_window_close(app: &mut App) -> bool {
+    let Some(pv) = app.print_preview.take() else {
+        return false;
+    };
+    if pv.back_to_print {
+        app.dialog = crate::ui::dialogs::Dialog::Print(pv.st);
+    }
+    true
 }
 
 /// Every page on a sheet with its place: the page's clip frame and its
@@ -2135,6 +2205,117 @@ fn clamp_pan(pan: egui::Vec2, area: egui::Rect, sheet: egui::Vec2) -> egui::Vec2
     let room = (area.size() + sheet) * 0.5 - egui::vec2(40.0, 40.0);
     let room = room.max(egui::Vec2::ZERO);
     egui::vec2(pan.x.clamp(-room.x, room.x), pan.y.clamp(-room.y, room.y))
+}
+
+/// The Print dialog's own preview beside its settings (#4837): the
+/// sheets as the print makes them, built again when a setting changes,
+/// one at a time.
+#[derive(Default)]
+pub struct InlinePreview {
+    key: String,
+    sheets: Document,
+    pub sheet: usize,
+    /// The picture of a sheet: its index, the pixels per millimetre it
+    /// was drawn at, the texture.
+    texture: Option<(usize, u32, egui::TextureHandle)>,
+}
+
+/// The size of the Print dialog's preview, points.
+pub const INLINE_SIZE: egui::Vec2 = egui::vec2(300.0, 350.0);
+
+/// The Print dialog's preview (#4837), turned on by its Preview button:
+/// the sheet shown as it prints with these settings, the page through
+/// the sheets under it.
+pub fn inline_preview(app: &mut App, ui: &mut Ui, st: &PrintState) {
+    let mut probe = st.clone();
+    // The tab shown changes no sheet.
+    probe.tab = 0;
+    // A change to the drawing, or another drawing, builds them again too.
+    let key = format!(
+        "{:?} {} {}",
+        app.engine.instance(),
+        app.engine.revision(),
+        settings_key(&probe)
+    );
+    let mut ip = app.print_inline.take().unwrap_or_default();
+    if ip.key != key {
+        ip.sheets = print_sheets(app, st);
+        ip.key = key;
+        ip.texture = None;
+    }
+    let n = ip.sheets.pages.len();
+    ip.sheet = ip.sheet.min(n.saturating_sub(1));
+    ui.vertical(|ui| {
+        let (area, _) = ui.allocate_exact_size(INLINE_SIZE, egui::Sense::hover());
+        let painter = ui.painter_at(area);
+        painter.rect_filled(area, 0.0, Tokens::menu_bar());
+        if let Some(page) = ip.sheets.pages.get(ip.sheet) {
+            let size = page.size;
+            let zoom = fit_zoom(area, size) * 1.6;
+            let zoom = zoom.min(fit_zoom(area.expand(14.0), size));
+            let w = (size.width * zoom) as f32;
+            let h = (size.height * zoom) as f32;
+            let sheet = egui::Rect::from_center_size(area.center(), egui::vec2(w, h));
+            let ppp = ui.ctx().pixels_per_point();
+            let px = (zoom * f64::from(ppp)).max(0.05);
+            let px_key = (px * 1000.0).round() as u32;
+            if ip
+                .texture
+                .as_ref()
+                .is_none_or(|(i, k, _)| *i != ip.sheet || *k != px_key)
+            {
+                let whole =
+                    tracedraw_core::geometry::Rect::new(0.0, 0.0, size.width, size.height);
+                ip.texture = render_part(page, whole, px).map(|img| {
+                    let tex = ui.ctx().load_texture(
+                        "print_inline_preview",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    (ip.sheet, px_key, tex)
+                });
+            }
+            painter.rect_filled(sheet, 0.0, egui::Color32::WHITE);
+            if let Some((_, _, tex)) = &ip.texture {
+                painter.image(
+                    tex.id(),
+                    sheet,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            painter.rect_stroke(
+                sheet,
+                0.0,
+                egui::Stroke::new(1.0, Tokens::border()),
+                egui::StrokeKind::Outside,
+            );
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(ip.sheet > 0, egui::Button::new("<"))
+                .rich_tip(tr("status.previous_page"))
+                .clicked()
+            {
+                ip.sheet -= 1;
+            }
+            ui.label(trf(
+                "print.sheet_of",
+                &[
+                    ("n", &(ip.sheet + 1).min(n).to_string()),
+                    ("total", &n.to_string()),
+                ],
+            ));
+            if ui
+                .add_enabled(ip.sheet + 1 < n, egui::Button::new(">"))
+                .rich_tip(tr("status.next_page"))
+                .clicked()
+            {
+                ip.sheet += 1;
+            }
+        });
+    });
+    app.print_inline = Some(ip);
 }
 
 /// The part `part` (mm, y up) of the sheet as a bitmap of `px_per_mm`
@@ -2626,12 +2807,14 @@ mod tests {
             shapes.iter().for_each(|c| walk(&c.shape, &mut out));
             out
         };
+        // A window wide enough for the whole bar, with the pictures of
+        // its buttons, on one row.
         for _ in 0..200 {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(1400.0, 900.0),
+                        egui::vec2(1600.0, 900.0),
                     )),
                     ..Default::default()
                 },
@@ -2655,7 +2838,7 @@ mod tests {
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1400.0, 900.0),
+                    egui::vec2(1600.0, 900.0),
                 )),
                 ..Default::default()
             },
@@ -2668,6 +2851,9 @@ mod tests {
         let copies = at(&tr("print.number_of_copies")).expect("the copies");
         let all_pages = at(&tr("dialog.all_pages")).expect("the other options");
         let print = at(&tr("dialog.print")).expect("the Print button");
+        // Print keeps the preview open; Print and Close beside it (#4072).
+        let and_close = at(&tr("print.print_and_close")).expect("Print and Close");
+        assert!((and_close.y - print.y).abs() < 8.0 && and_close.x > print.x);
         // In the top bar, after Print, the left panel starting with the
         // pages to print (#953).
         assert!((printer.y - print.y).abs() < 8.0, "{printer:?} {print:?}");
@@ -3078,7 +3264,7 @@ mod tests {
         let size = crate::splash::DEFAULT_SIZE;
         for code in [
             "en", "es", "pt-BR", "fr", "de", "it", "nl", "pl", "cs", "ru", "tr", "id", "ar", "hi",
-            "bn", "ja", "zh-CN", "zh-TW", "lo", "vi",
+            "bn", "ja", "zh-CN", "zh-TW", "lo", "vi", "eo",
         ] {
             crate::i18n::with_thread_language(code, || {
                 let ctx = crate::theme::ui_context();
@@ -3615,6 +3801,94 @@ mod tests {
         app.print_preview(Some(PrintState::default()));
         let pv = app.print_preview.as_ref().expect("and again");
         assert!(pv.strip && !pv.rulers);
+    }
+
+    /// #4531: the preview's close button sits beside the window's; a
+    /// click on the window's closes the preview, not the program.
+    #[test]
+    fn closing_the_window_closes_the_preview_first() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.print_preview(Some(PrintState::default()));
+        if let Some(pv) = app.print_preview.as_mut() {
+            pv.back_to_print = true;
+            pv.st.copies = 2;
+        }
+        let close = |app: &mut App| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+            let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose))
+        };
+        assert!(close(&mut app), "the window stays");
+        assert!(app.print_preview.is_none(), "the preview closed");
+        match &app.dialog {
+            crate::ui::dialogs::Dialog::Print(st) => assert_eq!(st.copies, 2),
+            _ => panic!("the Print dialog is back"),
+        }
+        assert!(!app.quit_now);
+        // With no preview open the window closes as before.
+        app.dialog = crate::ui::dialogs::Dialog::None;
+        assert!(!close(&mut app));
+    }
+
+    /// Print Preview opened from the Print dialog goes back to it when
+    /// closed, with the choices made in the preview (#4531); opened from
+    /// the menu it goes back to the drawing.
+    #[test]
+    fn closing_a_preview_opened_from_print_goes_back_to_print() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let esc = |app: &mut App| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| show(app, ui),
+            );
+            out.textures_delta.clear();
+        };
+        app.print_preview(Some(PrintState::default()));
+        if let Some(pv) = app.print_preview.as_mut() {
+            pv.back_to_print = true;
+            pv.st.copies = 3;
+        }
+        esc(&mut app);
+        assert!(app.print_preview.is_none());
+        match &app.dialog {
+            crate::ui::dialogs::Dialog::Print(st) => assert_eq!(st.copies, 3),
+            _ => panic!("the Print dialog is back"),
+        }
+        app.dialog = crate::ui::dialogs::Dialog::None;
+        app.print_preview(Some(PrintState::default()));
+        esc(&mut app);
+        assert!(app.print_preview.is_none());
+        assert!(matches!(app.dialog, crate::ui::dialogs::Dialog::None));
     }
 
     /// A zoom keeps the sheet point under the pointer where it is, and a

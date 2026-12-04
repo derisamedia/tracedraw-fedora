@@ -1,6 +1,7 @@
 //! File > Preflight: the issues the preflight finds (`preflight.rs`), the
 //! hint for the one picked, and the checks to run with their thresholds.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::preflight::{self, Check, Issue, PreflightPrefs, Severity};
@@ -16,6 +17,9 @@ pub struct PreflightState {
     pub selected: Option<Row>,
     /// The kinds of issue opened to show their objects.
     pub open: Vec<Check>,
+    /// The issues (their indexes) opened to show the objects inside their
+    /// group or clip frame (#4514).
+    pub open_issues: Vec<usize>,
     /// The preferences the issues were found with; `None` before the first
     /// run.
     ran_with: Option<PreflightPrefs>,
@@ -27,6 +31,9 @@ pub struct PreflightState {
 pub enum Row {
     Group(Check),
     Issue(usize),
+    /// An object inside an issue's group or clip frame: the issue's index
+    /// and the object's place in its `inner` list (#4514).
+    Inner(usize, usize),
 }
 
 /// Kinds with at most this many issues start opened.
@@ -39,10 +46,13 @@ impl PreflightState {
         self.issues = issues_of(app);
         self.ran_with = Some(app.settings.preflight.clone());
         let n = self.issues.len();
-        if let Some(Row::Issue(i)) = self.selected {
-            if i >= n {
-                self.selected = None;
+        self.open_issues.retain(|i| *i < n);
+        match self.selected {
+            Some(Row::Issue(i)) if i >= n => self.selected = None,
+            Some(Row::Inner(i, k)) if self.issues.get(i).is_none_or(|x| k >= x.inner.len()) => {
+                self.selected = None
             }
+            _ => {}
         }
         if first {
             self.open = Check::ALL
@@ -71,10 +81,42 @@ impl PreflightState {
             }
             rows.push(Row::Group(c));
             if self.open.contains(&c) {
-                rows.extend(of_kind);
+                for row in of_kind {
+                    rows.push(row);
+                    if let Row::Issue(n) = row {
+                        if self.open_issues.contains(&n) {
+                            let inner = self.issues[n].inner.len();
+                            rows.extend((0..inner).map(|k| Row::Inner(n, k)));
+                        }
+                    }
+                }
             }
         }
         rows
+    }
+
+    /// Open or close an issue to show the objects inside its group or
+    /// clip frame (#4514).
+    pub fn toggle_issue(&mut self, n: usize) {
+        if let Some(i) = self.open_issues.iter().position(|o| *o == n) {
+            self.open_issues.remove(i);
+        } else {
+            self.open_issues.push(n);
+        }
+    }
+
+    /// The issue a row is about, aimed at the object the row names: for
+    /// an object inside a group or frame, that object (#4514).
+    pub fn target(&self, row: Row) -> Option<Issue> {
+        match row {
+            Row::Group(_) => None,
+            Row::Issue(i) => self.issues.get(i).cloned(),
+            Row::Inner(i, k) => {
+                let mut issue = self.issues.get(i)?.clone();
+                issue.shape = Some(*issue.inner.get(k)?);
+                Some(issue)
+            }
+        }
     }
 
     /// Open or close a kind of issue.
@@ -182,7 +224,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, st: &mut PreflightState, close
         // The hint for the picked issue.
         let check = match st.selected {
             Some(Row::Group(c)) => Some(c),
-            Some(Row::Issue(i)) => st.issues.get(i).map(|i| i.check),
+            Some(Row::Issue(i) | Row::Inner(i, _)) => st.issues.get(i).map(|i| i.check),
             None => None,
         };
         let hint = check
@@ -205,15 +247,34 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, st: &mut PreflightState, close
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button(tr("preflight.refresh")).clicked() {
+            if ui.ibutton("preflight.refresh").clicked() {
                 st.refresh(app);
+            }
+            // Locate object (#4267): to the picked issue's object, zoomed
+            // to fit it in the window, to fix it at once.
+            let picked = st.selected.and_then(|row| st.target(row));
+            let can = picked
+                .as_ref()
+                .and_then(|i| i.shape)
+                .is_some_and(|id| app.doc().find_shape(id).is_some());
+            if ui
+                .add_enabled(can, crate::ui::btn_icons::Ib::new("preflight.locate"))
+                .rich_tip(crate::ui::tips::keyed("preflight.locate"))
+                .clicked()
+            {
+                if let Some(issue) = picked {
+                    locate_issue(app, &issue);
+                }
             }
             let label = if st.settings_open {
                 tr("preflight.hide_settings")
             } else {
                 tr("preflight.show_settings")
             };
-            if ui.button(label).clicked() {
+            if ui
+                .add(crate::ui::btn_icons::Ib::with_text("preflight.show_settings", label))
+                .clicked()
+            {
                 st.settings_open = !st.settings_open;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -282,6 +343,8 @@ fn issue_table(app: &mut App, ui: &mut Ui, st: &mut PreflightState) {
     let rows = st.rows();
     let list_h = ROW_H * 10.0;
     let mut clicked = None;
+    let mut located = None;
+    let mut arrow = None;
     egui::Frame::new()
         .fill(crate::theme::Tokens::field())
         .stroke(Stroke::new(1.0, crate::theme::Tokens::control_border()))
@@ -355,6 +418,29 @@ fn issue_table(app: &mut App, ui: &mut Ui, st: &mut PreflightState) {
                                     .and_then(|id| app.doc().find_shape(id))
                                     .map(crate::ui::objects_docker::object_label)
                                     .unwrap_or_default();
+                                // Inside a group or clip frame: an arrow opens
+                                // the objects that have the problem (#4514).
+                                if !issue.inner.is_empty() {
+                                    let a = pos2(r.left() + col_x(1) + 6.0, r.center().y);
+                                    let pts = if st.open_issues.contains(&i) {
+                                        vec![
+                                            a + vec2(-3.0, -1.5),
+                                            a + vec2(3.0, -1.5),
+                                            a + vec2(0.0, 2.0),
+                                        ]
+                                    } else {
+                                        vec![
+                                            a + vec2(-1.5, -3.0),
+                                            a + vec2(2.0, 0.0),
+                                            a + vec2(-1.5, 3.0),
+                                        ]
+                                    };
+                                    p.add(egui::Shape::convex_polygon(
+                                        pts,
+                                        Tokens::text_dim(),
+                                        Stroke::NONE,
+                                    ));
+                                }
                                 cell(
                                     p,
                                     r,
@@ -376,19 +462,60 @@ fn issue_table(app: &mut App, ui: &mut Ui, st: &mut PreflightState) {
                                     false,
                                 );
                             }
+                            Row::Inner(i, k) => {
+                                let Some(id) =
+                                    st.issues.get(i).and_then(|x| x.inner.get(k)).copied()
+                                else {
+                                    continue;
+                                };
+                                let object = app
+                                    .doc()
+                                    .find_shape(id)
+                                    .map(crate::ui::objects_docker::object_label)
+                                    .unwrap_or_default();
+                                cell(
+                                    p,
+                                    r,
+                                    col_x(1) + 26.0,
+                                    COLS[1] - 26.0,
+                                    &tr("preflight.inside"),
+                                    Tokens::text_dim(),
+                                    false,
+                                );
+                                cell(p, r, col_x(3), COLS[3] + COLS[4], &object, Tokens::text(), false);
+                            }
                         }
                         if resp.clicked() {
                             clicked = Some(*row);
+                            // A click on an issue's arrow opens or closes
+                            // the objects inside it.
+                            if let (Row::Issue(i), Some(pos)) = (*row, resp.interact_pointer_pos()) {
+                                let has_inner =
+                                    st.issues.get(i).is_some_and(|x| !x.inner.is_empty());
+                                if has_inner && pos.x < r.left() + col_x(1) + 14.0 {
+                                    arrow = Some(i);
+                                }
+                            }
+                        }
+                        if resp.double_clicked() {
+                            located = Some(*row);
                         }
                     }
                 });
         });
+    // A double click locates the object, as the Locate object button.
+    if let Some(issue) = located.and_then(|row| st.target(row)) {
+        locate_issue(app, &issue);
+    }
+    if let Some(i) = arrow {
+        st.toggle_issue(i);
+    }
     if let Some(row) = clicked {
         st.selected = Some(row);
         match row {
             Row::Group(c) => st.toggle(c),
-            Row::Issue(i) => {
-                if let Some(issue) = st.issues.get(i).cloned() {
+            Row::Issue(_) | Row::Inner(..) => {
+                if let Some(issue) = st.target(row) {
                     show_issue(app, &issue);
                 }
             }
@@ -408,6 +535,21 @@ pub fn show_issue(app: &mut App, issue: &Issue) {
             app.select(vec![id]);
         }
     }
+}
+
+/// Locate object (#4267): go to the issue's page, select its object and
+/// zoom to fit it in the window. False when the issue has no object
+/// left in the drawing.
+pub fn locate_issue(app: &mut App, issue: &Issue) -> bool {
+    show_issue(app, issue);
+    let Some(id) = issue.shape else {
+        return false;
+    };
+    if !app.selection.contains(&id) {
+        return false;
+    }
+    app.zoom_to_selection();
+    true
 }
 
 /// The checks to run, in two columns, and the thresholds.
@@ -479,7 +621,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
         0.0..=5.0,
         "mm",
     );
-    if ui.button(tr("preflight.defaults")).clicked() {
+    if ui.ibutton("preflight.defaults").clicked() {
         *prefs = PreflightPrefs::default();
     }
 }
@@ -517,6 +659,13 @@ mod tests {
         let issue = st.issues[0].clone();
         show_issue(&mut app, &issue);
         assert_eq!(app.selection, vec![id]);
+        // Locate object zooms to the object, off the page here (#4267).
+        app.select(Vec::new());
+        app.canvas_rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        assert!(locate_issue(&mut app, &issue));
+        assert_eq!(app.selection, vec![id]);
+        let centre = app.view.to_screen(tracedraw_core::geometry::Point::new(205.0, 15.0));
+        assert!(app.canvas_rect.contains(centre), "{centre:?} {:?}", app.canvas_rect);
         let ctx = crate::theme::ui_context();
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
@@ -532,5 +681,54 @@ mod tests {
             out.textures_delta.clear();
         }
         assert_eq!(summary(&[]), tr("preflight.none"));
+    }
+
+    /// #4514: an issue inside a group opens to list the object inside,
+    /// and picking that row selects and locates the object itself.
+    #[test]
+    fn an_issue_inside_a_group_opens_to_its_object() {
+        let mut app = App::headless();
+        let mut doc = Document::new("t", Size::new(100.0, 100.0));
+        let rect = |x: f64| ShapeKind::Rect {
+            rect: tracedraw_core::Rect::new(x, 10.0, x + 10.0, 20.0),
+            radius: 0.0,
+            corners: None,
+        };
+        let mut a = tracedraw_core::Shape::new(doc.ids_mut().shape(), rect(10.0));
+        a.stroke = None;
+        let mut b = tracedraw_core::Shape::new(doc.ids_mut().shape(), rect(200.0));
+        b.stroke = Some(tracedraw_core::Stroke::hairline(tracedraw_core::Color::BLACK));
+        let bid = b.id;
+        let mut g = tracedraw_core::Shape::new(
+            doc.ids_mut().shape(),
+            ShapeKind::Group {
+                children: vec![a, b],
+            },
+        );
+        g.stroke = None;
+        let gid = g.id;
+        doc.pages[0].layers[0].shapes.push(g);
+        app.open_document(doc, None);
+        let mut st = PreflightState::default();
+        st.refresh(&app);
+        let n = st
+            .issues
+            .iter()
+            .position(|i| i.check == Check::ThinOutline)
+            .expect("thin outline");
+        assert_eq!(st.issues[n].shape, Some(gid));
+        if !st.open.contains(&Check::ThinOutline) {
+            st.toggle(Check::ThinOutline);
+        }
+        assert!(!st.rows().contains(&Row::Inner(n, 0)));
+        st.toggle_issue(n);
+        assert!(st.rows().contains(&Row::Inner(n, 0)));
+        let issue = st.target(Row::Inner(n, 0)).expect("an object");
+        assert_eq!(issue.shape, Some(bid));
+        app.canvas_rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        assert!(locate_issue(&mut app, &issue));
+        assert_eq!(app.selection, vec![bid]);
+        // The group's own row still picks the whole group.
+        assert_eq!(st.target(Row::Issue(n)).and_then(|i| i.shape), Some(gid));
     }
 }

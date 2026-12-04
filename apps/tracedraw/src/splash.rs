@@ -57,6 +57,27 @@ pub const SHOWN_FRAMES: u32 = 3;
 /// (#1911).
 pub const SHOWN_SECONDS: f64 = 0.1;
 
+/// The splash opens above every window (#4584): started while other
+/// windows are open, it showed for a moment and went behind them. Once it
+/// has had the focus and loses it (the user clicked another window), it
+/// becomes an ordinary window, so the window clicked comes in front.
+/// Returns the command to send this frame, if any.
+pub fn splash_level(
+    had_focus: &mut bool,
+    let_go: &mut bool,
+    focused: Option<bool>,
+) -> Option<egui::ViewportCommand> {
+    match focused {
+        Some(true) => *had_focus = true,
+        Some(false) if *had_focus && !*let_go => {
+            *let_go = true;
+            return Some(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        }
+        _ => {}
+    }
+    None
+}
+
 /// What the shell does after a splash frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -89,9 +110,17 @@ pub struct Splash {
     frames: u32,
     first_time: Option<f64>,
     icon: Option<TextureHandle>,
+    /// The least time the splash stays up, in seconds (Options > General,
+    /// #4340): 0 lets it go as soon as the editor can be built.
+    least_seconds: f64,
     /// F8 was held while the splash showed: the editor asks whether to
     /// reset every preference.
     pub reset_requested: bool,
+    /// The splash window had the keyboard focus (#4584): it stays above
+    /// other windows until the user clicks one of them.
+    had_focus: bool,
+    /// The splash dropped to an ordinary window (#4584).
+    let_go: bool,
 }
 
 impl Splash {
@@ -121,8 +150,18 @@ impl Splash {
             frames: 0,
             first_time: None,
             icon: brand::icon(ctx),
+            least_seconds: 0.0,
             reset_requested: false,
+            had_focus: false,
+            let_go: false,
         }
+    }
+
+    /// Keep the splash up for at least `seconds` (#4340), read from the
+    /// first frame shown; past [`MAX_LEAST_SECONDS`] it is held to that.
+    pub fn at_least(mut self, seconds: f64) -> Self {
+        self.least_seconds = least_seconds(seconds);
+        self
     }
 
     /// Draw one splash frame in `ui` (the whole window); returns
@@ -133,6 +172,13 @@ impl Splash {
             self.reset_requested = true;
         }
         self.frames = self.frames.saturating_add(1);
+        if self.frames == 1 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        let focused = ctx.input(|i| i.viewport().focused);
+        if let Some(cmd) = splash_level(&mut self.had_focus, &mut self.let_go, focused) {
+            ctx.send_viewport_cmd(cmd);
+        }
         let now = ctx.input(|i| i.time);
         let shown_for = now - *self.first_time.get_or_insert(now);
         if self.frames_with_fonts.is_none() && self.fonts.is_finished() {
@@ -160,7 +206,10 @@ impl Splash {
             // The editor is built in the next frame, with this one on the
             // screen meanwhile; it is a splash frame only once the window
             // has been shown for a few (#1911).
-            if self.last_frame_drawn && splash_seen(self.frames, shown_for) {
+            if self.last_frame_drawn
+                && splash_seen(self.frames, shown_for)
+                && shown_for >= self.least_seconds
+            {
                 return Step::Start;
             }
             self.last_frame_drawn = true;
@@ -173,6 +222,19 @@ impl Splash {
     /// installs them when they are in.
     pub fn take_fonts(&mut self) -> FontLoad {
         std::mem::take(&mut self.fonts)
+    }
+}
+
+/// The most seconds Options > General can keep the splash up (#4340).
+pub const MAX_LEAST_SECONDS: f64 = crate::settings::SPLASH_MAX_SECONDS as f64;
+
+/// `seconds` asked for the splash, as it is kept: 0 to
+/// [`MAX_LEAST_SECONDS`], 0 for a value that is not a number.
+pub fn least_seconds(seconds: f64) -> f64 {
+    if seconds.is_finite() {
+        seconds.clamp(0.0, MAX_LEAST_SECONDS)
+    } else {
+        0.0
     }
 }
 
@@ -474,6 +536,8 @@ pub fn open_main_window(ctx: &egui::Context, settings: &Settings) -> WindowGrow 
     if let Some(p) = centred_position(size, screen) {
         ctx.send_viewport_cmd(V::OuterPosition((p.to_vec2() / zoom).to_pos2()));
     }
+    // The splash was above every window (#4584); the editor is not.
+    ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::Normal));
     ctx.send_viewport_cmd(V::Focus);
     let maximize = start_maximized(settings.window_size, settings.window_maximized, monitor);
     WindowGrow::new(size, maximize)
@@ -789,6 +853,30 @@ mod tests {
         assert_eq!(APP_ID, "tracedraw", "the file is tracedraw.desktop");
         let main = main_window_builder(&Settings::default(), false);
         assert_eq!(main.app_id.as_deref(), Some(APP_ID));
+    }
+
+    /// #4584: the splash stays above other windows until the user clicks
+    /// one of them, and the main window is an ordinary window.
+    #[test]
+    fn the_splash_stays_in_front_until_another_window_is_clicked() {
+        use egui::{ViewportCommand as V, WindowLevel as L};
+        let (mut had, mut gone) = (false, false);
+        assert_eq!(splash_level(&mut had, &mut gone, None), None);
+        assert_eq!(splash_level(&mut had, &mut gone, Some(false)), None, "never had focus");
+        assert_eq!(splash_level(&mut had, &mut gone, Some(true)), None);
+        assert_eq!(
+            splash_level(&mut had, &mut gone, Some(false)),
+            Some(V::WindowLevel(L::Normal)),
+            "another window clicked"
+        );
+        assert_eq!(splash_level(&mut had, &mut gone, Some(false)), None, "once");
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            open_main_window(ui.ctx(), &Settings::default());
+        });
+        out.textures_delta.clear();
+        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds.contains(&V::WindowLevel(L::Normal)), "{cmds:?}");
     }
 
     #[test]
@@ -1546,6 +1634,41 @@ mod tests {
         // The first frame at least SHOWN_SECONDS after the first one.
         let expected = (SHOWN_SECONDS / dt).ceil() as usize + 1;
         assert_eq!(steps.len(), expected);
+    }
+
+    /// #4340: Options > General can keep the splash up for a few
+    /// seconds so its name and version can be read; 0, the default,
+    /// lets it go as soon as the editor can be built, as before.
+    #[test]
+    fn the_splash_stays_up_for_the_time_asked() {
+        assert_eq!(least_seconds(3.0), 3.0);
+        assert_eq!(least_seconds(-1.0), 0.0);
+        assert_eq!(least_seconds(f64::NAN), 0.0);
+        assert_eq!(least_seconds(99.0), MAX_LEAST_SECONDS);
+        assert_eq!(crate::settings::Settings::default().splash_seconds, 0.0);
+        crate::i18n::set_language("en");
+        let started_at = |least: f64| {
+            let ctx = egui::Context::default();
+            let mut splash = Splash::start(&ctx, None).at_least(least);
+            splash.font_list_ready = || true;
+            let dt = 1.0 / 16.0;
+            for n in 0..200u32 {
+                let frame = egui::RawInput {
+                    time: Some(f64::from(n) * dt),
+                    ..input()
+                };
+                let mut step = Step::Wait;
+                let mut out = ctx.run_ui(frame, |ui| step = splash.update(ui));
+                out.textures_delta.clear();
+                if step == Step::Start {
+                    return f64::from(n) * dt;
+                }
+            }
+            f64::INFINITY
+        };
+        assert!(started_at(0.0) < 0.5);
+        let t = started_at(3.0);
+        assert!((3.0..3.2).contains(&t), "{t}");
     }
 
     #[test]

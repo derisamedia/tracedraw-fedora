@@ -113,9 +113,21 @@ are cut out and nothing new is made. A click on a part makes it an object
 of its own. The objects stay selected, with the new one, so you can go on
 building.
 
+Parts about to be taken away (with <kbd>Alt</kbd> or in Delete mode) are
+hatched in red; parts about to be merged in the selection colour. A selected
+group works as the objects in it: they are cut where they are, in their
+group, and the group stays selected.
+
 Tick **Use guidelines** on the property bar to let the guidelines shown
 on the page cut the objects into parts too, as if each were a line drawn
 across them. The guidelines stay where they are. It is off by default.
+
+Tick **Segments only** on the property bar to work on outlines instead of
+areas: the stretch of outline between two crossings under the pointer
+lights up, and a click on it, or a drag across several, makes each a new
+open line with the outline of the object it came from. The objects stay as
+they are. With <kbd>Alt</kbd> (or in Delete mode) the segments are deleted
+from their objects instead.
 
 ![The part under the Shape Builder pointer is hatched](../../img/lines-shapes-cut-and-erase-shape-builder-1.png)
 

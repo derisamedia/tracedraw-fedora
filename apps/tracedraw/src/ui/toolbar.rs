@@ -1,5 +1,6 @@
 //! Standard toolbar and the context-sensitive property bar.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
@@ -10,7 +11,27 @@ use egui::{Ui, Vec2};
 use tracedraw_core::{document::ShapeKind, geometry::Rect, Fill};
 
 fn vsep(ui: &mut Ui) {
-    ui.add(egui::Separator::default().vertical().spacing(6.0));
+    crate::ui::overflow::bar_separator(ui, 6.0);
+}
+
+/// A toolbar's row: its items centred across the band the bar is given
+/// (#4205). `ui.horizontal` centres them on the height of one line of
+/// text, which left the buttons against the top of a taller band.
+pub(crate) fn bar_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let h = ui.available_height().max(1.0);
+    // In a bar that wraps (the property bar, #4566) the items go on to
+    // the next row where the room ends.
+    let wraps = ui.layout().main_wrap;
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), h),
+        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(wraps),
+        |ui| {
+            let r = add(ui);
+            crate::ui::overflow::bar_end(ui);
+            r
+        },
+    )
+    .inner
 }
 
 /// Standard toolbar buttons: 32 px square with a 20 px icon at the
@@ -173,7 +194,7 @@ fn zoom_level_menu(app: &mut App, ui: &mut Ui) {
         ("toolbar.zoom_to_width", 3),
         ("toolbar.zoom_to_height", 4),
     ] {
-        if ui.button(tr(key)).clicked() {
+        if ui.ibutton(key).clicked() {
             match f {
                 0 => app.zoom_to_selection(),
                 1 => app.zoom_to_fit(),
@@ -298,7 +319,7 @@ pub fn standard_toolbar(app: &mut App, ui: &mut Ui) {
         crate::ui::pixel_mode::standard_bar(app, ui);
         return;
     }
-    ui.horizontal(|ui| {
+    bar_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
         ui.set_min_height(std_btn());
         crate::ui::bar_items::draw_bar(app, ui, crate::ui::bar_items::ItemBar::Standard, draw_item);
@@ -379,7 +400,7 @@ pub(crate) fn item_name(id: &str) -> Option<String> {
         "zoom_height" => "toolbar.zoom_to_height",
         _ => return None,
     };
-    Some(tr(key).trim_end_matches("...").to_string())
+    Some(tr(key).trim_end_matches("···").to_string())
 }
 
 /// The picture of a Zoom toolbar button, by its id.
@@ -864,7 +885,9 @@ fn command_item(app: &mut App, ui: &mut Ui, key: &str) {
             + 12.0
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, std_btn()), egui::Sense::click());
-    std_frame(ui, rect, resp.hovered(), false);
+    // A toggle (Snap To Objects, Page Border) shows pushed in while on.
+    let on = crate::ui::menus::command_on(app, ui.ctx(), key).unwrap_or(false);
+    std_frame(ui, rect, resp.hovered(), on);
     let resp = resp.on_hover_ui(|ui| rich_tip(ui, &name));
     if picture {
         crate::ui::menus::draw_menu_picture(
@@ -974,15 +997,15 @@ fn launch_button(app: &mut App, ui: &mut Ui, bar: &str) {
     egui::Popup::menu(&launch)
         .id(egui::Id::new(("launch_menu", bar)))
         .show(|ui| {
-            if ui.button(tr("menu.tools.font_manager")).clicked() {
+            if ui.ibutton("menu.tools.font_manager").clicked() {
                 app.dialog = crate::ui::dialogs::Dialog::FontManager(Default::default());
                 ui.close();
             }
-            if crate::ui::tracecut::shown(app) && ui.button(tr("menu.tools.tracecut")).clicked() {
+            if crate::ui::tracecut::shown(app) && ui.ibutton("menu.tools.tracecut").clicked() {
                 app.open_tracecut();
                 ui.close();
             }
-            if ui.button(tr("menu.window.welcome_screen")).clicked() {
+            if ui.ibutton("menu.window.welcome_screen").clicked() {
                 app.show_welcome = true;
                 ui.close();
             }
@@ -1055,11 +1078,11 @@ fn ai_button(app: &mut App, ui: &mut Ui) {
     egui::Popup::menu(&arrow)
         .id(egui::Id::new("ai_menu"))
         .show(|ui| {
-            if ui.button(tr("menu.tools.ai_generate")).clicked() {
+            if ui.ibutton("menu.tools.ai_generate").clicked() {
                 app.open_ai_generate();
                 ui.close();
             }
-            if ui.button(tr("menu.object.ai_draw_words")).clicked() {
+            if ui.ibutton("menu.object.ai_draw_words").clicked() {
                 app.open_ai_drawing();
                 ui.close();
             }
@@ -1068,7 +1091,7 @@ fn ai_button(app: &mut App, ui: &mut Ui) {
             if ui
                 .add_enabled(
                     cutout,
-                    egui::Button::new(tr("menu.bitmaps.remove_background")),
+                    crate::ui::btn_icons::Ib::new("menu.bitmaps.remove_background"),
                 )
                 .rich_disabled_tip(tip)
                 .clicked()
@@ -1077,7 +1100,7 @@ fn ai_button(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
             ui.separator();
-            if ui.button(tr("menu.tools.options_ai")).clicked() {
+            if ui.ibutton("menu.tools.options_ai").clicked() {
                 crate::ui::ai_ui::open_options(app, crate::ui::dialogs::OptionsPage::AiGeneral);
                 ui.close();
             }
@@ -1086,7 +1109,7 @@ fn ai_button(app: &mut App, ui: &mut Ui) {
 
 /// Window > Toolbars > Text: font controls as a standalone bar.
 pub fn text_toolbar(app: &mut App, ui: &mut Ui) {
-    ui.horizontal(|ui| {
+    bar_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         text_properties(app, ui);
     });
@@ -1095,7 +1118,7 @@ pub fn text_toolbar(app: &mut App, ui: &mut Ui) {
 /// Window > Toolbars > Zoom: the zoom levels and the zoom commands as
 /// pictures, as on the Zoom tool's property bar (#563).
 pub fn zoom_toolbar(app: &mut App, ui: &mut Ui) {
-    ui.horizontal(|ui| {
+    bar_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
         ui.set_min_height(std_btn());
         crate::ui::bar_items::draw_bar(app, ui, crate::ui::bar_items::ItemBar::Zoom, draw_item);
@@ -1107,7 +1130,7 @@ pub fn zoom_toolbar(app: &mut App, ui: &mut Ui) {
 /// a line saying how to give it some (which is also where they drop).
 pub fn custom_toolbar(app: &mut App, ui: &mut Ui, slot: u8) {
     let bar = crate::ui::bar_items::ItemBar::Custom(slot);
-    ui.horizontal(|ui| {
+    bar_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
         ui.set_min_height(std_btn());
         if crate::ui::bar_items::items(app, bar).is_empty() {
@@ -1123,7 +1146,7 @@ pub fn custom_toolbar(app: &mut App, ui: &mut Ui, slot: u8) {
 
 /// Window > Toolbars > Transform.
 pub fn transform_toolbar(app: &mut App, ui: &mut Ui) {
-    ui.horizontal(|ui| {
+    bar_row(ui, |ui| {
         let has = !app.selection.is_empty();
         let mut b = app.selection_bounds().unwrap_or_default();
         let (x0, y0, w, h) = (b.x0, b.y0, b.width(), b.height());
@@ -1147,19 +1170,19 @@ pub fn transform_toolbar(app: &mut App, ui: &mut Ui) {
         }
         vsep(ui);
         if ui
-            .add_enabled(has, egui::Button::new(tr("toolbar.mirror_h_short")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("toolbar.mirror_h_short"))
             .clicked()
         {
             app.mirror(true);
         }
         if ui
-            .add_enabled(has, egui::Button::new(tr("toolbar.mirror_v_short")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("toolbar.mirror_v_short"))
             .clicked()
         {
             app.mirror(false);
         }
         if ui
-            .add_enabled(has, egui::Button::new(tr("toolbar.rotate_90")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("toolbar.rotate_90"))
             .clicked()
         {
             let c = app.selection_bounds().unwrap_or_default().center();
@@ -1185,7 +1208,7 @@ fn balloon_bar(app: &mut App, ui: &mut Ui) {
         .unwrap_or((app.balloon_style, app.balloon_width, app.balloon_bend));
     for style in BalloonStyle::ALL {
         if ui
-            .selectable_label(shown.0 == style, tr(style.key()))
+            .iselectable(shown.0 == style, style.key())
             .rich_tip(crate::ui::tips::keyed(style.key()))
             .clicked()
         {
@@ -1216,7 +1239,7 @@ fn balloon_bar(app: &mut App, ui: &mut Ui) {
     if ui
         .add_enabled(
             !app.selected_balloons().is_empty(),
-            egui::Button::new(tr("balloon.add_text")),
+            crate::ui::btn_icons::Ib::new("balloon.add_text"),
         )
         .rich_tip(crate::ui::tips::keyed("balloon.add_text"))
         .clicked()
@@ -1227,41 +1250,57 @@ fn balloon_bar(app: &mut App, ui: &mut Ui) {
 
 /// The Shape Builder's bar (#3220): Add or Delete, what a drag or a click
 /// does with the parts (Alt does the other); Keep Originals, a merge
-/// leaving the objects it came from as they were; Accept, the shapes
+/// leaving the objects it came from as they were; Use Guidelines; Remove
+/// Leftovers, Accept deleting what is left of the objects the merges
+/// used (#4123); Accept, the shapes
 /// built kept and back to the Pick tool; Cancel, the tool's steps since
 /// it was chosen undone.
 fn shape_builder_bar(app: &mut App, ui: &mut Ui) {
     if ui
-        .selectable_label(!app.builder.delete_mode, tr("toolbar.builder_add"))
+        .iselectable(!app.builder.delete_mode, "toolbar.builder_add")
         .rich_tip(crate::ui::tips::keyed("toolbar.builder_add"))
         .clicked()
     {
         app.builder.delete_mode = false;
     }
     if ui
-        .selectable_label(app.builder.delete_mode, tr("toolbar.builder_delete"))
+        .iselectable(app.builder.delete_mode, "toolbar.builder_delete")
         .rich_tip(crate::ui::tips::keyed("toolbar.builder_delete"))
         .clicked()
     {
         app.builder.delete_mode = true;
     }
+    // Segments only: drags and clicks take segments, never areas
+    // (#4746).
+    ui.checkbox(&mut app.builder.segment_mode, tr("toolbar.builder_segments"))
+        .rich_tip(crate::ui::tips::keyed("toolbar.builder_segments"));
     vsep(ui);
     ui.checkbox(&mut app.builder.keep_originals, tr("toolbar.builder_keep"))
         .rich_tip(crate::ui::tips::keyed("toolbar.builder_keep"));
     // The guidelines cut the objects too (#3558), off by default.
     ui.checkbox(&mut app.builder.use_guides, tr("toolbar.builder_guides"))
         .rich_tip(crate::ui::tips::keyed("toolbar.builder_guides"));
+    // The grid's lines cut them too, its cells are parts (#4390).
+    ui.checkbox(&mut app.builder.use_grid, tr("toolbar.builder_grid"))
+        .rich_tip(crate::ui::tips::keyed("toolbar.builder_grid"));
+    // The page's edges cut them too, the page is a part (#4458).
+    ui.checkbox(&mut app.builder.use_page, tr("toolbar.builder_page"))
+        .rich_tip(crate::ui::tips::keyed("toolbar.builder_page"));
+    // Accept deletes what is left of the objects the merges used (#4123),
+    // off by default.
+    ui.checkbox(&mut app.builder.remove_leftovers, tr("toolbar.builder_leftovers"))
+        .rich_tip(crate::ui::tips::keyed("toolbar.builder_leftovers"));
     vsep(ui);
     let made = app.builder.session_steps > 0;
     if ui
-        .button(tr("toolbar.builder_accept"))
+        .ibutton("toolbar.builder_accept")
         .rich_tip(crate::ui::tips::keyed("toolbar.builder_accept"))
         .clicked()
     {
         app.builder_accept();
     }
     if ui
-        .add_enabled(made, egui::Button::new(tr("toolbar.builder_cancel")))
+        .add_enabled(made, crate::ui::btn_icons::Ib::new("toolbar.builder_cancel"))
         .rich_tip(crate::ui::tips::keyed("toolbar.builder_cancel"))
         .rich_disabled_tip(crate::ui::tips::keyed("toolbar.builder_cancel"))
         .clicked()
@@ -1279,40 +1318,32 @@ pub(crate) fn dim_labelled<R>(ui: &mut Ui, key: &str, add: impl FnOnce(&mut Ui) 
 /// how much widths vary and the ends (wide lines), spacing, angle, the
 /// oval (radial) or the side lines start from (parallel), and New Random.
 fn action_lines_bar(app: &mut App, ui: &mut Ui) {
-    use crate::action_lines::{Anchor, Taper};
+    use crate::action_lines::Anchor;
     use crate::ui::field::NumField;
+    use crate::ui::propbar::{on_bar, MORE_ACTION_VARIATION};
+    let variation_on_bar = on_bar(app, MORE_ACTION_VARIATION);
     let a = &mut app.action_lines;
     dim_labelled(ui, "toolbar.lines", |ui| {
         ui.add(NumField::new(&mut a.count).range(2..=500))
     });
     if ui
-        .selectable_label(!a.radial, tr("toolbar.parallel"))
+        .iselectable(!a.radial, "toolbar.parallel")
         .rich_tip(crate::ui::tips::keyed("toolbar.parallel"))
         .clicked()
     {
         a.radial = false;
     }
     if ui
-        .selectable_label(a.radial, tr("toolbar.radial"))
+        .iselectable(a.radial, "toolbar.radial")
         .rich_tip(crate::ui::tips::keyed("toolbar.radial"))
         .clicked()
     {
         a.radial = true;
     }
-    let pct = |ui: &mut Ui, v: &mut f64, max: f64| {
-        ui.add(
-            NumField::new(v)
-                .range(0.0..=max)
-                .fixed_decimals(0)
-                .suffix(" %")
-                .width(46.0),
-        )
-    };
-    dim_labelled(ui, "toolbar.action_length_var", |ui| {
-        pct(ui, &mut a.length_var, 100.0)
-    });
     if a.radial {
-        dim_labelled(ui, "toolbar.action_inner", |ui| pct(ui, &mut a.inner, 90.0));
+        dim_labelled(ui, "toolbar.action_inner", |ui| {
+            action_pct(ui, &mut a.inner, 90.0)
+        });
     }
     dim_labelled(ui, "toolbar.action_width", |ui| {
         ui.add(
@@ -1323,25 +1354,11 @@ fn action_lines_bar(app: &mut App, ui: &mut Ui) {
                 .width(54.0),
         )
     });
-    if a.filled() {
-        dim_labelled(ui, "toolbar.action_width_var", |ui| {
-            pct(ui, &mut a.width_var, 100.0)
-        });
-        dim_labelled(ui, "toolbar.action_taper", |ui| {
-            crate::ui::keynav::ComboBox::from_id_salt("action_taper")
-                .selected_text(tr(a.taper.key()))
-                .width(90.0)
-                .show_ui(ui, |ui| {
-                    for t in Taper::ALL {
-                        ui.selectable_value(&mut a.taper, t, tr(t.key()))
-                            .rich_tip(crate::ui::tips::keyed("toolbar.action_taper"));
-                    }
-                })
-        });
+    // The variations and the taper: under "···" unless put on the bar
+    // (#4568).
+    if variation_on_bar {
+        action_variation_part(ui, a);
     }
-    dim_labelled(ui, "toolbar.action_spacing_var", |ui| {
-        pct(ui, &mut a.spacing_var, 100.0)
-    });
     dim_labelled(ui, "toolbar.action_angle", |ui| {
         ui.add(
             NumField::new(&mut a.angle)
@@ -1368,12 +1385,60 @@ fn action_lines_bar(app: &mut App, ui: &mut Ui) {
         });
     }
     if ui
-        .button(tr("toolbar.action_reseed"))
+        .ibutton("toolbar.action_reseed")
         .rich_tip(crate::ui::tips::keyed("toolbar.action_reseed"))
         .clicked()
     {
         a.seed = a.seed.wrapping_add(1);
     }
+    crate::ui::propbar::more_menu(
+        app,
+        ui,
+        "action_lines",
+        &[(MORE_ACTION_VARIATION, "toolbar.action_variation_group", true)],
+        |app, ui, _| {
+            ui.horizontal(|ui| action_variation_part(ui, &mut app.action_lines));
+        },
+    );
+}
+
+/// A percentage field of the Action Lines bar.
+fn action_pct(ui: &mut Ui, v: &mut f64, max: f64) -> egui::Response {
+    ui.add(
+        crate::ui::field::NumField::new(v)
+            .range(0.0..=max)
+            .fixed_decimals(0)
+            .suffix(" %")
+            .width(46.0),
+    )
+}
+
+/// The Action Lines bar's variations of length, width and spacing, and
+/// the taper of filled lines.
+fn action_variation_part(ui: &mut Ui, a: &mut crate::action_lines::ActionLines) {
+    use crate::action_lines::Taper;
+    dim_labelled(ui, "toolbar.action_length_var", |ui| {
+        action_pct(ui, &mut a.length_var, 100.0)
+    });
+    if a.filled() {
+        dim_labelled(ui, "toolbar.action_width_var", |ui| {
+            action_pct(ui, &mut a.width_var, 100.0)
+        });
+        dim_labelled(ui, "toolbar.action_taper", |ui| {
+            crate::ui::keynav::ComboBox::from_id_salt("action_taper")
+                .selected_text(tr(a.taper.key()))
+                .width(90.0)
+                .show_ui(ui, |ui| {
+                    for t in Taper::ALL {
+                        ui.selectable_value(&mut a.taper, t, tr(t.key()))
+                            .rich_tip(crate::ui::tips::keyed("toolbar.action_taper"));
+                    }
+                })
+        });
+    }
+    dim_labelled(ui, "toolbar.action_spacing_var", |ui| {
+        action_pct(ui, &mut a.spacing_var, 100.0)
+    });
 }
 
 /// The Brush Strokes tool's bar: the mode list (Preset, Brush, Sprayer,
@@ -1383,6 +1448,29 @@ fn action_lines_bar(app: &mut App, ui: &mut Ui) {
 /// bar held the calligraphic fields only, with no way to another mode
 /// (#1681).
 fn brush_strokes_bar(app: &mut App, ui: &mut Ui) {
+    let before = media_settings(app);
+    brush_strokes_fields(app, ui);
+    // Selected brush strokes take what was changed (#4385).
+    if media_settings(app) != before && !app.selection.is_empty() {
+        app.restyle_selected_media();
+    }
+}
+
+/// What the Brush Strokes bar sets, to tell a change.
+fn media_settings(app: &App) -> (crate::media::MediaMode, usize, [u64; 4]) {
+    (
+        app.media_mode,
+        app.media_preset,
+        [
+            app.media_width.to_bits(),
+            app.media_angle.to_bits(),
+            app.media_spacing.to_bits(),
+            app.media_pressure.to_bits(),
+        ],
+    )
+}
+
+fn brush_strokes_fields(app: &mut App, ui: &mut Ui) {
     use crate::media::MediaMode;
     dim_labelled_as(ui, "toolbar.brush_mode", "toolbar.brush_mode_desc", |ui| {
         crate::ui::keynav::ComboBox::from_id_salt("brush_mode")
@@ -1517,7 +1605,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
         crate::ui::pixel_mode::property_bar(app, ui);
         return;
     }
-    ui.horizontal(|ui| {
+    bar_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.set_min_height(crate::ui::propbar::BAR_H);
         // The Welcome Screen has no page to set: the bar shows pale.
@@ -1620,6 +1708,23 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 crate::ui::propbar::sep(ui);
                 crate::ui::propbar::wrap_part(app, ui);
                 crate::ui::propbar::arrange_part(app, ui);
+            }
+            Tool::Pick | Tool::FreeformPick
+                if shapes.len() == 1
+                    && shapes.first().is_some_and(|s| {
+                        s.effects
+                            .iter()
+                            .any(|e| matches!(e, tracedraw_core::live::Effect::Contour { .. }))
+                    }) =>
+            {
+                // An object with a contour selected with the Pick tool:
+                // the object fields, then the contour's, so it changes
+                // without a change of tool (#4836).
+                object_properties(app, ui);
+                vsep(ui);
+                crate::ui::contour_bar::contour_controls(app, ui);
+                crate::ui::propbar::sep(ui);
+                crate::ui::contour_bar::contour_actions(app, ui);
             }
             Tool::Pick | Tool::FreeformPick => {
                 object_properties(app, ui);
@@ -1744,11 +1849,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                         *v = (pct / 100.0).clamp(0.0, 1.0);
                     }
                 }
-                ui.label(
-                    egui::RichText::new(tr("hint.bar_eraser"))
-                        .color(Tokens::text_dim())
-                        .size(11.0),
-                );
+                crate::ui::propbar::bar_hint(ui, tr("hint.bar_eraser"));
             }
             Tool::Smooth
             | Tool::Smear
@@ -1761,11 +1862,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
             Tool::Crop => crate::ui::crop_bar::crop_bar(app, ui),
             Tool::Knife => crate::ui::drawing_bars::knife_bar(app, ui),
             Tool::Join => {
-                ui.label(
-                    egui::RichText::new(tr("status_hint.join"))
-                        .color(Tokens::text_dim())
-                        .size(11.0),
-                );
+                crate::ui::propbar::bar_hint(ui, tr("status_hint.join"));
             }
             Tool::SegmentDelete => {
                 // How a drag picks the segments: a box, or a freehand
@@ -1775,7 +1872,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                     (true, "segment_delete.freehand"),
                 ] {
                     if ui
-                        .selectable_label(app.segment_freehand == freehand, tr(key))
+                        .iselectable(app.segment_freehand == freehand, key)
                         .rich_tip(crate::ui::tips::keyed(key))
                         .clicked()
                     {
@@ -1800,14 +1897,14 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                     )
                 });
                 if ui
-                    .selectable_label(!app.spiral_logarithmic, tr("toolbar.symmetrical"))
+                    .iselectable(!app.spiral_logarithmic, "toolbar.symmetrical")
                     .rich_tip(crate::ui::tips::keyed("toolbar.symmetrical"))
                     .clicked()
                 {
                     app.spiral_logarithmic = false;
                 }
                 if ui
-                    .selectable_label(app.spiral_logarithmic, tr("toolbar.logarithmic"))
+                    .iselectable(app.spiral_logarithmic, "toolbar.logarithmic")
                     .rich_tip(crate::ui::tips::keyed("toolbar.logarithmic"))
                     .clicked()
                 {
@@ -1825,14 +1922,14 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
             }
             Tool::GraphPaper => {
                 if ui
-                    .selectable_label(!app.graph_radial, tr("toolbar.graph_cells"))
+                    .iselectable(!app.graph_radial, "toolbar.graph_cells")
                     .rich_tip(crate::ui::tips::keyed("toolbar.graph_cells"))
                     .clicked()
                 {
                     app.graph_radial = false;
                 }
                 if ui
-                    .selectable_label(app.graph_radial, tr("toolbar.graph_radial"))
+                    .iselectable(app.graph_radial, "toolbar.graph_radial")
                     .rich_tip(crate::ui::tips::keyed("toolbar.graph_radial"))
                     .clicked()
                 {
@@ -1885,41 +1982,64 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 if ui
                     .add_enabled(
                         app.anchor_sel.is_some(),
-                        egui::Button::new(tr("toolbar.anchor_delete")),
+                        crate::ui::btn_icons::Ib::new("toolbar.anchor_delete"),
                     )
                     .clicked()
                 {
                     app.delete_selected_anchor();
                 }
                 if ui
-                    .add_enabled(n > 0, egui::Button::new(tr("toolbar.anchor_clear")))
+                    .add_enabled(n > 0, crate::ui::btn_icons::Ib::new("toolbar.anchor_clear"))
                     .clicked()
                 {
                     if let Some(id) = id {
                         app.clear_anchors(id);
                     }
                 }
-                ui.label(
-                    egui::RichText::new(tr("status.anchor_hint"))
-                        .color(Tokens::text_dim())
-                        .size(11.0),
-                );
+                crate::ui::propbar::bar_hint(ui, tr("status.anchor_hint"));
             }
             Tool::DropShadow => shadow_bar(app, ui, &shapes),
             Tool::Transparency => {
+                // The two ways of the tool: a click makes the whole object
+                // evenly transparent, or a drag lays a gradient.
+                if ui
+                    .iselectable(app.transparency_uniform_mode, "transparency.mode_uniform")
+                    .rich_tip(crate::ui::tips::keyed("transparency.mode_uniform"))
+                    .clicked()
+                {
+                    app.set_transparency_way(true);
+                    // The selection takes it at once when it has none or
+                    // another kind; a uniform one keeps its amount.
+                    if !shapes.is_empty() {
+                        use crate::mixed::TransparencyField as F;
+                        let mut set = app.transparency_default.clone();
+                        set.set_kind(0);
+                        app.transparency_default = set.clone();
+                        app.patch_transparency(&set, &[F::Kind]);
+                    }
+                }
+                if ui
+                    .iselectable(!app.transparency_uniform_mode, "transparency.mode_gradient")
+                    .rich_tip(crate::ui::tips::keyed("transparency.mode_gradient"))
+                    .clicked()
+                {
+                    app.set_transparency_way(false);
+                }
+                vsep(ui);
                 transparency_part(app, ui);
                 if shapes.is_empty() {
-                    ui.label(
-                        egui::RichText::new(tr("transparency.hint"))
-                            .color(Tokens::text_dim())
-                            .size(11.0),
-                    );
+                    let hint = if app.transparency_uniform_mode {
+                        "transparency.hint_uniform"
+                    } else {
+                        "transparency.hint"
+                    };
+                    crate::ui::propbar::bar_hint(ui, tr(hint));
                 }
             }
             Tool::FreeTransform => {
                 for m in crate::app::FreeTransformMode::ALL {
                     if ui
-                        .selectable_label(app.free_transform_mode == m, tr(m.label_key()))
+                        .iselectable(app.free_transform_mode == m, m.label_key())
                         .rich_tip(crate::ui::tips::keyed(m.label_key()))
                         .clicked()
                     {
@@ -1936,17 +2056,13 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 if !shapes.is_empty() {
                     object_properties(app, ui);
                 } else {
-                    ui.label(
-                        egui::RichText::new(tr("hint.bar_free_transform"))
-                            .color(Tokens::text_dim())
-                            .size(11.0),
-                    );
+                    crate::ui::propbar::bar_hint(ui, tr("hint.bar_free_transform"));
                 }
             }
             Tool::ColorEyedropper => {
                 let has = app.eyedropper_color.is_some();
                 if ui
-                    .selectable_label(!app.eyedropper_apply, tr("toolbar.select_color"))
+                    .iselectable(!app.eyedropper_apply, "toolbar.select_color")
                     .rich_tip(crate::ui::tips::keyed("toolbar.select_color"))
                     .clicked()
                 {
@@ -1955,7 +2071,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 if ui
                     .add_enabled(
                         has,
-                        egui::Button::selectable(app.eyedropper_apply, tr("toolbar.apply_color")),
+                        crate::ui::btn_icons::Ib::selectable(app.eyedropper_apply, "toolbar.apply_color"),
                     )
                     .rich_tip(crate::ui::tips::keyed("toolbar.apply_color"))
                     .rich_disabled_tip(crate::ui::tips::keyed("toolbar.apply_color"))
@@ -1976,7 +2092,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 // The next click anywhere in the window, the panels and
                 // bars too, samples the colour shown there (#3040).
                 if ui
-                    .selectable_label(app.eyedropper_screen, tr("toolbar.sample_screen"))
+                    .iselectable(app.eyedropper_screen, "toolbar.sample_screen")
                     .rich_tip(crate::ui::tips::keyed("toolbar.sample_screen"))
                     .clicked()
                 {
@@ -2016,17 +2132,13 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                             .size(11.0),
                     );
                 } else {
-                    ui.label(
-                        egui::RichText::new(tr("hint.bar_eyedropper"))
-                            .color(Tokens::text_dim())
-                            .size(11.0),
-                    );
+                    crate::ui::propbar::bar_hint(ui, tr("hint.bar_eyedropper"));
                 }
             }
             Tool::AttributesEyedropper => {
                 let has = app.eyedropper_attrs.is_some();
                 if ui
-                    .selectable_label(!app.eyedropper_apply, tr("toolbar.select_attrs"))
+                    .iselectable(!app.eyedropper_apply, "toolbar.select_attrs")
                     .rich_tip(crate::ui::tips::keyed("toolbar.select_attrs"))
                     .clicked()
                 {
@@ -2035,7 +2147,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 if ui
                     .add_enabled(
                         has,
-                        egui::Button::selectable(app.eyedropper_apply, tr("toolbar.apply_attrs")),
+                        crate::ui::btn_icons::Ib::selectable(app.eyedropper_apply, "toolbar.apply_attrs"),
                     )
                     .rich_tip(crate::ui::tips::keyed("toolbar.apply_attrs"))
                     .rich_disabled_tip(crate::ui::tips::keyed("toolbar.apply_attrs"))
@@ -2050,7 +2162,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 .rich_tip(crate::ui::tips::keyed("toolbar.sample_after_apply"));
                 vsep(ui);
                 let g = &mut app.eyedropper_groups;
-                ui.menu_button(tr("toolbar.attr_properties"), |ui| {
+                ui.imenu_button("toolbar.attr_properties", |ui| {
                     ui.checkbox(&mut g.outline, tr("toolbar.attr_outline"));
                     ui.checkbox(&mut g.fill, tr("toolbar.attr_fill"));
                     ui.checkbox(&mut g.text, tr("toolbar.attr_text"));
@@ -2058,7 +2170,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 })
                 .response
                 .rich_tip(crate::ui::tips::keyed("toolbar.attr_properties"));
-                ui.menu_button(tr("toolbar.attr_transformations"), |ui| {
+                ui.imenu_button("toolbar.attr_transformations", |ui| {
                     ui.checkbox(&mut g.size, tr("toolbar.attr_size"));
                     ui.checkbox(&mut g.rotation, tr("toolbar.attr_rotation"));
                     ui.checkbox(&mut g.position, tr("toolbar.attr_position"));
@@ -2083,14 +2195,20 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 // The selected object's block shadow, else the defaults.
                 let current = shapes.first().and_then(|s| {
                     s.effects.iter().find_map(|e| match e {
-                        Effect::BlockShadow { offset, color, gap } => Some((*offset, *color, *gap)),
+                        Effect::BlockShadow {
+                            offset,
+                            color,
+                            gap,
+                            expand,
+                        } => Some((*offset, *color, *gap, *expand)),
                         _ => None,
                     })
                 });
-                let (mut offset, mut color, mut gap) = current.unwrap_or((
+                let (mut offset, mut color, mut gap, mut expand) = current.unwrap_or((
                     CVec2::new(5.0, -5.0),
                     app.block_shadow_color,
                     app.block_shadow_gap,
+                    app.block_shadow_expand,
                 ));
                 let mut changed = false;
                 let mut depth = offset.hypot();
@@ -2137,18 +2255,43 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                     )
                 })
                 .changed();
+                // Expand: the shadow grown all round (#4378).
+                changed |= dim_labelled_as(
+                    ui,
+                    "toolbar.block_expand",
+                    "toolbar.block_expand_desc",
+                    |ui| {
+                        ui.add(
+                            crate::ui::field::NumField::new(&mut expand)
+                                .speed(0.05)
+                                .range(0.0..=100.0)
+                                .fixed_decimals(2)
+                                .suffix(" mm"),
+                        )
+                    },
+                )
+                .changed();
                 if changed {
                     app.block_shadow_color = color;
                     app.block_shadow_gap = gap;
+                    app.block_shadow_expand = expand;
                     if current.is_some() {
-                        app.push_effect(Effect::BlockShadow { offset, color, gap }, true);
+                        app.push_effect(
+                            Effect::BlockShadow {
+                                offset,
+                                color,
+                                gap,
+                                expand,
+                            },
+                            true,
+                        );
                     }
                 }
                 vsep(ui);
                 if ui
                     .add_enabled(
                         current.is_some(),
-                        egui::Button::new(tr("toolbar.clear_block_shadow")),
+                        crate::ui::btn_icons::Ib::new("toolbar.clear_block_shadow"),
                     )
                     .rich_tip(crate::ui::tips::keyed("toolbar.clear_block_shadow"))
                     .clicked()
@@ -2157,14 +2300,11 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                         offset: CVec2::ZERO,
                         color,
                         gap,
+                        expand: 0.0,
                     });
                 }
                 if current.is_none() {
-                    ui.label(
-                        egui::RichText::new(tr("hint.bar_block_shadow"))
-                            .color(Tokens::text_dim())
-                            .size(11.0),
-                    );
+                    crate::ui::propbar::bar_hint(ui, tr("hint.bar_block_shadow"));
                 }
             }
             Tool::InnerShadow => inner_shadow_bar(app, ui),
@@ -2226,10 +2366,10 @@ fn curve_tool_properties(app: &mut App, ui: &mut Ui) {
     if app.tool == Tool::TwoPointLine {
         // Arcs instead of straight lines, bowed one way or the other.
         sep(ui);
-        ui.toggle_value(&mut app.line_arc, tr("toolbar.line_arc"))
+        ui.itoggle(&mut app.line_arc, "toolbar.line_arc")
             .rich_tip(crate::ui::tips::pair("toolbar.line_arc", "toolbar.line_arc_desc"));
         ui.add_enabled_ui(app.line_arc, |ui| {
-            ui.toggle_value(&mut app.line_arc_flip, tr("toolbar.line_arc_flip"))
+            ui.itoggle(&mut app.line_arc_flip, "toolbar.line_arc_flip")
                 .rich_tip(tr("toolbar.line_arc_flip_desc"))
                 .rich_disabled_tip(tr("toolbar.line_arc_flip_desc"));
         });
@@ -2274,7 +2414,7 @@ fn curve_tool_properties(app: &mut App, ui: &mut Ui) {
         sep(ui);
         let units = app.units;
         let p = &mut app.settings.curves.parallel;
-        ui.toggle_value(&mut p.on, tr("toolbar.parallel_lines"))
+        ui.itoggle(&mut p.on, "toolbar.parallel_lines")
             .rich_tip(crate::ui::tips::pair(
                 "toolbar.parallel_lines",
                 "toolbar.parallel_lines_desc",
@@ -2296,7 +2436,7 @@ fn curve_tool_properties(app: &mut App, ui: &mut Ui) {
             {
                 p.gap = units.to_mm(gap).max(0.01);
             }
-            ui.toggle_value(&mut p.both_sides, tr("toolbar.parallel_both"))
+            ui.itoggle(&mut p.both_sides, "toolbar.parallel_both")
                 .rich_tip(tr("toolbar.parallel_both_desc"));
         });
     }
@@ -2307,24 +2447,27 @@ fn curve_tool_properties(app: &mut App, ui: &mut Ui) {
         } else {
             tr("toolbar.curve_finish_hint")
         };
-        ui.label(
-            egui::RichText::new(hint)
-                .color(Tokens::text_dim())
-                .size(11.0),
-        );
+        crate::ui::propbar::bar_hint(ui, hint);
     }
 }
 
 fn object_properties(app: &mut App, ui: &mut Ui) {
-    if app.selection_bounds().is_none() {
+    // The shape being drawn shows its size even with nothing selected
+    // (#4424).
+    if app.selection_bounds().is_none() && crate::ui::propbar::drawn_box(app).is_none() {
         page_properties(app, ui);
         return;
     }
     crate::ui::propbar::object_bar(app, ui);
+    // The radius of the object's Gaussian Blur, when it has one (#4091).
+    crate::blur_bar::blur_part(app, ui);
     // The nudge distances, at hand while objects are moved with the
-    // arrow keys (#2608).
-    vsep(ui);
-    crate::ui::propbar::nudge_part(app, ui);
+    // arrow keys (#2608): under "···" unless put on the bar (#4568).
+    if crate::ui::propbar::on_bar(app, crate::ui::propbar::MORE_NUDGE) {
+        vsep(ui);
+        crate::ui::propbar::nudge_part(app, ui);
+    }
+    crate::ui::propbar::more_button(app, ui);
 }
 
 /// The bitmap part of the Pick tool's property bar: the commands of the
@@ -2333,7 +2476,7 @@ fn bitmap_properties(app: &mut App, ui: &mut Ui) {
     use crate::ui::dialogs::{Dialog, TraceState};
     use crate::ui::tips::keyed;
     if ui
-        .button(tr("toolbar.edit_bitmap"))
+        .ibutton("toolbar.edit_bitmap")
         .rich_tip(keyed("toolbar.edit_bitmap"))
         .clicked()
     {
@@ -2341,78 +2484,76 @@ fn bitmap_properties(app: &mut App, ui: &mut Ui) {
     }
     // Another picture in its place (#2598).
     if ui
-        .button(tr("toolbar.replace_bitmap"))
+        .ibutton("toolbar.replace_bitmap")
         .rich_tip(keyed("toolbar.replace_bitmap"))
         .clicked()
     {
         app.replace_image();
     }
     if ui
-        .button(tr("toolbar.crop_bitmap"))
+        .ibutton("toolbar.crop_bitmap")
         .rich_tip(keyed("toolbar.crop_bitmap"))
         .clicked()
     {
         app.set_tool(Tool::Crop);
     }
-    ui.menu_button(tr("toolbar.trace_bitmap"), |ui| {
-        if ui.button(tr("menu.bitmaps.quick_trace")).clicked() {
+    // The traces in groups, each with its picture and a tip saying
+    // what it is for (#5085): the two that trace at once, then one
+    // Outline preset for each kind of picture and the Centerline ones.
+    // The dialog each opens lists every preset.
+    ui.imenu_button("toolbar.trace_bitmap", |ui| {
+        if ui
+            .ibutton("menu.bitmaps.quick_trace")
+            .rich_tip(crate::ui::tips::keyed("menu.bitmaps.quick_trace"))
+            .clicked()
+        {
             app.quick_trace();
             ui.close();
         }
-        ui.separator();
-        for (key, preset) in [
+        if ui
+            .ibutton("menu.bitmaps.quick_silhouette_trace")
+            .rich_tip(crate::ui::tips::keyed("menu.bitmaps.quick_silhouette_trace"))
+            .clicked()
+        {
+            app.quick_silhouette_trace();
+            ui.close();
+        }
+        let groups: [(&str, &[(&str, crate::trace::Preset)]); 2] = [
+            ("menu.bitmaps.outline_trace", &crate::ui::menus::OUTLINE_TRACES),
             (
-                "menu.bitmaps.trace_technical",
-                crate::trace::Preset::Technical,
+                "menu.bitmaps.centerline_trace",
+                &crate::ui::menus::CENTERLINE_TRACES,
             ),
-            (
-                "menu.bitmaps.trace_line_drawing",
-                crate::trace::Preset::LineDrawing,
-            ),
-            ("menu.bitmaps.trace_line_art", crate::trace::Preset::LineArt),
-            ("menu.bitmaps.trace_logo", crate::trace::Preset::Logo),
-            (
-                "menu.bitmaps.trace_detailed_logo",
-                crate::trace::Preset::DetailedLogo,
-            ),
-            ("menu.bitmaps.trace_clipart", crate::trace::Preset::Clipart),
-            (
-                "menu.bitmaps.trace_low_quality",
-                crate::trace::Preset::LowQualityImage,
-            ),
-            (
-                "menu.bitmaps.trace_high_quality",
-                crate::trace::Preset::HighQualityImage,
-            ),
-            (
-                "menu.bitmaps.trace_optimized",
-                crate::trace::Preset::Optimized,
-            ),
-        ] {
-            if ui.button(tr(key)).clicked() {
-                app.dialog = Dialog::Trace(TraceState::new(preset, &app.settings.tracing));
-                ui.close();
+        ];
+        for (title, presets) in groups {
+            ui.separator();
+            ui.weak(tr(title));
+            for (key, preset) in presets {
+                if ui.ibutton(key).rich_tip(crate::ui::tips::keyed(key)).clicked() {
+                    app.dialog = Dialog::Trace(TraceState::new(*preset, &app.settings.tracing));
+                    ui.close();
+                }
             }
         }
     })
     .response
     .rich_tip(keyed("toolbar.trace_bitmap"));
     if ui
-        .button(tr("menu.bitmaps.straighten_image"))
+        .ibutton("menu.bitmaps.straighten_image")
         .rich_tip(keyed("menu.bitmaps.straighten_image"))
         .clicked()
     {
         app.dialog = Dialog::StraightenImage(Default::default());
     }
     if ui
-        .button(tr("menu.bitmaps.resample"))
+        .ibutton("menu.bitmaps.resample")
         .rich_tip(keyed("menu.bitmaps.resample"))
         .clicked()
     {
         app.open_resample();
     }
     if ui
-        .button(tr("menu.bitmaps.remove_background_local"))
+        .ibutton("menu.bitmaps.remove_background_local")
         .rich_tip(tr("dialog.bg_contiguous_tip"))
         .clicked()
     {
@@ -2427,7 +2568,7 @@ fn bitmap_properties(app: &mut App, ui: &mut Ui) {
     if ui
         .add_enabled(
             ready && !busy,
-            egui::Button::new(format!("\u{2728} {}", tr("toolbar.remove_background"))),
+            crate::ui::btn_icons::Ib::new("toolbar.remove_background"),
         )
         .rich_tip(tip.clone())
         .rich_disabled_tip(tip)
@@ -2488,6 +2629,8 @@ fn text_properties(app: &mut App, ui: &mut Ui) {
     changed |= text_size_list(app, ui);
     // The axes of a variable font, beside its size (#870).
     crate::ui::text_docker::font_axes_button(app, ui, "propbar");
+    // A wrapping bar may start a row after the font (#4566).
+    crate::ui::overflow::bar_break(ui);
     for (on, label, key) in [
         (
             app.text_bold,
@@ -2699,6 +2842,78 @@ pub fn transparency_section(app: &mut App, ui: &mut Ui) {
     ui.vertical(|ui| crate::ui::transparency_docker::section(app, ui));
 }
 
+/// The transparency merge mode list (property bar and Properties
+/// docker): pointing at a mode in the open list shows it on the selection
+/// at once, leaving the list unchosen puts the mode back; with the box
+/// focused and the list closed, Up and Down step through the modes and
+/// apply each (#4469). A choice sets `set.merge` and `field`.
+pub(crate) fn merge_mode_list(
+    app: &mut App,
+    ui: &mut Ui,
+    salt: &str,
+    width: f32,
+    set: &mut crate::effects_ui::TransparencySettings,
+    shown: bool,
+    field: &mut Option<crate::mixed::TransparencyField>,
+) -> egui::Response {
+    use tracedraw_core::live::MergeMode;
+    let id = ui.make_persistent_id(salt);
+    let open = egui::ComboBox::is_open(ui.ctx(), id);
+    // The mode in use, not the one previewed.
+    let current = app.live_merge.map_or(set.merge, |(_, saved, _)| saved);
+    if !open && ui.memory(|m| m.has_focus(id)) {
+        let step = ui.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                1
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                -1
+            } else {
+                0
+            }
+        });
+        if step != 0 {
+            let all = MergeMode::ALL;
+            let at = all.iter().position(|m| *m == current).unwrap_or(0) as i32;
+            let to = (at + step).clamp(0, all.len() as i32 - 1) as usize;
+            if all[to] != current || !shown {
+                app.end_merge_preview();
+                set.merge = all[to];
+                *field = Some(crate::mixed::TransparencyField::Merge);
+            }
+        }
+    }
+    let mut pointed = None;
+    let mut chosen = None;
+    let ir = crate::ui::keynav::ComboBox::from_id_salt(salt)
+        .selected_text(if shown {
+            current.name().to_string()
+        } else {
+            String::new()
+        })
+        .width(width)
+        .show_ui(ui, |ui| {
+            for m in MergeMode::ALL {
+                let r = ui.selectable_label(shown && current == m, m.name());
+                if r.hovered() || r.has_focus() {
+                    pointed = Some(m);
+                }
+                if r.clicked() {
+                    chosen = Some(m);
+                }
+            }
+        });
+    if let Some(m) = chosen {
+        app.end_merge_preview();
+        set.merge = m;
+        *field = Some(crate::mixed::TransparencyField::Merge);
+    } else if ir.inner.is_some() {
+        app.preview_merge(id, pointed);
+    } else if app.live_merge.is_some_and(|(_, _, by)| by == id) {
+        app.end_merge_preview();
+    }
+    ir.response
+}
+
 /// What the Transparency part shows: the settings of the first selected
 /// object (the defaults with nothing selected), its kind as
 /// [`crate::mixed::ShapeTransparency::kind`] (`None` when the selection's
@@ -2770,6 +2985,15 @@ fn transparency_controls(app: &mut App, ui: &mut Ui, stacked: bool) {
         tr("transparency.texture"),
     ];
     let (mut set, current, mixed, has_selection) = transparency_state(app);
+    // The Transparency tool in its Uniform way, with nothing selected:
+    // the bar shows the amount the next click gives, ready to change.
+    let uniform_next =
+        !stacked && !has_selection && app.tool == crate::tools::Tool::Transparency
+            && app.transparency_uniform_mode;
+    if uniform_next {
+        set.set_kind(0);
+    }
+    let current = if uniform_next { Some(1) } else { current };
     // The gradient node whose transparency the bar shows: the one picked
     // on the object with the Transparency tool, else the first (#2737).
     let picked_node = if app.tool == crate::tools::Tool::Transparency {
@@ -2846,7 +3070,7 @@ fn transparency_controls(app: &mut App, ui: &mut Ui, stacked: bool) {
                 slider = slider.text(tr("docker.transparency_lc"));
             }
             if ui
-                .add_enabled(has_selection, slider)
+                .add_enabled(has_selection || uniform_next, slider)
                 .rich_tip(crate::ui::tips::keyed("toolbar.transparency_amount"))
                 .changed()
             {
@@ -2947,25 +3171,7 @@ fn transparency_controls(app: &mut App, ui: &mut Ui, stacked: bool) {
             .extend(),
         );
         let merge_shown = !mixed.contains(&F::Merge);
-        crate::ui::keynav::ComboBox::from_id_salt("transparency_merge")
-            .selected_text(if merge_shown {
-                set.merge.name().to_string()
-            } else {
-                String::new()
-            })
-            .width(100.0)
-            .show_ui(ui, |ui| {
-                for m in tracedraw_core::live::MergeMode::ALL {
-                    if ui
-                        .selectable_label(merge_shown && set.merge == m, m.name())
-                        .clicked()
-                    {
-                        set.merge = m;
-                        field = Some(F::Merge);
-                    }
-                }
-            })
-            .response
+        merge_mode_list(app, ui, "transparency_merge", 100.0, &mut set, merge_shown, &mut field)
             .rich_tip(crate::ui::tips::keyed("transparency.merge_mode"));
         if !stacked {
             target_list(ui, &mut set, &mut field);
@@ -2986,7 +3192,7 @@ fn transparency_controls(app: &mut App, ui: &mut Ui, stacked: bool) {
         if ui
             .add_enabled(
                 app.can_clear_transparency(),
-                egui::Button::new(tr("toolbar.clear_transparency")),
+                crate::ui::btn_icons::Ib::new("toolbar.clear_transparency"),
             )
             .rich_tip(crate::ui::tips::keyed("toolbar.clear_transparency"))
             .clicked()
@@ -3001,7 +3207,8 @@ pub(crate) fn text_size_list(app: &mut App, ui: &mut Ui) -> bool {
     // Shown and typed in the text units (points at first, #529); kept in
     // points.
     let u = app.text_units();
-    let mut shown_size = u.from_pt(app.text_size_pt);
+    // With Size by Capital Height, the height of the capitals (#4419).
+    let mut shown_size = u.from_pt(app.shown_text_size_pt(app.text_size_pt));
     let mut picked: Option<f64> = None;
     let ctx = ui.ctx().clone();
     let popup_id = ui.make_persistent_id("text_size_list");
@@ -3043,7 +3250,7 @@ pub(crate) fn text_size_list(app: &mut App, ui: &mut Ui) -> bool {
         })
     });
     let (field, anchor) = inner.inner;
-    let size = u.to_pt(shown_size);
+    let size = app.text_size_from_shown_pt(u.to_pt(shown_size));
     let current = app.text_settings_shown().3;
     // The size last under the pointer while the list is open: the text
     // shows it (#370).
@@ -3061,7 +3268,12 @@ pub(crate) fn text_size_list(app: &mut App, ui: &mut Ui) -> bool {
                     for s in TEXT_SIZES {
                         let label = format!(
                             "{} {}",
-                            crate::ui::field::format_number(u.from_pt(s), false, 0, Some(2)),
+                            crate::ui::field::format_number(
+                                u.from_pt(app.shown_text_size_pt(s)),
+                                false,
+                                0,
+                                Some(2)
+                            ),
                             u.short()
                         );
                         let r = ui.selectable_label((current - s).abs() < 1e-6, label);
@@ -3133,7 +3345,7 @@ pub(crate) fn text_size_list(app: &mut App, ui: &mut Ui) -> bool {
 /// The vertical alignment of paragraph text in its frame (#3543): a
 /// button with the alignment's picture dropping Top, Center and Bottom.
 /// Shown only while paragraph text is selected or edited.
-fn text_vertical_align_list(app: &mut App, ui: &mut Ui) {
+pub(crate) fn text_vertical_align_list(app: &mut App, ui: &mut Ui) {
     use tracedraw_core::VerticalAlign;
     let Some(current) = app.frame_text_vertical_align() else {
         return;
@@ -3231,8 +3443,9 @@ pub(crate) fn text_align_list(app: &mut App, ui: &mut Ui) -> bool {
 }
 
 fn shape_tool_bar(app: &mut App, ui: &mut Ui) {
-    use crate::node_edit::NodeTransformMode;
-    use crate::ui::propbar::{pic_button, sep, Pic};
+    use crate::ui::propbar::{
+        on_bar, pic_button, sep, Pic, MORE_NODE_BULGE, MORE_NODE_REFLECT, MORE_NODE_TRANSFORM,
+    };
     use tracedraw_core::nodes::NodeType;
     // Rectangles, ellipses and polygons: the Shape tool edits them through
     // their own controls (corners, pie and arc, points), as with their tools.
@@ -3297,11 +3510,7 @@ fn shape_tool_bar(app: &mut App, ui: &mut Ui) {
         crate::ui::propbar::sep(ui);
         crate::ui::propbar::char_width_position_part(app, ui);
         crate::ui::propbar::sep(ui);
-        ui.label(
-            egui::RichText::new(tr("toolbar.text_nodes_hint"))
-                .color(Tokens::text_dim())
-                .size(11.0),
-        );
+        crate::ui::propbar::bar_hint(ui, tr("toolbar.text_nodes_hint"));
         return;
     }
     let has_nodes = !app.node_selection.is_empty();
@@ -3347,22 +3556,9 @@ fn shape_tool_bar(app: &mut App, ui: &mut Ui) {
     if button(ui, Pic::ToCurve, "toolbar.to_curve_tip", has_nodes, false) {
         app.selected_segments_to_curve();
     }
-    // Bulge: the chosen segments bow into arcs by a percentage, on any
-    // curve, as a rectangle's Edge Bulge bows its sides (#3335).
-    dim_labelled(ui, "toolbar.segment_bulge", |ui| {
-        ui.add(
-            crate::ui::field::NumField::new(&mut app.segment_bulge)
-                .range(-100.0..=100.0)
-                .suffix(" %"),
-        )
-    });
-    if ui
-        .add_enabled(has_nodes, egui::Button::new(tr("toolbar.apply_bulge")))
-        .rich_tip(crate::ui::tips::keyed("toolbar.apply_bulge"))
-        .rich_disabled_tip(crate::ui::tips::keyed("toolbar.apply_bulge"))
-        .clicked()
-    {
-        app.bulge_selected_segments();
+    // Bulge (#3335): under "···" unless put on the bar (#4568).
+    if on_bar(app, MORE_NODE_BULGE) {
+        node_bulge_part(app, ui, has_nodes);
     }
     sep(ui);
     let current = app.current_node_type();
@@ -3411,51 +3607,12 @@ fn shape_tool_bar(app: &mut App, ui: &mut Ui) {
         app.close_selected_curves();
     }
     sep(ui);
-    for (mode, pic, tip) in [
-        (
-            NodeTransformMode::StretchScale,
-            Pic::StretchNodes,
-            "toolbar.stretch_nodes_tip",
-        ),
-        (
-            NodeTransformMode::RotateSkew,
-            Pic::RotateNodes,
-            "toolbar.rotate_nodes_tip",
-        ),
-    ] {
-        let on = app.node_transform == mode;
-        if button(ui, pic, tip, has_curve, on) {
-            app.node_transform = if on { NodeTransformMode::None } else { mode };
-        }
-    }
-    if button(
-        ui,
-        Pic::AlignNodes,
-        "toolbar.align_nodes_tip",
-        two_nodes,
-        false,
-    ) {
-        app.dialog = crate::ui::dialogs::Dialog::NodeAlign {
-            horizontal: true,
-            vertical: true,
-        };
+    if on_bar(app, MORE_NODE_TRANSFORM) {
+        node_transform_part(app, ui, has_curve, two_nodes);
     }
     sep(ui);
-    let (rh, rv) = app.reflect_nodes;
-    if button(ui, Pic::ReflectH, "toolbar.reflect_h_tip", has_curve, rh) {
-        app.reflect_nodes.0 = !rh;
-    }
-    if button(ui, Pic::ReflectV, "toolbar.reflect_v_tip", has_curve, rv) {
-        app.reflect_nodes.1 = !rv;
-    }
-    if button(
-        ui,
-        Pic::Elastic,
-        "toolbar.elastic_tip",
-        has_curve,
-        app.elastic_mode,
-    ) {
-        app.elastic_mode = !app.elastic_mode;
+    if on_bar(app, MORE_NODE_REFLECT) {
+        node_reflect_part(app, ui, has_curve);
     }
     sep(ui);
     if button(
@@ -3559,11 +3716,106 @@ fn shape_tool_bar(app: &mut App, ui: &mut Ui) {
         {
             app.convert_to_curves();
         }
-        ui.label(
-            egui::RichText::new(tr("toolbar.convert_to_curves_hint"))
-                .color(Tokens::text_dim())
-                .size(11.0),
-        );
+        crate::ui::propbar::bar_hint(ui, tr("toolbar.convert_to_curves_hint"));
+    }
+    crate::ui::propbar::more_menu(
+        app,
+        ui,
+        "shape_tool",
+        &[
+            (MORE_NODE_BULGE, "toolbar.segment_bulge", true),
+            (MORE_NODE_TRANSFORM, "toolbar.node_transform_group", true),
+            (MORE_NODE_REFLECT, "toolbar.node_reflect_group", true),
+        ],
+        |app, ui, id| {
+            ui.horizontal(|ui| match id {
+                MORE_NODE_BULGE => node_bulge_part(app, ui, has_nodes),
+                MORE_NODE_TRANSFORM => node_transform_part(app, ui, has_curve, two_nodes),
+                _ => node_reflect_part(app, ui, has_curve),
+            });
+        },
+    );
+}
+
+/// The Shape tool's bulge (#3335): the chosen segments bow into arcs by
+/// a percentage, on any curve, as a rectangle's Edge Bulge bows its sides.
+fn node_bulge_part(app: &mut App, ui: &mut Ui, has_nodes: bool) {
+    dim_labelled(ui, "toolbar.segment_bulge", |ui| {
+        ui.add(
+            crate::ui::field::NumField::new(&mut app.segment_bulge)
+                .range(-100.0..=100.0)
+                .suffix(" %"),
+        )
+    });
+    if ui
+        .add_enabled(has_nodes, crate::ui::btn_icons::Ib::new("toolbar.apply_bulge"))
+        .rich_tip(crate::ui::tips::keyed("toolbar.apply_bulge"))
+        .rich_disabled_tip(crate::ui::tips::keyed("toolbar.apply_bulge"))
+        .clicked()
+    {
+        app.bulge_selected_segments();
+    }
+}
+
+/// The Shape tool's Stretch and Scale, Rotate and Skew, and Align Nodes.
+fn node_transform_part(app: &mut App, ui: &mut Ui, has_curve: bool, two_nodes: bool) {
+    use crate::node_edit::NodeTransformMode;
+    use crate::ui::propbar::{pic_button, Pic};
+    let button = |ui: &mut Ui, pic: Pic, tip: &str, enabled: bool, pressed: bool| -> bool {
+        pic_button(ui, pic, &tr(tip), enabled, pressed).clicked()
+    };
+    for (mode, pic, tip) in [
+        (
+            NodeTransformMode::StretchScale,
+            Pic::StretchNodes,
+            "toolbar.stretch_nodes_tip",
+        ),
+        (
+            NodeTransformMode::RotateSkew,
+            Pic::RotateNodes,
+            "toolbar.rotate_nodes_tip",
+        ),
+    ] {
+        let on = app.node_transform == mode;
+        if button(ui, pic, tip, has_curve, on) {
+            app.node_transform = if on { NodeTransformMode::None } else { mode };
+        }
+    }
+    if button(
+        ui,
+        Pic::AlignNodes,
+        "toolbar.align_nodes_tip",
+        two_nodes,
+        false,
+    ) {
+        app.dialog = crate::ui::dialogs::Dialog::NodeAlign {
+            horizontal: true,
+            vertical: true,
+        };
+    }
+}
+
+/// The Shape tool's Reflect Horizontally and Vertically, and Elastic.
+fn node_reflect_part(app: &mut App, ui: &mut Ui, has_curve: bool) {
+    use crate::ui::propbar::{pic_button, Pic};
+    let button = |ui: &mut Ui, pic: Pic, tip: &str, enabled: bool, pressed: bool| -> bool {
+        pic_button(ui, pic, &tr(tip), enabled, pressed).clicked()
+    };
+    let (rh, rv) = app.reflect_nodes;
+    if button(ui, Pic::ReflectH, "toolbar.reflect_h_tip", has_curve, rh) {
+        app.reflect_nodes.0 = !rh;
+    }
+    if button(ui, Pic::ReflectV, "toolbar.reflect_v_tip", has_curve, rv) {
+        app.reflect_nodes.1 = !rv;
+    }
+    if button(
+        ui,
+        Pic::Elastic,
+        "toolbar.elastic_tip",
+        has_curve,
+        app.elastic_mode,
+    ) {
+        app.elastic_mode = !app.elastic_mode;
     }
 }
 
@@ -3602,6 +3854,15 @@ fn interactive_fill_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::do
         Option<f64>,
     );
     let mut node_edit: Option<NodeEdit> = None;
+    // Colour points (#3947): the chosen point and its spread; an edit of
+    // the spread, or Delete Point, goes in after the bar.
+    let chosen_point = (shapes.len() == 1)
+        .then(|| app.selected_color_point())
+        .flatten();
+    let point_spread = app.color_point_spread();
+    let mut spread_edit: Option<f64> = None;
+    let mut delete_point = false;
+    let mut reverse_gradient = false;
     for (i, key) in [
         "docker.fill_none",
         "docker.fill_uniform",
@@ -3615,7 +3876,7 @@ fn interactive_fill_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::do
     .enumerate()
     {
         let clicked = ui
-            .selectable_label(shown_kind == Some(i), tr(key))
+            .iselectable(shown_kind == Some(i), key)
             .rich_tip(crate::ui::tips::keyed(key))
             .clicked();
         if clicked && kind == i && mix.kind {
@@ -3703,7 +3964,7 @@ fn interactive_fill_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::do
             for k in FountainKind::ALL {
                 let key = crate::ui::dockers::fountain_kind_key(k);
                 if ui
-                    .selectable_label(kind_shown && f.kind == k, tr(key))
+                    .iselectable(kind_shown && f.kind == k, key)
                     .rich_tip(crate::ui::tips::keyed(key))
                     .clicked()
                     && (f.kind != k || !kind_shown)
@@ -3713,7 +3974,70 @@ fn interactive_fill_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::do
                 }
             }
             vsep(ui);
-            if let Some(i) = picked_node.filter(|i| *i < f.stops.len()) {
+            if f.kind == FountainKind::Points && !mix.has(FillField::FountainKind) {
+                // Colour points, grouped: the chosen point's colour,
+                // transparency and spread, then Delete Point; the angle
+                // and the edge pad, which these do not use, are not shown
+                // (#3947).
+                match chosen_point.filter(|(_, i)| *i < f.stops.len()) {
+                    Some((_, i)) => {
+                        let st = f.stops[i];
+                        ui.label(
+                            egui::RichText::new(tr("toolbar.color_point"))
+                                .color(Tokens::text_dim())
+                                .size(11.0),
+                        );
+                        let mut c = st.color;
+                        if crate::ui::color_picker::color_button(ui, &mut c) {
+                            node_edit = Some((i, Some(c), None, None));
+                        }
+                        let mut tr_pct = ((1.0 - st.opacity) * 100.0).round() as f64;
+                        if dim_labelled(ui, "toolbar.node_transparency", |ui| {
+                            ui.add(
+                                crate::ui::field::NumField::new(&mut tr_pct)
+                                    .speed(1.0)
+                                    .range(0.0..=100.0)
+                                    .suffix(" %"),
+                            )
+                        })
+                        .changed()
+                        {
+                            node_edit = Some((i, None, Some(1.0 - tr_pct as f32 / 100.0), None));
+                        }
+                        let mut pct = point_spread.unwrap_or(1.0) * 100.0;
+                        if dim_labelled_as(ui, "toolbar.point_spread", "toolbar.point_spread_tip", |ui| {
+                            ui.add(
+                                crate::ui::field::NumField::new(&mut pct)
+                                    .speed(1.0)
+                                    .range(
+                                        tracedraw_core::style::Fountain::MIN_SPREAD * 100.0
+                                            ..=tracedraw_core::style::Fountain::MAX_SPREAD * 100.0,
+                                    )
+                                    .fixed_decimals(0)
+                                    .suffix(" %"),
+                            )
+                        })
+                        .changed()
+                        {
+                            spread_edit = Some(pct / 100.0);
+                        }
+                        vsep(ui);
+                        if ui
+                            .ibutton("toolbar.delete_color_point")
+                            .rich_tip(crate::ui::tips::pair(
+                                "toolbar.delete_color_point",
+                                "toolbar.delete_color_point_tip",
+                            ))
+                            .clicked()
+                        {
+                            delete_point = true;
+                        }
+                    }
+                    None => {
+                        crate::ui::propbar::bar_hint(ui, tr("toolbar.color_points_hint"));
+                    }
+                }
+            } else if let Some(i) = picked_node.filter(|i| *i < f.stops.len()) {
                 // The picked node: its colour, transparency and place on
                 // the line (the start and the end stay at the ends).
                 let n = f.stops.len();
@@ -3760,34 +4084,47 @@ fn interactive_fill_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::do
                     }
                 }
             }
-            if dim_labelled_as(ui, "toolbar.angle", "toolbar.fill_angle_desc", |ui| {
-                ui.add(
-                    crate::ui::field::NumField::new(&mut f.angle)
-                        .speed(1.0)
-                        .range(-360.0..=360.0)
-                        .fixed_decimals(1)
-                        .suffix("°")
-                        .mixed(mix.has(FillField::Angle)),
-                )
-            })
-            .changed()
-            {
-                set(FillField::Angle, &mut changed);
-            }
-            let mut pad = f.edge_pad * 100.0;
-            if dim_labelled(ui, "docker.edge_pad", |ui| {
-                ui.add(
-                    crate::ui::field::NumField::new(&mut pad)
-                        .speed(1.0)
-                        .range(0.0..=49.0)
-                        .suffix(" %")
-                        .mixed(mix.has(FillField::EdgePad)),
-                )
-            })
-            .changed()
-            {
-                f.edge_pad = pad / 100.0;
-                set(FillField::EdgePad, &mut changed);
+            if f.kind != FountainKind::Points {
+                // Reverse: the colours run the other way (#4274).
+                if ui
+                    .add_enabled(!shapes.is_empty(), crate::ui::btn_icons::Ib::new("edit_fill.reverse"))
+                    .rich_tip(crate::ui::tips::pair(
+                        "edit_fill.reverse",
+                        "edit_fill.reverse_tip",
+                    ))
+                    .clicked()
+                {
+                    reverse_gradient = true;
+                }
+                if dim_labelled_as(ui, "toolbar.angle", "toolbar.fill_angle_desc", |ui| {
+                    ui.add(
+                        crate::ui::field::NumField::new(&mut f.angle)
+                            .speed(1.0)
+                            .range(-360.0..=360.0)
+                            .fixed_decimals(1)
+                            .suffix("°")
+                            .mixed(mix.has(FillField::Angle)),
+                    )
+                })
+                .changed()
+                {
+                    set(FillField::Angle, &mut changed);
+                }
+                let mut pad = f.edge_pad * 100.0;
+                if dim_labelled(ui, "docker.edge_pad", |ui| {
+                    ui.add(
+                        crate::ui::field::NumField::new(&mut pad)
+                            .speed(1.0)
+                            .range(0.0..=49.0)
+                            .suffix(" %")
+                            .mixed(mix.has(FillField::EdgePad)),
+                    )
+                })
+                .changed()
+                {
+                    f.edge_pad = pad / 100.0;
+                    set(FillField::EdgePad, &mut changed);
+                }
             }
         }
         _ => {}
@@ -3808,13 +4145,22 @@ fn interactive_fill_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::do
     } else if let Some((i, c, o, p)) = node_edit {
         app.set_fountain_node(i, c, o, p, false);
     }
+    if let Some(v) = spread_edit {
+        app.set_color_point_spread(v);
+    }
+    if delete_point {
+        app.delete_color_point();
+    }
+    if reverse_gradient {
+        app.reverse_selection_gradients();
+    }
     vsep(ui);
     // Copy Fill: the next click picks the object whose fill the
     // selection takes (#2471).
     let copy = ui
         .add_enabled(
             !shapes.is_empty(),
-            egui::Button::new(tr("toolbar.copy_fill")).selected(app.pending_copy_fill),
+            crate::ui::btn_icons::Ib::new("toolbar.copy_fill").selected(app.pending_copy_fill),
         )
         .rich_tip(crate::ui::tips::keyed("toolbar.copy_fill"));
     if copy.clicked() {
@@ -3823,11 +4169,7 @@ fn interactive_fill_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::do
     // The selection's fill, to drag onto another object (#2523).
     fill_drag_swatch(app, ui, base.as_ref().filter(|_| !shapes.is_empty()));
     vsep(ui);
-    ui.label(
-        egui::RichText::new(tr("toolbar.fill_hint"))
-            .color(Tokens::text_dim())
-            .size(11.0),
-    );
+    crate::ui::propbar::bar_hint(ui, tr("toolbar.fill_hint"));
 }
 
 /// The Interactive Fill bar's swatch of the selected object's fill:
@@ -3934,7 +4276,7 @@ fn common_shapes_bar(app: &mut App, ui: &mut Ui) {
             });
             ui.horizontal(|ui| {
                 if ui
-                    .selectable_label(shown == ShapeTab::All, tr("shapes.all"))
+                    .iselectable(shown == ShapeTab::All, "shapes.all")
                     .clicked()
                 {
                     ui.data_mut(|d| d.insert_temp(popup, ShapeTab::All));
@@ -3948,7 +4290,7 @@ fn common_shapes_bar(app: &mut App, ui: &mut Ui) {
                     }
                 }
                 if ui
-                    .selectable_label(shown == ShapeTab::Mine, tr("shapes.mine"))
+                    .iselectable(shown == ShapeTab::Mine, "shapes.mine")
                     .rich_tip(crate::ui::tips::pair("shapes.mine", "shapes.mine_desc"))
                     .clicked()
                 {
@@ -4042,7 +4384,7 @@ fn my_shapes_grid(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let has = !app.selection.is_empty();
         if ui
-            .add_enabled(has, egui::Button::new(tr("menu.object.add_common_shape")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("menu.object.add_common_shape"))
             .rich_tip(crate::ui::tips::pair(
                 "menu.object.add_common_shape",
                 "shapes.mine_add_desc",
@@ -4058,7 +4400,7 @@ fn my_shapes_grid(app: &mut App, ui: &mut Ui) {
         if ui
             .add_enabled(
                 app.picked_my_shape().is_some(),
-                egui::Button::new(tr("shapes.mine_remove")),
+                crate::ui::btn_icons::Ib::new("shapes.mine_remove"),
             )
             .rich_tip(crate::ui::tips::pair(
                 "shapes.mine_remove",
@@ -4098,14 +4440,45 @@ fn my_shapes_grid(app: &mut App, ui: &mut Ui) {
                         if r.clicked() {
                             picked = Some(s.uid);
                         }
-                        r.context_menu(|ui| {
-                            if ui.button(tr("shapes.mine_rename")).clicked() {
-                                rename = Some(s.uid);
-                                ui.close();
-                            }
-                            if ui.button(tr("shapes.mine_remove")).clicked() {
-                                remove = Some(s.uid);
-                                ui.close();
+                        crate::ui::context_menus::filter_popup(
+                            egui::Popup::context_menu(&r),
+                            &app.settings.context_menus,
+                            "my_shapes",
+                        )
+                        .show(|ui| {
+                            let _scope = crate::ui::context_menus::Scope::new(
+                                &app.settings.context_menus,
+                                "my_shapes",
+                            );
+                            for menu_key in crate::ui::context_menu_filter::ordered_keys(&[
+                                "shapes.mine_rename",
+                                "shapes.mine_remove",
+                            ])
+                            .iter()
+                            .copied()
+                            {
+                                match menu_key {
+                                    "shapes.mine_rename" => {
+                                        if crate::ui::context_menus::show_item(
+                                            ui,
+                                            "shapes.mine_rename",
+                                        ) && ui.ibutton("shapes.mine_rename").clicked()
+                                        {
+                                            rename = Some(s.uid);
+                                            ui.close();
+                                        }
+                                    }
+                                    "shapes.mine_remove"
+                                        if crate::ui::context_menus::show_item(
+                                            ui,
+                                            "shapes.mine_remove",
+                                        ) && ui.ibutton("shapes.mine_remove").clicked() =>
+                                    {
+                                        remove = Some(s.uid);
+                                        ui.close();
+                                    }
+                                    _ => {}
+                                }
                             }
                         });
                         if i % 9 == 8 {
@@ -4178,13 +4551,13 @@ pub fn my_shape_name_dialog(app: &mut App, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui
-                .add_sized([100.0, 26.0], egui::Button::new(tr("dialog.ok")))
+                .add_sized([100.0, 26.0], crate::ui::btn_icons::Ib::new("dialog.ok"))
                 .clicked()
             {
                 done = Some(true);
             }
             if ui
-                .add_sized([100.0, 26.0], egui::Button::new(tr("dialog.skip")))
+                .add_sized([100.0, 26.0], crate::ui::btn_icons::Ib::new("dialog.skip"))
                 .clicked()
             {
                 done = Some(false);
@@ -4331,7 +4704,7 @@ fn inner_shadow_bar(app: &mut App, ui: &mut Ui) {
     let apply = ui
         .add_enabled(
             has_selection && current.is_none(),
-            egui::Button::new(tr("docker.apply")),
+            crate::ui::btn_icons::Ib::new("docker.apply"),
         )
         .rich_tip(crate::ui::tips::pair(
             "docker.apply",
@@ -4431,7 +4804,7 @@ fn inner_shadow_bar(app: &mut App, ui: &mut Ui) {
     if ui
         .add_enabled(
             current.is_some(),
-            egui::Button::new(tr("toolbar.clear_inner_shadow")),
+            crate::ui::btn_icons::Ib::new("toolbar.clear_inner_shadow"),
         )
         .rich_tip(crate::ui::tips::keyed("toolbar.clear_inner_shadow"))
         .clicked()
@@ -4439,19 +4812,80 @@ fn inner_shadow_bar(app: &mut App, ui: &mut Ui) {
         app.remove_effects_of_kind(&effect);
     }
     if current.is_none() {
-        ui.label(
-            egui::RichText::new(tr("hint.bar_inner_shadow"))
-                .color(Tokens::text_dim())
-                .size(11.0),
-        );
+        crate::ui::propbar::bar_hint(ui, tr("hint.bar_inner_shadow"));
     }
 }
 
 /// The Drop Shadow tool's property bar: presets, opacity, feathering and
 /// its direction and edges, merge mode, the flat offset or the
 /// perspective angle, stretch and fade, colour, Break Apart and Clear.
+/// The Drop Shadow bar's less used fields: the feather direction and
+/// edges and the merge mode. True when one changed.
+fn shadow_feather_part(ui: &mut Ui, sh: &mut tracedraw_core::Shadow) -> bool {
+    use tracedraw_core::shadow::{FeatherDirection, FeatherEdges};
+    let mut changed = false;
+    let dir_key = |d: FeatherDirection| match d {
+        FeatherDirection::Inside => "shadow.feather_inside",
+        FeatherDirection::Middle => "shadow.feather_middle",
+        FeatherDirection::Outside => "shadow.feather_outside",
+        FeatherDirection::Average => "shadow.feather_average",
+    };
+    crate::ui::keynav::ComboBox::from_id_salt("shadow_feather_dir")
+        .selected_text(tr(dir_key(sh.feather_direction)))
+        .width(80.0)
+        .show_ui(ui, |ui| {
+            for d in FeatherDirection::ALL {
+                if ui
+                    .selectable_label(sh.feather_direction == d, tr(dir_key(d)))
+                    .clicked()
+                {
+                    sh.feather_direction = d;
+                    changed = true;
+                }
+            }
+        })
+        .response
+        .rich_tip(tr("shadow.feather_direction"));
+    let edge_key = |e: FeatherEdges| match e {
+        FeatherEdges::Linear => "shadow.edges_linear",
+        FeatherEdges::Squared => "shadow.edges_squared",
+        FeatherEdges::InvertedSquared => "shadow.edges_inverted_squared",
+        FeatherEdges::Flat => "shadow.edges_flat",
+    };
+    crate::ui::keynav::ComboBox::from_id_salt("shadow_feather_edges")
+        .selected_text(tr(edge_key(sh.feather_edges)))
+        .width(96.0)
+        .show_ui(ui, |ui| {
+            for e in FeatherEdges::ALL {
+                if ui
+                    .selectable_label(sh.feather_edges == e, tr(edge_key(e)))
+                    .clicked()
+                {
+                    sh.feather_edges = e;
+                    changed = true;
+                }
+            }
+        })
+        .response
+        .rich_tip(tr("shadow.feather_edges"));
+    dim_labelled(ui, "transparency.merge_mode", |ui| {
+        crate::ui::keynav::ComboBox::from_id_salt("shadow_merge")
+            .selected_text(sh.merge.name())
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                for m in tracedraw_core::live::MergeMode::ALL {
+                    if ui.selectable_label(sh.merge == m, m.name()).clicked() {
+                        sh.merge = m;
+                        changed = true;
+                    }
+                }
+            })
+    });
+    changed
+}
+
 fn shadow_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::Shape]) {
-    use tracedraw_core::shadow::{FeatherDirection, FeatherEdges, Perspective, ShadowEdge};
+    use tracedraw_core::shadow::{Perspective, ShadowEdge};
     let dim = |ui: &mut Ui, key: &str| {
         ui.label(
             egui::RichText::new(tr(key))
@@ -4468,7 +4902,7 @@ fn shadow_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::Shape]) {
     if ui
         .add_enabled(
             !shapes.is_empty() && first.is_none(),
-            egui::Button::new(tr("docker.apply")),
+            crate::ui::btn_icons::Ib::new("docker.apply"),
         )
         .rich_tip(crate::ui::tips::pair(
             "docker.apply",
@@ -4560,63 +4994,12 @@ fn shadow_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::Shape]) {
         sh.blur = blur;
         changed = true;
     }
-    let dir_key = |d: FeatherDirection| match d {
-        FeatherDirection::Inside => "shadow.feather_inside",
-        FeatherDirection::Middle => "shadow.feather_middle",
-        FeatherDirection::Outside => "shadow.feather_outside",
-        FeatherDirection::Average => "shadow.feather_average",
-    };
-    crate::ui::keynav::ComboBox::from_id_salt("shadow_feather_dir")
-        .selected_text(tr(dir_key(sh.feather_direction)))
-        .width(80.0)
-        .show_ui(ui, |ui| {
-            for d in FeatherDirection::ALL {
-                if ui
-                    .selectable_label(sh.feather_direction == d, tr(dir_key(d)))
-                    .clicked()
-                {
-                    sh.feather_direction = d;
-                    changed = true;
-                }
-            }
-        })
-        .response
-        .rich_tip(tr("shadow.feather_direction"));
-    let edge_key = |e: FeatherEdges| match e {
-        FeatherEdges::Linear => "shadow.edges_linear",
-        FeatherEdges::Squared => "shadow.edges_squared",
-        FeatherEdges::InvertedSquared => "shadow.edges_inverted_squared",
-        FeatherEdges::Flat => "shadow.edges_flat",
-    };
-    crate::ui::keynav::ComboBox::from_id_salt("shadow_feather_edges")
-        .selected_text(tr(edge_key(sh.feather_edges)))
-        .width(96.0)
-        .show_ui(ui, |ui| {
-            for e in FeatherEdges::ALL {
-                if ui
-                    .selectable_label(sh.feather_edges == e, tr(edge_key(e)))
-                    .clicked()
-                {
-                    sh.feather_edges = e;
-                    changed = true;
-                }
-            }
-        })
-        .response
-        .rich_tip(tr("shadow.feather_edges"));
-    dim_labelled(ui, "transparency.merge_mode", |ui| {
-        crate::ui::keynav::ComboBox::from_id_salt("shadow_merge")
-            .selected_text(sh.merge.name())
-            .width(90.0)
-            .show_ui(ui, |ui| {
-                for m in tracedraw_core::live::MergeMode::ALL {
-                    if ui.selectable_label(sh.merge == m, m.name()).clicked() {
-                        sh.merge = m;
-                        changed = true;
-                    }
-                }
-            })
-    });
+    // Feather direction, edges and merge mode: under "···" unless put
+    // on the bar (#4568).
+    use crate::ui::propbar::{on_bar, MORE_SHADOW_FEATHER};
+    if on_bar(app, MORE_SHADOW_FEATHER) {
+        changed |= shadow_feather_part(ui, &mut sh);
+    }
     vsep(ui);
     match sh.perspective.as_mut() {
         None => {
@@ -4683,14 +5066,11 @@ fn shadow_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::Shape]) {
     if crate::ui::color_picker::color_button(ui, &mut sh.color) {
         changed = true;
     }
-    if changed {
-        app.shadow_bar_changed(sh, first.is_some());
-    }
     vsep(ui);
     if ui
         .add_enabled(
             app.can_break_shadow_apart(),
-            egui::Button::new(tr("shadow.break_apart")),
+            crate::ui::btn_icons::Ib::new("shadow.break_apart"),
         )
         .rich_tip(tr("shadow.break_apart_tip"))
         .clicked()
@@ -4700,12 +5080,24 @@ fn shadow_bar(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::Shape]) {
     if ui
         .add_enabled(
             first.is_some(),
-            egui::Button::new(tr("toolbar.clear_shadow")),
+            crate::ui::btn_icons::Ib::new("toolbar.clear_shadow"),
         )
         .rich_tip(crate::ui::tips::keyed("toolbar.clear_shadow"))
         .clicked()
     {
         app.set_shadow(None, false);
+    }
+    crate::ui::propbar::more_menu(
+        app,
+        ui,
+        "shadow",
+        &[(MORE_SHADOW_FEATHER, "shadow.feather_group", true)],
+        |_, ui, _| {
+            ui.horizontal(|ui| changed |= shadow_feather_part(ui, &mut sh));
+        },
+    );
+    if changed {
+        app.shadow_bar_changed(sh, first.is_some());
     }
     if shapes.is_empty() {
         dim(ui, "toolbar.shadow_hint");
@@ -4919,6 +5311,8 @@ mod tests {
         app.nudge_mm = 1.5;
         app.settings.super_nudge_mm = 7.25;
         app.settings.micro_nudge_mm = 0.125;
+        // On the object bar they wait under "···" until put on it (#4568).
+        crate::ui::propbar::set_on_bar(&mut app, crate::ui::propbar::MORE_NUDGE, true);
         let tips = [
             crate::ui::tips::keyed("toolbar.nudge_tip"),
             crate::ui::tips::keyed("toolbar.super_nudge_tip"),

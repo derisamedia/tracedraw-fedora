@@ -4,6 +4,7 @@
 //! retouching, distortion, effects, the picture and its histogram). See
 //! `pixel_mode.rs` and docs/behavior/edit-inside-picture.md.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::tr;
 use crate::pixel_edit::{self, PixelTool};
@@ -57,6 +58,34 @@ pub(crate) fn tool_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::Pi
     if t == PixelTool::Move {
         placement_options(ui, pe);
         return;
+    }
+    if t == PixelTool::Text {
+        text_options(ui, pe);
+        return;
+    }
+    if matches!(t, PixelTool::Clone | PixelTool::Heal) {
+        // Where the source comes from and how it is turned (#4394).
+        let mut new_layer = false;
+        ui.imenu_button("pixel.opt.clone_source", |ui| {
+            ui.set_min_width(260.0);
+            crate::ui::pixel_canvas::clone_source_options(ui, &mut pe.opts);
+            ui.separator();
+            if ui
+                .ibutton("pixel.opt.clone_layer")
+                .rich_tip(tr("pixel.opt.clone_layer_tip"))
+                .clicked()
+            {
+                new_layer = true;
+            }
+        });
+        if new_layer {
+            let name = new_layer_name(pe);
+            pe.apply_all(true, |pi| {
+                pi.add_layer(name);
+                Some([0, 0, pi.img.width(), pi.img.height()])
+            });
+            pe.opts.clone_sample = pixel_edit::CloneSample::All;
+        }
     }
     if t.is_selection() {
         selection_options(ui, pe);
@@ -127,7 +156,7 @@ pub(crate) fn tool_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::Pi
     }
     if matches!(t, PixelTool::Brush | PixelTool::Clone) {
         // Following the surface of the photo, in a menu.
-        ui.menu_button(tr("pixel.opt.surface"), |ui| {
+        ui.imenu_button("pixel.opt.surface", |ui| {
             ui.checkbox(&mut o.surface, tr("pixel.opt.surface_on"))
                 .rich_tip(tr("pixel.opt.surface_tip"));
             ui.add_enabled(
@@ -163,7 +192,7 @@ pub(crate) fn tool_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::Pi
             percent(ui, "pixel.opt.flow", &mut o.flow);
         }
         // The tip's spacing, scatter, angle and roundness, in a menu.
-        ui.menu_button(tr("pixel.opt.tip"), |ui| {
+        ui.imenu_button("pixel.opt.tip", |ui| {
             let mut sp = (o.spacing * 100.0).round();
             if ui
                 .add(
@@ -293,6 +322,51 @@ fn selection_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdi
         }
     }
     ui.separator();
+    // The feather new selections take, and the selection's commands
+    // (#4393).
+    ui.label(tr("pixel.opt.feather"));
+    ui.add(
+        egui::DragValue::new(&mut o.sel_feather)
+            .range(0.0..=250.0)
+            .speed(0.25)
+            .max_decimals(1)
+            .suffix(" px"),
+    )
+    .rich_tip(tr("pixel.opt.feather_tip"));
+    let has = pe.pi.sel.is_some();
+    let (w, h) = pe.pi.img.dimensions();
+    if ui
+        .add_enabled(has, crate::ui::btn_icons::Ib::new("pixel.sel.none"))
+        .rich_tip(tr("pixel.sel.none_tip"))
+        .clicked()
+    {
+        pe.set_selection(None);
+    }
+    if ui
+        .ibutton("pixel.sel.invert")
+        .rich_tip(tr("pixel.sel.invert_tip"))
+        .clicked()
+    {
+        let inv = pixel_edit::invert(pe.pi.sel.as_ref(), w, h);
+        pe.set_selection(Some(inv));
+    }
+    let mut open: Option<crate::ui::pixel_cmds::PixelCmd> = None;
+    ui.add_enabled_ui(has, |ui| {
+        ui.imenu_button("pixel.sel.modify", |ui| {
+            use crate::ui::pixel_cmds::PixelCmd as C;
+            for c in [C::Feather, C::Border, C::Smooth, C::Expand, C::Contract, C::StrokeSelection, C::Fill] {
+                if crate::ui::menus::item_label_keyed(ui, c.key(), &format!("{}\u{2026}", tr(c.key())), "", true) {
+                    open = Some(c);
+                    ui.close();
+                }
+            }
+        });
+    });
+    if let Some(c) = open {
+        c.open_box(pe, None);
+    }
+    ui.separator();
+    let o = &mut pe.opts;
     let t = pe.tool;
     if matches!(t, PixelTool::RectSelect | PixelTool::EllipseSelect) {
         ui.checkbox(&mut o.sel_fixed, tr("pixel.opt.fixed_size"))
@@ -333,6 +407,108 @@ fn selection_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdi
         );
         ui.separator();
     }
+}
+
+/// The Text tool's settings: those of the text layer in use when it is
+/// one (changed at once), else those a new text layer starts with
+/// (#4370).
+fn text_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) {
+    use crate::pixel_text::Align;
+    use crate::ui::pixel_canvas::{align_picture, drawn_button, letter_picture};
+    let mut t = pe.active_text().cloned().unwrap_or_else(|| pe.text_opts.clone());
+    let before = t.clone();
+    egui::ComboBox::from_id_salt("pixel_text_font")
+        .width(170.0)
+        .selected_text(t.font.clone())
+        .show_ui(ui, |ui| {
+            for f in tracedraw_text::fonts().available_families() {
+                let on = f == t.font;
+                if ui.selectable_label(on, &f).clicked() {
+                    t.font = f;
+                }
+            }
+        })
+        .response
+        .rich_tip(tr("pixel.text.font"));
+    ui.add(
+        egui::DragValue::new(&mut t.size)
+            .range(1.0..=2000.0)
+            .speed(0.5)
+            .max_decimals(1)
+            .suffix(" px"),
+    )
+    .rich_tip(tr("pixel.text.size"));
+    for (which, key) in [('B', "pixel.text.bold"), ('I', "pixel.text.italic"), ('U', "pixel.text.underline"), ('S', "pixel.text.strike")] {
+        let on = match which {
+            'B' => t.bold,
+            'I' => t.italic,
+            'U' => t.underline,
+            _ => t.strike,
+        };
+        if drawn_button(ui, on, &tr(key), |p, r, ink| letter_picture(p, r, ink, which)).clicked() {
+            match which {
+                'B' => t.bold = !t.bold,
+                'I' => t.italic = !t.italic,
+                'U' => t.underline = !t.underline,
+                _ => t.strike = !t.strike,
+            }
+        }
+    }
+    ui.separator();
+    for a in Align::ALL {
+        if drawn_button(ui, t.align == a, &tr(a.key()), |p, r, ink| align_picture(p, r, ink, a)).clicked() {
+            t.align = a;
+        }
+    }
+    ui.separator();
+    let mut c = Color32::from_rgba_unmultiplied(t.color[0], t.color[1], t.color[2], t.color[3]);
+    ui.label(tr("pixel.opt.color"));
+    if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::OnlyBlend).changed() {
+        t.color = c.to_srgba_unmultiplied();
+    }
+    ui.label(tr("pixel.text.leading"));
+    ui.add(egui::DragValue::new(&mut t.leading).range(10.0..=1000.0).speed(1.0).suffix(" %"))
+        .rich_tip(tr("pixel.text.leading_tip"));
+    ui.label(tr("pixel.text.tracking"));
+    ui.add(egui::DragValue::new(&mut t.tracking).range(-50.0..=500.0).speed(0.5).suffix(" %"))
+        .rich_tip(tr("pixel.text.tracking_tip"));
+    let is_text = pe.active_text().is_some();
+    if is_text {
+        ui.separator();
+        if ui
+            .ibutton("pixel.text.to_pixels")
+            .rich_tip(tr("pixel.text.to_pixels_tip"))
+            .clicked()
+        {
+            pe.end_text();
+            pe.remember();
+            let i = pe.pi.active;
+            if let Some(l) = pe.pi.layers.get_mut(i) {
+                l.text = None;
+            }
+            return;
+        }
+    }
+    if t != before {
+        // The look (not the text or its place) is what a new text layer
+        // starts with next.
+        pe.text_opts = crate::pixel_text::PixelText {
+            text: String::new(),
+            at: (0.0, 0.0),
+            ..t.clone()
+        };
+        if is_text {
+            pe.change_text(|x| {
+                let (text, at) = (std::mem::take(&mut x.text), x.at);
+                *x = crate::pixel_text::PixelText { text, at, ..t };
+            });
+        }
+    }
+    ui.label(
+        RichText::new(tr("pixel.tool.text_hint"))
+            .color(Tokens::text_dim())
+            .small(),
+    );
 }
 
 /// The picture on a selection mode's button: two squares joined as the
@@ -381,7 +557,7 @@ fn mode_icon(p: &egui::Painter, r: egui::Rect, m: crate::pixel_edit::SelectMode)
 /// The Pick tool's numbers: where the pixels go (X, Y), their width and
 /// height (or scale), their turn and flips, put in the layer with Apply.
 fn placement_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) {
-    let b = crate::pixel_ops::pick_box(&pe.pi);
+    let b = pe.move_drag.map(|d| d.b).unwrap_or_else(|| pe.move_box());
     let (bw, bh) = ((b[2] - b[0]) as f32, (b[3] - b[1]) as f32);
     let p = &mut pe.placement;
     let mut x = b[0] as f32 + p.dx + bw * (1.0 - p.sx) / 2.0;
@@ -457,23 +633,25 @@ fn placement_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdi
     }
     ui.separator();
     let ready = !p.is_identity();
-    let place = *p;
     if ui
-        .add_enabled(ready, egui::Button::new(tr("pixel.apply")))
+        .add_enabled(ready, crate::ui::btn_icons::Ib::new("pixel.apply"))
         .rich_tip(tr("pixel.opt.place_tip"))
         .clicked()
     {
-        pe.apply(true, |pi| crate::pixel_ops::place(pi, &place));
-        pe.placement = Default::default();
+        pe.apply_placement(None);
     }
     if ui
-        .add_enabled(ready, egui::Button::new(tr("pixel.opt.reset")))
+        .add_enabled(ready, crate::ui::btn_icons::Ib::new("pixel.opt.reset"))
         .clicked()
     {
         pe.placement = Default::default();
     }
+    // The pixels show where the numbers put them before Apply.
+    if pe.move_drag.is_none() {
+        pe.sync_place_preview();
+    }
     ui.label(
-        RichText::new(tr("pixel.tool.move_hint"))
+        RichText::new(tr("pixel.tool.move_box_hint"))
             .color(Tokens::text_dim())
             .small(),
     );
@@ -579,16 +757,16 @@ pub(crate) fn layers_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::
 pub(crate) fn selection_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) {
     let (w, h) = pe.pi.img.dimensions();
     ui.horizontal_wrapped(|ui| {
-        if ui.button(tr("pixel.sel.all")).clicked() {
+        if ui.ibutton("pixel.sel.all").clicked() {
             pe.set_selection(Some(image::GrayImage::from_pixel(w, h, image::Luma([255]))));
         }
         if ui
-            .add_enabled(pe.pi.sel.is_some(), egui::Button::new(tr("pixel.sel.none")))
+            .add_enabled(pe.pi.sel.is_some(), crate::ui::btn_icons::Ib::new("pixel.sel.none"))
             .clicked()
         {
             pe.set_selection(None);
         }
-        if ui.button(tr("pixel.sel.invert")).clicked() {
+        if ui.ibutton("pixel.sel.invert").clicked() {
             let inv = pixel_edit::invert(pe.pi.sel.as_ref(), w, h);
             pe.set_selection(Some(inv));
         }
@@ -601,7 +779,7 @@ pub(crate) fn selection_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_ap
                 .suffix(" px"),
         );
         if ui
-            .add_enabled(has, egui::Button::new(tr("pixel.sel.feather")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("pixel.sel.feather"))
             .clicked()
         {
             if let Some(m) = pe
@@ -621,7 +799,7 @@ pub(crate) fn selection_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_ap
                 .suffix(" px"),
         );
         if ui
-            .add_enabled(has, egui::Button::new(tr("pixel.sel.grow")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("pixel.sel.grow"))
             .clicked()
         {
             if let Some(m) = pe.pi.sel.as_ref().map(|m| pixel_edit::grow(m, pe.grow_px)) {
@@ -631,18 +809,18 @@ pub(crate) fn selection_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_ap
     });
     ui.horizontal_wrapped(|ui| {
         if ui
-            .button(tr("pixel.sel.delete"))
+            .ibutton("pixel.sel.delete")
             .rich_tip(tr("pixel.sel.delete_tip"))
             .clicked()
         {
             pe.apply(false, pixel_edit::clear_selection);
         }
-        if ui.button(tr("pixel.sel.fill")).clicked() {
+        if ui.ibutton("pixel.sel.fill").clicked() {
             let (c, o) = (pe.opts.color, pe.opts.opacity);
             pe.apply(false, |pi| pixel_edit::fill_selection(pi, c, o));
         }
         if ui
-            .add_enabled(has, egui::Button::new(tr("pixel.sel.crop")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("pixel.sel.crop"))
             .clicked()
         {
             pe.apply_all(true, pixel_edit::crop_to_selection);
@@ -658,7 +836,7 @@ fn more_selection(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) 
     use pixel_edit::Tones;
     let mut quick = pe.target == MaskTarget::QuickMask;
     if ui
-        .toggle_value(&mut quick, tr("pixel.sel.quick_mask"))
+        .itoggle(&mut quick, "pixel.sel.quick_mask")
         .rich_tip(tr("pixel.sel.quick_mask_tip"))
         .changed()
     {
@@ -671,7 +849,7 @@ fn more_selection(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) 
             (Tones::Midtones, "pixel.sel.midtones"),
             (Tones::Highlights, "pixel.sel.highlights"),
         ] {
-            if ui.button(tr(key)).clicked() {
+            if ui.ibutton(key).clicked() {
                 let m = pixel_edit::tone_mask(&pe.pi.img, t);
                 pe.set_selection(Some(m));
             }
@@ -685,7 +863,7 @@ fn more_selection(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) 
             (2, "pixel.sel.blue"),
             (3, "pixel.sel.alpha"),
         ] {
-            if ui.button(tr(key)).clicked() {
+            if ui.ibutton(key).clicked() {
                 let m = pixel_edit::channel_mask(&pe.pi.img, ch);
                 pe.set_selection(Some(m));
             }
@@ -694,7 +872,7 @@ fn more_selection(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) 
     let has = pe.pi.sel.is_some();
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(has, egui::Button::new(tr("pixel.sel.border")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("pixel.sel.border"))
             .rich_tip(tr("pixel.sel.border_tip"))
             .clicked()
         {
@@ -708,7 +886,7 @@ fn more_selection(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) 
             }
         }
         if ui
-            .add_enabled(has, egui::Button::new(tr("pixel.sel.smooth")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("pixel.sel.smooth"))
             .rich_tip(tr("pixel.sel.smooth_tip"))
             .clicked()
         {
@@ -722,7 +900,7 @@ fn more_selection(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) 
             }
         }
         if ui
-            .add_enabled(has, egui::Button::new(tr("pixel.sel.save")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("pixel.sel.save"))
             .rich_tip(tr("pixel.sel.save_tip"))
             .clicked()
         {
@@ -760,14 +938,14 @@ fn more_selection(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) 
 pub(crate) fn retouch_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) {
     let has = pe.pi.sel.is_some();
     if ui
-        .add_enabled(has, egui::Button::new(tr("pixel.content_fill")))
+        .add_enabled(has, crate::ui::btn_icons::Ib::new("pixel.content_fill"))
         .rich_tip(tr("pixel.content_fill_tip"))
         .clicked()
     {
         pe.apply(false, pixel_edit::content_fill);
     }
     if ui
-        .button(tr("pixel.red_eye"))
+        .ibutton("pixel.red_eye")
         .rich_tip(tr("pixel.red_eye_tip"))
         .clicked()
     {
@@ -791,6 +969,14 @@ pub(crate) fn effects_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
         if let Some(spec) = crate::fx::spec(&adj.id) {
             let mut params = adj.params.clone();
             let mut changed = false;
+            if adj.id == "tone_curve" {
+                changed |= crate::ui::effect_dialog::tone_curve_compact(
+                    ui,
+                    "pixel_adjust_layer",
+                    &mut params,
+                    None,
+                );
+            }
             for p in spec.params {
                 changed |=
                     crate::ui::effect_dialog::param_stacked(ui, p, &mut params, None);
@@ -823,6 +1009,7 @@ pub(crate) fn effects_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
                 .clicked()
             {
                 pe.effect = Some(crate::fx::new_effect(spec.id));
+                pe.effect_applied = false;
                 pe.refresh_preview();
             }
         }
@@ -854,13 +1041,26 @@ pub(crate) fn effects_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
         });
     if let Some(id) = chosen {
         pe.effect = Some(crate::fx::new_effect(id));
+        pe.effect_applied = false;
         pe.refresh_preview();
     }
+    pe.flush_preview(ui.ctx());
     let Some(spec) = pe.effect.as_ref().and_then(|e| crate::fx::spec(&e.id)) else {
         return;
     };
     let mut changed = false;
+    let hist = (spec.id == "tone_curve").then(|| pe.seen_luma_histogram());
     if let Some(e) = pe.effect.as_mut() {
+        // The Tone Curve has no number settings: its curve is drawn and
+        // edited here, as in its dialog (#4451: only Preview and Apply).
+        if spec.id == "tone_curve" {
+            changed |= crate::ui::effect_dialog::tone_curve_compact(
+                ui,
+                "pixel_fx",
+                &mut e.params,
+                hist.as_ref(),
+            );
+        }
         for p in spec.params {
             changed |= crate::ui::effect_dialog::param_stacked(ui, p, &mut e.params, None);
         }
@@ -872,15 +1072,34 @@ pub(crate) fn effects_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
         {
             changed = true;
         }
-        if ui.button(tr("pixel.apply")).clicked() {
-            if let Some(e) = pe.effect.clone() {
-                pe.apply(true, |pi| pixel_edit::apply_effect(pi, &e));
-            }
+        if ui
+            .add_enabled(!pe.effect_applied, crate::ui::btn_icons::Ib::new("pixel.apply"))
+            .clicked()
+        {
+            apply_panel_effect(pe);
         }
     });
     if changed {
-        pe.refresh_preview();
+        pe.effect_applied = false;
+        pe.refresh_preview_soon(ui.ctx());
     }
+}
+
+/// Apply the Effects panel's effect once; its settings go back to the
+/// effect's own and Apply waits for a change, so clicking it again does
+/// not run the effect on its own result, turning or shrinking the
+/// picture a little more each time (#4376).
+pub(crate) fn apply_panel_effect(pe: &mut crate::pixel_edit_app::PixelEdit) {
+    let Some(e) = pe.effect.clone() else {
+        return;
+    };
+    if pe.effect_applied {
+        return;
+    }
+    pe.apply(true, |pi| pixel_edit::apply_effect(pi, &e));
+    pe.effect = Some(crate::fx::new_effect(&e.id));
+    pe.effect_applied = true;
+    pe.refresh_preview();
 }
 
 /// The histogram of what is seen inside the selection: lightness filled,
@@ -957,13 +1176,40 @@ pub(crate) fn distort_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
     });
     ui.horizontal_wrapped(|ui| {
         let busy = pe.warp.is_some();
-        ui.add_enabled(
-            !busy,
-            egui::Slider::new(&mut pe.warp_grid, 2..=8).text(tr("pixel.warp.grid")),
-        );
+        // Pins (Puppet Warp, #4804) or the grid.
+        ui.add_enabled(!busy, egui::Checkbox::new(&mut pe.warp_puppet, tr("pixel.warp.puppet")))
+            .rich_tip(crate::ui::tips::keyed("pixel.warp.puppet"));
+        if pe.warp_puppet {
+            ui.label(tr("pins.mode"));
+            let mut how = pe.warp_how;
+            crate::ui::keynav::ComboBox::from_id_salt("pixel_warp_how")
+                .selected_text(tr(how.key()))
+                .width(100.0)
+                .show_ui(ui, |ui| {
+                    for h in crate::pins::Stiffness::ALL {
+                        if ui.selectable_label(how == h, tr(h.key())).clicked() {
+                            how = h;
+                        }
+                    }
+                })
+                .response
+                .rich_tip(crate::ui::tips::keyed("pins.mode"));
+            if how != pe.warp_how {
+                pe.warp_how = how;
+                if let Some(w) = pe.warp.as_mut() {
+                    w.how = how;
+                }
+                pe.refresh_warp();
+            }
+        } else {
+            ui.add_enabled(
+                !busy,
+                egui::Slider::new(&mut pe.warp_grid, 2..=8).text(tr("pixel.warp.grid")),
+            );
+        }
         if !busy {
             if ui
-                .button(tr("pixel.warp.start"))
+                .ibutton("pixel.warp.start")
                 .rich_tip(tr("pixel.warp.start_tip"))
                 .clicked()
                 && !pe.pi.active_locked()
@@ -972,14 +1218,14 @@ pub(crate) fn distort_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
                 pe.tool = PixelTool::Warp;
             }
         } else {
-            if ui.button(tr("pixel.apply")).clicked() {
+            if ui.ibutton("pixel.apply").clicked() {
                 pe.apply_warp();
             }
-            if ui.button(tr("pixel.warp.reset")).clicked() {
+            if ui.ibutton("pixel.warp.reset").clicked() {
                 pe.start_warp();
                 pe.tool = PixelTool::Warp;
             }
-            if ui.button(tr("pixel.cancel")).clicked() {
+            if ui.ibutton("pixel.cancel").clicked() {
                 pe.cancel_warp();
             }
         }
@@ -988,13 +1234,13 @@ pub(crate) fn distort_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
 
 pub(crate) fn picture_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) {
     ui.horizontal_wrapped(|ui| {
-        if ui.button(tr("pixel.flip_h")).clicked() {
+        if ui.ibutton("pixel.flip_h").clicked() {
             pe.apply_all(true, |pi| {
                 pixel_edit::flip(pi, true);
                 Some([0, 0, pi.img.width(), pi.img.height()])
             });
         }
-        if ui.button(tr("pixel.flip_v")).clicked() {
+        if ui.ibutton("pixel.flip_v").clicked() {
             pe.apply_all(true, |pi| {
                 pixel_edit::flip(pi, false);
                 Some([0, 0, pi.img.width(), pi.img.height()])
@@ -1031,7 +1277,7 @@ pub(crate) fn picture_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
                 .color(Tokens::text_dim()),
         );
         if ui
-            .add_enabled((nw, nh) != (w, h), egui::Button::new(tr("pixel.apply")))
+            .add_enabled((nw, nh) != (w, h), crate::ui::btn_icons::Ib::new("pixel.apply"))
             .clicked()
         {
             pe.apply_all(true, |pi| crate::pixel_liquify::smart_resize(pi, nw, nh));
@@ -1082,7 +1328,7 @@ fn canvas_size_rows(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit
             });
     });
     if ui
-        .add_enabled((nw, nh) != (w, h), egui::Button::new(tr("pixel.apply")))
+        .add_enabled((nw, nh) != (w, h), crate::ui::btn_icons::Ib::new("pixel.apply"))
         .clicked()
     {
         let a = ((anchor % 3) as f32 / 2.0, (anchor / 3) as f32 / 2.0);

@@ -154,7 +154,7 @@ Com a ferramenta [[tool.shape]], o texto mostra um nó em cada caractere:
 arraste nós para mover caracteres, e arraste as setas nos cantos do texto para
 mudar o espaçamento entre caracteres, palavras e linhas. Os deslocamentos e o
 ângulo dos caracteres também podem ser digitados no painel [[docker.text]].
-[[menu.text > menu.text.straighten_text]] devolve os caracteres à linha, e
+[[menu.text > menu.text.baseline > menu.text.straighten_text]] devolve os caracteres à linha, e
 [[menu.text.align_to_baseline]] (<kbd>Alt+F12</kbd>) remove os deslocamentos
 verticais.
 
@@ -162,6 +162,13 @@ verticais.
 
 1. Selecione um texto e uma curva ou forma.
 2. Escolha [[menu.text > menu.text.fit_text_to_path]].
+
+Com a ferramenta [[tool.pick]], você também pode arrastar um único texto
+sobre um caminho com o botão direito do mouse. Quando o contorno for
+destacado, solte e escolha [[menu.text.fit_text_to_path]]. Em um caminho
+fechado, o ponto onde você solta define o centro do texto sobre o caminho.
+O texto acompanha as edições no contorno, inclusive depois de reabrir um
+desenho no formato nativo.
 
 Para curvar um texto sem desenhar caminho, selecione-o e clique no botão
 **Curvar texto** da barra de propriedades do texto (ao lado do alinhamento):
@@ -217,7 +224,7 @@ afastá-lo dele.
 - [[menu.text.make_web_compatible]] prepara o texto para páginas web.
 - [[menu.text > menu.text.convert]] alterna entre texto artístico e de
   parágrafo.
-- Converter texto em curvas ([[menu.object > menu.object.convert_to_curves]])
+- Converter texto em curvas ([[menu.object > menu.object.convert > menu.object.convert_to_curves]])
   mantém a aparência sem a fonte.
 - Arquivos de texto podem ser importados; veja
   [Importar arquivos](../file-formats/import.md).

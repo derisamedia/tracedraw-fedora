@@ -3,6 +3,7 @@
 //! spin arrows, icon buttons that stay pressed, the object origin selector,
 //! and the page, object, outline and zoom bars built from them.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::{App, Units};
 use crate::i18n::tr;
 use crate::theme::Tokens;
@@ -10,7 +11,7 @@ use crate::ui::tips::RichTip;
 use egui::{epaint, Color32, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 use tracedraw_core::{
     document::ShapeKind,
-    geometry::{Affine, Point, Size},
+    geometry::{Affine, Point, Rect as GeoRect, Size},
     Command, CornerKind, Corners,
 };
 
@@ -169,6 +170,12 @@ pub enum Pic {
     BreakLink,
     UpdateLink,
     QuickTrace,
+    TraceSilhouette,
+    TraceLineArt,
+    TraceLogo,
+    TracePhoto,
+    TraceTechnical,
+    TraceSketch,
     NewWindow,
     RefreshWindow,
     CloseWindow,
@@ -263,6 +270,12 @@ pub fn draw_pic(painter: &Painter, r: Rect, pic: Pic, color: Color32) {
         | Pic::BreakLink
         | Pic::UpdateLink
         | Pic::QuickTrace
+        | Pic::TraceSilhouette
+        | Pic::TraceLineArt
+        | Pic::TraceLogo
+        | Pic::TracePhoto
+        | Pic::TraceTechnical
+        | Pic::TraceSketch
         | Pic::NewWindow
         | Pic::RefreshWindow
         | Pic::CloseWindow
@@ -1312,8 +1325,60 @@ pub fn tool_button(
     resp.rich_tip(tip)
 }
 
+thread_local! {
+    /// The property bar's hint of this frame, while its buttons show
+    /// their pictures only, and the one the status bar shows (#4567).
+    static BAR_HINT: std::cell::RefCell<(Option<String>, Option<String>)> =
+        const { std::cell::RefCell::new((None, None)) };
+}
+
+/// A grey sentence at the end of a bar saying how to use the tool. In a
+/// property bar showing its pictures only it goes to the status bar,
+/// after the tool's hint, instead of taking room on the bar (#4567).
+pub fn bar_hint(ui: &mut Ui, text: impl Into<String>) {
+    let text = text.into();
+    if crate::ui::btn_icons::icons_only() {
+        BAR_HINT.with(|h| h.borrow_mut().0 = Some(text));
+        return;
+    }
+    ui.label(
+        egui::RichText::new(text)
+            .color(crate::theme::Tokens::text_dim())
+            .size(11.0),
+    );
+}
+
+/// Start gathering the property bar's hint for the status bar.
+pub fn begin_bar_hint() {
+    BAR_HINT.with(|h| h.borrow_mut().0 = None);
+}
+
+/// The property bar has been drawn: its hint goes to the status bar.
+pub fn end_bar_hint() {
+    BAR_HINT.with(|h| {
+        let mut h = h.borrow_mut();
+        h.1 = h.0.take();
+    });
+}
+
+/// The property bar's hint the status bar shows, if the bar gave one.
+pub fn status_bar_hint() -> Option<String> {
+    BAR_HINT.with(|h| h.borrow().1.clone())
+}
+
 /// A thin separator between groups.
 pub fn sep(ui: &mut Ui) {
+    // A wrapping bar may start its next row here instead (#4566).
+    if crate::ui::overflow::bar_split(ui) {
+        crate::ui::overflow::bar_split_done(ui);
+        return;
+    }
+    sep_line(ui);
+    crate::ui::overflow::bar_split_done(ui);
+}
+
+/// The line of [`sep`].
+fn sep_line(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, BAR_H), Sense::hover());
     let x = rect.center().x.round() + 0.5;
     ui.painter().vline(
@@ -1593,7 +1658,7 @@ fn page_size_list(app: &mut App, ui: &mut Ui, current: &str, size: Size) {
     ui.separator();
     let custom = crate::ui::dialogs::paper_name(size, &saved).is_none();
     if ui
-        .selectable_label(custom, tr("toolbar.custom_page"))
+        .iselectable(custom, "toolbar.custom_page")
         .clicked()
     {
         app.dialog = crate::ui::dialogs::Dialog::PageSize {
@@ -1602,7 +1667,7 @@ fn page_size_list(app: &mut App, ui: &mut Ui, current: &str, size: Size) {
             all_pages: app.settings.page_size_all,
         };
     }
-    if ui.button(tr("toolbar.edit_page_sizes")).clicked() {
+    if ui.ibutton("toolbar.edit_page_sizes").clicked() {
         app.dialog = crate::ui::dialogs::Dialog::Options;
         app.options_page = crate::ui::dialogs::OptionsPage::PageSize;
         ui.close();
@@ -1667,8 +1732,12 @@ pub fn page_bar(app: &mut App, ui: &mut Ui) {
         false,
     );
     let popup_id = autofit_popup_id();
+    // Just opened: the margin field takes the keys, its value selected,
+    // so a number typed replaces it and Enter fits the page (#4407).
+    let mut focus_margin = false;
     if fit.clicked() {
         egui::Popup::toggle_id(ui.ctx(), popup_id);
+        focus_margin = egui::Popup::is_id_open(ui.ctx(), popup_id);
     }
     let ctx = ui.ctx().clone();
     let mut fitted = false;
@@ -1683,9 +1752,23 @@ pub fn page_bar(app: &mut App, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.label(tr("toolbar.fit_margin"));
                 ui.add_space(8.0);
-                let margin = app.settings.fit_page_margin.max(0.0);
-                if let Some(m) = paper_distance(ui, app, margin, 88.0, Some(1.0)) {
-                    app.settings.fit_page_margin = m.max(0.0);
+                let unit = app.units.mm();
+                let mut v = app.settings.fit_page_margin.max(0.0) / unit;
+                let r = ui.add_sized(
+                    [88.0, ROW],
+                    crate::ui::field::NumField::new(&mut v)
+                        .length_decimals(app.settings.precision.min(6) as usize)
+                        .suffix(format!(" {}", app.units.short()))
+                        .unit_mm(unit)
+                        .step(1.0)
+                        .focus(focus_margin),
+                );
+                if r.changed() {
+                    app.settings.fit_page_margin = (v * unit).max(0.0);
+                }
+                // Enter in the field applies the margin and fits the page.
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    fitted = true;
                 }
                 ui.add_space(6.0);
                 ui.checkbox(
@@ -1693,11 +1776,17 @@ pub fn page_bar(app: &mut App, ui: &mut Ui) {
                     tr("toolbar.autofit_live_preview"),
                 );
             });
+            // Enter with nothing in the popup holding the keys fits too.
+            if ui.memory(|m| m.focused().is_none())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            {
+                fitted = true;
+            }
             ui.add_space(4.0);
             if ui
                 .add_sized(
                     Vec2::new(ui.available_width(), 24.0),
-                    egui::Button::new(tr("toolbar.autofit_page")),
+                    crate::ui::btn_icons::Ib::new("toolbar.autofit_page"),
                 )
                 .clicked()
             {
@@ -1815,6 +1904,7 @@ pub fn nudge_part(app: &mut App, ui: &mut Ui) {
                 app.nudge_mm = n;
             }
         }
+        nudge_presets_menu(app, ui);
     });
     let (sup, micro) = (app.settings.super_nudge_mm, app.settings.micro_nudge_mm);
     let (mut new_sup, mut new_micro) = (None, None);
@@ -1832,6 +1922,208 @@ pub fn nudge_part(app: &mut App, ui: &mut Ui) {
     if let Some(v) = new_micro.filter(|v| *v > 0.0) {
         app.settings.micro_nudge_mm = v;
     }
+}
+
+/// The list beside the Nudge field (#4797): the kept distances, one click
+/// each, and the commands that keep or drop the current one.
+fn nudge_presets_menu(app: &mut App, ui: &mut Ui) {
+    ui.menu_button("\u{23F7}", |ui| {
+        let units = app.units;
+        let mut pick = None;
+        for &mm in &app.settings.nudge_presets_mm {
+            let on = (mm - app.nudge_mm).abs() < 1e-9;
+            if ui
+                .selectable_label(on, format!("{} {}", fmt_number(units.world_from_mm(mm)), units.short()))
+                .clicked()
+            {
+                pick = Some(mm);
+                ui.close();
+            }
+        }
+        if let Some(mm) = pick {
+            app.nudge_mm = mm;
+        }
+        if !app.settings.nudge_presets_mm.is_empty() {
+            ui.separator();
+        }
+        let kept = app.nudge_preset_kept();
+        if ui
+            .add_enabled(!kept, crate::ui::btn_icons::Ib::new("toolbar.nudge_add"))
+            .rich_tip(crate::ui::tips::keyed("toolbar.nudge_add"))
+            .clicked()
+        {
+            app.keep_nudge_preset();
+            ui.close();
+        }
+        if ui
+            .add_enabled(kept, crate::ui::btn_icons::Ib::new("toolbar.nudge_remove"))
+            .rich_tip(crate::ui::tips::keyed("toolbar.nudge_remove"))
+            .clicked()
+        {
+            app.drop_nudge_preset();
+            ui.close();
+        }
+    })
+    .response
+    .rich_tip(crate::ui::tips::keyed("toolbar.nudge_presets"));
+}
+
+/// A number with only the decimals it needs, at most four.
+fn fmt_number(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" { "0".into() } else { s.to_string() }
+}
+
+impl App {
+    /// Whether the current nudge distance is in the kept list.
+    pub fn nudge_preset_kept(&self) -> bool {
+        self.settings.nudge_presets_mm.iter().any(|m| (m - self.nudge_mm).abs() < 1e-9)
+    }
+
+    /// Keep the current nudge distance in the list, smallest first.
+    pub fn keep_nudge_preset(&mut self) {
+        if self.nudge_mm > 0.0 && !self.nudge_preset_kept() {
+            let list = &mut self.settings.nudge_presets_mm;
+            list.push(self.nudge_mm);
+            list.sort_by(f64::total_cmp);
+            list.truncate(20);
+        }
+    }
+
+    /// Layout > Nudge Distance: its window, on the distance now.
+    pub fn open_nudge_distance(&mut self) {
+        let v = self.units.world_from_mm(self.nudge_mm);
+        self.dialog = crate::ui::dialogs::Dialog::NudgeDistance {
+            text: fmt_number(v),
+            focused: false,
+        };
+    }
+
+    /// Take the current nudge distance out of the list.
+    pub fn drop_nudge_preset(&mut self) {
+        let n = self.nudge_mm;
+        self.settings.nudge_presets_mm.retain(|m| (m - n).abs() >= 1e-9);
+    }
+}
+
+/// The Drop Shadow bar's feather direction, edges and merge mode.
+pub const MORE_SHADOW_FEATHER: &str = "shadow_feather";
+/// The Dimension tools' prefix and suffix fields.
+pub const MORE_DIM_TEXT: &str = "dimension_text";
+/// The Dimension tools' drawing scale list.
+pub const MORE_DIM_SCALE: &str = "dimension_scale";
+/// The Shape tool's bulge field and button.
+pub const MORE_NODE_BULGE: &str = "node_bulge";
+/// The Shape tool's stretch, rotate and align node buttons.
+pub const MORE_NODE_TRANSFORM: &str = "node_transform";
+/// The Shape tool's reflect and elastic buttons.
+pub const MORE_NODE_REFLECT: &str = "node_reflect";
+/// The Action Lines tool's length, width and spacing variations and taper.
+pub const MORE_ACTION_VARIATION: &str = "action_variation";
+/// The nudge distances of the object bar.
+pub const MORE_NUDGE: &str = "nudge";
+/// The seven shaping buttons, one drop-down otherwise.
+pub const MORE_SHAPING: &str = "shaping";
+/// Where the groups taken off the bar are kept in `settings.bar_items`.
+/// Every group is on the bar unless taken off with "···" (0.55.1: the
+/// groups of #4568 waited under "···" by default, which hid the shaping
+/// buttons and the nudge distances; a new key, so they all come back).
+const OFF_BAR: &str = "property_off_bar";
+
+/// Whether the group `id` is on the property bar rather than under its
+/// "..." button (#4568).
+pub fn on_bar(app: &App, id: &str) -> bool {
+    !app.settings
+        .bar_items
+        .get(OFF_BAR)
+        .is_some_and(|ids| ids.iter().any(|i| i == id))
+}
+
+/// Put the group `id` on the property bar, or under "...".
+pub fn set_on_bar(app: &mut App, id: &str, on: bool) {
+    let ids = app.settings.bar_items.entry(OFF_BAR.to_string()).or_default();
+    ids.retain(|i| i != id);
+    if !on {
+        ids.push(id.to_string());
+    }
+    if ids.is_empty() {
+        app.settings.bar_items.remove(OFF_BAR);
+    }
+}
+
+/// The More button ("···") at the end of the object bar (#4568): the controls
+/// kept off the bar (the nudge distances), and for each group a box that
+/// puts it on the bar.
+pub fn more_button(app: &mut App, ui: &mut Ui) {
+    more_menu(
+        app,
+        ui,
+        "object",
+        &[
+            (MORE_NUDGE, "toolbar.nudge_tip", true),
+            // Ticked, the seven commands are buttons of their own; the box
+            // said "Combine Shapes", which read as "put them together" and
+            // so seemed to work the wrong way round (#4810).
+            (MORE_SHAPING, "bars.shaping_separate", false),
+        ],
+        |app, ui, id| {
+            if id == MORE_NUDGE {
+                ui.horizontal(|ui| nudge_part(app, ui));
+            }
+        },
+    );
+}
+
+/// A tool bar's More button ("···", #4568): under it, the less used
+/// groups of controls that are not on the bar, each under its name and
+/// drawn by `body` (the groups whose `bool` is false only change how they
+/// look on the bar and have nothing to draw here), then Show on the Bar
+/// with a box for each group, and Reset, which puts them all back on it.
+/// `salt` keeps the popups of the bars apart.
+pub fn more_menu(
+    app: &mut App,
+    ui: &mut Ui,
+    salt: &str,
+    groups: &[(&str, &str, bool)],
+    mut body: impl FnMut(&mut App, &mut Ui, &str),
+) {
+    let r = ui
+        .add(egui::Button::new(egui::RichText::new("···").size(16.0)))
+        .rich_tip(crate::ui::tips::pair("bars.more_controls", "bars.more_controls_tip"));
+    #[cfg(test)]
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(("more_menu_button", salt)), r.rect));
+    egui::Popup::menu(&r)
+        .id(egui::Id::new(("bar_more_menu", salt)))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(220.0);
+            for &(id, key, has_body) in groups {
+                if has_body && !on_bar(app, id) {
+                    ui.label(egui::RichText::new(tr(key)).strong());
+                    body(app, ui, id);
+                    ui.separator();
+                }
+            }
+            ui.label(egui::RichText::new(tr("bars.show_on_bar")).strong());
+            for &(id, key, _) in groups {
+                let mut on = on_bar(app, id);
+                if ui.checkbox(&mut on, tr(key)).changed() {
+                    set_on_bar(app, id, on);
+                }
+            }
+            let any = groups.iter().any(|(id, _, _)| !on_bar(app, id));
+            if ui
+                .add_enabled(any, crate::ui::btn_icons::Ib::new("bars.more_reset"))
+                .rich_tip(tr("bars.more_reset_tip"))
+                .clicked()
+            {
+                for (id, _, _) in groups {
+                    set_on_bar(app, id, true);
+                }
+            }
+        });
 }
 
 /// Resize the current page, or every page when "all pages" is on, as one
@@ -1910,14 +2202,57 @@ fn origin_selector(ui: &mut Ui, app: &mut App) {
     }
 }
 
+/// The move, scale, turn or slant the Pick tool is dragging now, which
+/// the document takes only on release: the bar shows it live (#4468).
+fn live_drag(app: &App) -> Option<Affine> {
+    if !app.transforming() {
+        return None;
+    }
+    match &app.drag {
+        crate::app::Drag::Move { total, .. } => Some(Affine::translate(*total)),
+        crate::app::Drag::MoveGuide { .. } => None,
+        d => app.preview_transform_of(d),
+    }
+}
+
+/// The selection's box `b` with `t` applied. A move or a scale along
+/// the page's axes takes the box's corners exactly; a turn or a slant
+/// takes each object's outline through it (the box widens as the
+/// outlines do), or the corners for a large selection.
+fn live_bounds(app: &App, b: GeoRect, t: Affine) -> GeoRect {
+    use tracedraw_core::geometry::Shape as _;
+    let [a, bb, c, d, _, _] = t.as_coeffs();
+    let axis_aligned = bb.abs() < 1e-12 && c.abs() < 1e-12 && a > 0.0 && d > 0.0;
+    let shapes = app.selected_rc();
+    if !axis_aligned && shapes.len() <= 64 {
+        let doc = app.doc();
+        let mut out: Option<GeoRect> = None;
+        for s in shapes.iter() {
+            let parent = doc.parent_transform(s.id).unwrap_or(Affine::IDENTITY);
+            let r = (t * parent * s.transform * s.local_path()).bounding_box();
+            if r.width().is_finite() && r.height().is_finite() {
+                out = Some(out.map_or(r, |o| o.union(r)));
+            }
+        }
+        if let Some(r) = out {
+            return r;
+        }
+    }
+    let p = |x: f64, y: f64| t * Point::new(x, y);
+    GeoRect::from_points(p(b.x0, b.y0), p(b.x1, b.y1))
+        .union_pt(p(b.x1, b.y0))
+        .union_pt(p(b.x0, b.y1))
+}
+
 /// The rotation of the single selected object (degrees), from its
-/// transform.
+/// transform (and the turn being dragged, #4468).
 fn selection_angle(app: &App) -> f64 {
     let shapes = app.selected_rc();
     if shapes.len() != 1 {
         return 0.0;
     }
-    let c = shapes[0].transform.as_coeffs();
+    let t = live_drag(app).unwrap_or(Affine::IDENTITY) * shapes[0].transform;
+    let c = t.as_coeffs();
     let a = c[1].atan2(c[0]).to_degrees();
     if a.abs() < 1e-9 {
         0.0
@@ -1933,7 +2268,11 @@ fn selection_angle(app: &App) -> f64 {
 /// turned about the box's centre even with the centre of rotation moved).
 fn rotation_field(app: &mut App, ui: &mut Ui, refp: Point) -> egui::Response {
     let refp = app.moved_rotation_center().unwrap_or(refp);
-    let angle = selection_angle(app);
+    let angle = if drawn_box(app).is_some() {
+        0.0
+    } else {
+        selection_angle(app)
+    };
     let mut a = angle;
     let r = ui.add_sized(
         [64.0, ROW + 4.0],
@@ -2012,10 +2351,63 @@ fn percentage_scale_transform(app: &App, sx: f64, sy: f64, reference: Point) -> 
     .then_some(transform)
 }
 
+/// The box of the shape being drawn with a shape tool, which the bar
+/// shows while the pointer drags it out (#4424).
+pub(crate) fn drawn_box(app: &App) -> Option<GeoRect> {
+    use tracedraw_core::geometry::Shape as _;
+    let crate::app::Drag::Box {
+        start,
+        current,
+        from_center,
+    } = app.drag
+    else {
+        return None;
+    };
+    // The bars ask up to four times a frame for the same drag: the box is
+    // worked out once for it (#4771).
+    type Key = (u64, u64, u64, u64, bool, crate::tools::Tool, u64, u64);
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(Key, Option<GeoRect>)>> = const { std::cell::Cell::new(None) };
+    }
+    let key: Key = (
+        start.x.to_bits(),
+        start.y.to_bits(),
+        current.x.to_bits(),
+        current.y.to_bits(),
+        from_center,
+        app.tool,
+        app.engine.revision(),
+        app.engine.instance(),
+    );
+    if let Some((k, b)) = LAST.with(|c| c.get()) {
+        if k == key {
+            return b;
+        }
+    }
+    let b = app
+        .creation_preview(start, current, from_center)
+        .map(|p| p.bounding_box())
+        .filter(|b| b.width().is_finite() && b.height().is_finite());
+    LAST.with(|c| c.set(Some((key, b))));
+    b
+}
+
+/// The box the property bar shows: the selection's, where the drag has
+/// it while it is dragged (#4468: the values stayed as they were until
+/// the release).
+pub(crate) fn shown_selection_bounds(app: &App) -> Option<GeoRect> {
+    if let Some(b) = drawn_box(app) {
+        return Some(b);
+    }
+    let b = app.selection_bounds()?;
+    Some(live_drag(app).map_or(b, |t| live_bounds(app, b, t)))
+}
+
 pub fn object_bar(app: &mut App, ui: &mut Ui) {
-    let Some(b) = app.selection_bounds() else {
+    let Some(b) = shown_selection_bounds(app) else {
         return;
     };
+    let live = live_drag(app);
     origin_selector(ui, app);
     let o = app.ruler_origin();
     let refp = origin_point(b, app.object_origin);
@@ -2056,7 +2448,12 @@ pub fn object_bar(app: &mut App, ui: &mut Ui) {
     // Scale factors: one object shows how far it is scaled from the size
     // it was drawn or imported at (#2693); several show 100%. A value
     // typed scales the selection from what it shows.
-    let shown = app.scale_shown();
+    let drawing = drawn_box(app).is_some();
+    let shown = if drawing {
+        (100.0, 100.0)
+    } else {
+        app.scale_shown_with(live)
+    };
     let mut scale: Option<Affine> = None;
     stacked(ui, |ui| {
         for horizontal in [true, false] {
@@ -2314,6 +2711,29 @@ fn set_no_outline(app: &mut App) {
     }
 }
 
+/// The width and height the outline width list needs for its rows.
+fn outline_list_size(app: &App, ui: &Ui) -> (f32, f32) {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let measure = |t: String| {
+        ui.painter()
+            .layout_no_wrap(t, font.clone(), crate::theme::Tokens::text())
+            .size()
+            .x
+    };
+    let presets = outline_width_presets(app.outline_units());
+    let widest = presets
+        .iter()
+        .map(|w| measure(outline_text(app, Some(*w))))
+        .chain([measure(tr("toolbar.none")), measure(tr("toolbar.hairline"))])
+        .fold(0.0_f32, f32::max);
+    let pad = ui.spacing().button_padding.x * 2.0;
+    // Room for a row's picture too.
+    let w = widest + pad + ui.spacing().interact_size.y + ui.spacing().item_spacing.x + 4.0;
+    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    let h = (presets.len() + 2) as f32 * row + ui.spacing().window_margin.sum().y;
+    (w, h)
+}
+
 /// The rows of the outline width list: None, Hairline and the usual
 /// widths; returns the one clicked. A width and its unit stay on one row
 /// and the list grows wider than the box when they need it ("0.75 pt"
@@ -2327,12 +2747,12 @@ fn outline_width_rows(
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     let mut picked = None;
     if ui
-        .selectable_label(!mixed && width.is_none(), tr("toolbar.none"))
+        .iselectable(!mixed && width.is_none(), "toolbar.none")
         .clicked()
     {
         picked = Some(None);
     }
-    if ui.selectable_label(false, tr("toolbar.hairline")).clicked() {
+    if ui.iselectable(false, "toolbar.hairline").clicked() {
         picked = Some(Some(tracedraw_core::Stroke::HAIRLINE));
     }
     for w in outline_width_presets(app.outline_units()) {
@@ -2483,18 +2903,31 @@ fn outline_width_box(
     } else {
         ui.data_mut(|d| d.remove::<f32>(acc_id));
     }
+    // The list is as wide as its widest row and as tall as its rows from
+    // the start: sized from what it showed the frame before, it grew and
+    // shrank while the pointer moved over it, and the rows jumped; and it
+    // scrolls only when the window is too short for it (#4434).
+    let (list_w, list_h) = outline_list_size(app, ui);
+    let room = (ctx.content_rect().bottom() - anchor.bottom() - 12.0).max(120.0);
     egui::Popup::new(popup_id, ctx.clone(), anchor, ui.layer_id())
         .open_memory(None)
-        .width(anchor.width())
+        .width(anchor.width().max(list_w))
         .show(|ui| {
-            egui::ScrollArea::vertical()
-                .max_height(400.0)
-                .show(ui, |ui| {
-                    if let Some(p) = outline_width_rows(app, ui, width, mixed) {
-                        picked = Some(p);
-                    }
-                    crate::ui::keynav::scroll_into_view(ui);
-                });
+            ui.set_min_width(anchor.width().max(list_w));
+            if list_h <= room {
+                if let Some(p) = outline_width_rows(app, ui, width, mixed) {
+                    picked = Some(p);
+                }
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(room)
+                    .show(ui, |ui| {
+                        if let Some(p) = outline_width_rows(app, ui, width, mixed) {
+                            picked = Some(p);
+                        }
+                        crate::ui::keynav::scroll_into_view(ui);
+                    });
+            }
         });
     if picked.is_some() {
         egui::Popup::close_id(&ctx, popup_id);
@@ -2555,10 +2988,7 @@ pub fn outline_part(app: &mut App, ui: &mut Ui) {
                 .chain(custom.iter().map(|d| d.as_slice()))
                 .collect();
             for d in all {
-                if ui
-                    .selectable_label(dash_shown && dash.as_slice() == d, dash_label(d))
-                    .clicked()
-                {
+                if dash_item(ui, dash_shown && dash.as_slice() == d, d) {
                     if defaults {
                         let mut st = stroke.clone().unwrap_or_default();
                         st.set_dash(d);
@@ -2588,7 +3018,7 @@ pub fn outline_part(app: &mut App, ui: &mut Ui) {
                 }
             }
             ui.separator();
-            if ui.button(tr("docker.edit_line_style")).clicked() {
+            if ui.ibutton("docker.edit_line_style").clicked() {
                 crate::ui::line_style::request(ui);
             }
         })
@@ -2683,7 +3113,28 @@ pub(crate) const DASHES: &[&[f64]] = &[
     &[6.0, 2.0, 1.0, 2.0, 1.0, 2.0],
     // Round dots (#3404): dashes of no length with round caps.
     &tracedraw_core::Stroke::ROUND_DOTS,
+    // The fuller set (#3881): dotted, dashed, long dash, dash dot, dash
+    // dot dot and dash triple dot in fine to coarse steps.
+    &[1.0, 1.0],
+    &[1.0, 4.0],
+    &[2.0, 2.0],
+    &[3.0, 3.0],
+    &[6.0, 3.0],
+    &[12.0, 4.0],
+    &[16.0, 4.0, 4.0, 4.0],
+    &[10.0, 3.0, 1.0, 3.0],
+    &[12.0, 3.0, 1.0, 3.0, 1.0, 3.0],
+    &[12.0, 3.0, 1.0, 2.0, 1.0, 2.0, 1.0, 3.0],
+    &[8.0, 2.0, 2.0, 2.0, 2.0, 2.0],
 ];
+
+/// A list item showing the dash pattern `d` drawn (#3881: the characters
+/// could not tell fine dots from coarse ones); true when clicked.
+pub(crate) fn dash_item(ui: &mut Ui, selected: bool, d: &[f64]) -> bool {
+    let r = ui.add_sized([84.0, 16.0], egui::Button::selectable(selected, ""));
+    crate::ui::line_style::paint_dash(ui.painter(), r.rect.shrink2(egui::vec2(6.0, 0.0)), d);
+    r.clicked()
+}
 
 pub(crate) fn dash_label(d: &[f64]) -> String {
     if d.is_empty() {
@@ -2831,6 +3282,36 @@ pub fn ellipse_part(app: &mut App, ui: &mut Ui) {
     if ring_on && r.changed() {
         arc.inner = (inner / 100.0).clamp(0.0, 0.99);
         new = Some(arc);
+    }
+    // Divide into Slices (#4209): the selected ellipses or pies into
+    // that many equal wedges.
+    if !selected.is_empty() {
+        let id = egui::Id::new("divide_slices_count");
+        let mut n: u32 = ui.data_mut(|d| d.get_temp(id)).unwrap_or(4);
+        let r = ui
+            .add(
+                crate::ui::field::NumField::new(&mut n)
+                    .range(2..=crate::slices::MAX_PARTS)
+                    .width(44.0),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "toolbar.slices",
+                "toolbar.slices_desc",
+            ));
+        if r.changed() {
+            ui.data_mut(|d| d.insert_temp(id, n));
+        }
+        if ui
+            .add_enabled(app.can_divide_slices(), crate::ui::btn_icons::Ib::new("toolbar.slices"))
+            .rich_tip(crate::ui::tips::pair(
+                "toolbar.slices",
+                "toolbar.slices_desc",
+            ))
+            .clicked()
+        {
+            app.divide_into_slices(n.clamp(2, crate::slices::MAX_PARTS));
+            return;
+        }
     }
     if new != current {
         app.ellipse_arc = new;
@@ -3002,7 +3483,11 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
     }
     if n != n0 || (sharp - s0).abs() > 1e-9 {
         app.polygon_points = n;
-        app.star_sharpness = sharp;
+        // A plain polygon's 0 is not a star sharpness: keeping it made
+        // the Star tool draw polygons afterwards (#4857).
+        if tracedraw_core::geometry::is_star_sharpness(sharp) {
+            app.star_sharpness = sharp;
+        }
         let cmds: Vec<Command> = selected
             .iter()
             .filter(|s| s.4.is_none())
@@ -3029,6 +3514,22 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
                 app.status = e.to_string();
             }
         }
+    }
+    // Divide into Triangles (#4210): the selected polygons or stars into
+    // one triangle per side, to the centre.
+    if !selected.is_empty()
+        && ui
+            .add_enabled(
+                app.can_divide_triangles(),
+                crate::ui::btn_icons::Ib::new("toolbar.triangles"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "toolbar.triangles",
+                "toolbar.triangles_desc",
+            ))
+            .clicked()
+    {
+        app.divide_into_triangles();
     }
 }
 
@@ -3213,7 +3714,19 @@ pub fn edit_corners(app: &mut App, edit: CornerEdit) {
         .iter()
         .filter_map(|s| {
             let t = app.seen_transform(s);
-            let seen = edit.apply(s.page_corners()?.as_seen(t), together);
+            let mut seen = edit.apply(s.page_corners()?.as_seen(t), together);
+            // A corner style picked on square corners would change nothing
+            // to see (#4605): the corners get a size too, a tenth of the
+            // shorter side as it measures on the page.
+            if matches!(edit, CornerEdit::Kind(_)) && seen.radii.iter().all(|r| *r <= 0.0) {
+                if let Some((rect, _)) = s.kind.rect_corners() {
+                    let (sx, sy) = tracedraw_core::document::axis_scale(s.transform);
+                    let side = (rect.width().abs() * sx).min(rect.height().abs() * sy);
+                    if side.is_finite() && side > 0.0 {
+                        seen.radii = [side * 0.1; 4];
+                    }
+                }
+            }
             let kind = s.with_page_corners(Corners::from_seen(seen, t))?;
             (kind != s.kind).then_some(Command::SetShapeKind { shape: s.id, kind })
         })
@@ -3529,7 +4042,7 @@ pub fn arrange_part(app: &mut App, ui: &mut Ui) -> bool {
         app.break_apart();
     }
     sep(ui);
-    for (pic, key, hint, op, need_many) in [
+    let shaping = [
         (
             Pic::Weld,
             "menu.object.weld",
@@ -3579,16 +4092,38 @@ pub fn arrange_part(app: &mut App, ui: &mut Ui) -> bool {
             Shaping::Boundary,
             false,
         ),
-    ] {
-        let on = if need_many {
+    ];
+    let ready = |app: &App, op: Shaping, need_many: bool| {
+        if need_many {
             app.shaping_ready(op)
         } else {
-            !shapes.is_empty()
-        };
-        let tip = format!("{}\n{}", tr(key), tr(hint));
-        if pic_button(ui, pic, &tip, on, false).clicked() {
-            app.shaping(op);
+            !app.selected_rc().is_empty()
         }
+    };
+    if on_bar(app, MORE_SHAPING) {
+        for (pic, key, hint, op, need_many) in shaping {
+            let on = ready(app, op, need_many);
+            let tip = format!("{}\n{}", tr(key), tr(hint));
+            if pic_button(ui, pic, &tip, on, false).clicked() {
+                app.shaping(op);
+            }
+        }
+    } else {
+        // The seven shaping commands in one drop-down (#4568).
+        let r = pic_button(ui, Pic::Weld, &tr("menu.object.shaping"), true, false);
+        egui::Popup::menu(&r).show(|ui| {
+            for (_, key, hint, op, need_many) in shaping {
+                let on = ready(app, op, need_many);
+                if ui
+                    .add_enabled(on, egui::Button::new(tr(key)))
+                    .on_hover_text(tr(hint))
+                    .clicked()
+                {
+                    app.shaping(op);
+                    ui.close();
+                }
+            }
+        });
     }
     sep(ui);
     if pic_button(
@@ -3649,7 +4184,7 @@ fn wrap_style_list(app: &mut App, ui: &mut Ui) {
             // the offset, greyed out while nothing wraps (typing one
             // would turn wrapping back on).
             ui.label(egui::RichText::new(tr("context.wrap_style")).strong());
-            if ui.selectable_label(!on, tr("context.wrap_none")).clicked() && on {
+            if ui.iselectable(!on, "context.wrap_none").clicked() && on {
                 let shapes = app.selection.clone();
                 app.run(tracedraw_core::Command::SetWrapText {
                     shapes,
@@ -3751,6 +4286,105 @@ pub fn order_part(app: &mut App, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The object bar shows the nudge distances and the seven shaping
+    /// buttons (0.55.1); "..." can take them off (#4568), which makes the
+    /// bar shorter, and putting them back makes it longer again.
+    #[test]
+    fn less_used_controls_wait_under_more() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        for x in [10.0, 80.0] {
+            app.new_shape(tracedraw_core::document::ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(x, 10.0, x + 40.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            });
+        }
+        app.select_all();
+        let natural = |app: &mut App| -> f32 {
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+                out.textures_delta.clear();
+            }
+            let salt = crate::ui::bars::Bar::Property.salt();
+            ctx.data(|d| d.get_temp::<f32>(egui::Id::new(("bar_natural", salt))))
+                .expect("the property bar's length")
+        };
+        assert!(on_bar(&app, MORE_NUDGE) && on_bar(&app, MORE_SHAPING));
+        let long = natural(&mut app);
+        set_on_bar(&mut app, MORE_NUDGE, false);
+        set_on_bar(&mut app, MORE_SHAPING, false);
+        let short = natural(&mut app);
+        assert!(long > short + 250.0, "{short} then {long}");
+        set_on_bar(&mut app, MORE_NUDGE, true);
+        set_on_bar(&mut app, MORE_SHAPING, true);
+        assert!(!app.settings.bar_items.contains_key(OFF_BAR));
+        assert_eq!(natural(&mut app), long);
+    }
+
+    /// The Drop Shadow, Shape, Action Lines and Dimension bars end with a
+    /// "···" button too (#4568); a group put on the bar makes it longer,
+    /// and Reset takes it off again.
+    #[test]
+    fn every_tool_bar_with_less_used_controls_has_more() {
+        use crate::tools::Tool;
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.new_shape(tracedraw_core::document::ShapeKind::Rect {
+            rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 50.0, 40.0),
+            radius: 0.0,
+            corners: None,
+        });
+        app.select_all();
+        // A curve: the Shape tool's node bar (a rectangle has its own).
+        app.convert_to_curves();
+        let draw = |app: &mut App| -> f32 {
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(2400.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+                out.textures_delta.clear();
+            }
+            let salt = crate::ui::bars::Bar::Property.salt();
+            ctx.data(|d| d.get_temp::<f32>(egui::Id::new(("bar_natural", salt))))
+                .expect("the property bar's length")
+        };
+        for (tool, salt, group) in [
+            (Tool::DropShadow, "shadow", MORE_SHADOW_FEATHER),
+            (Tool::Shape, "shape_tool", MORE_NODE_BULGE),
+            (Tool::ActionLines, "action_lines", MORE_ACTION_VARIATION),
+            (Tool::ParallelDimension, "dimension", MORE_DIM_TEXT),
+        ] {
+            app.set_tool(tool);
+            let id = egui::Id::new(("more_menu_button", salt));
+            ctx.data_mut(|d| d.remove::<egui::Rect>(id));
+            let long = draw(&mut app);
+            assert!(
+                ctx.data(|d| d.get_temp::<egui::Rect>(id)).is_some(),
+                "{tool:?} has ···"
+            );
+            set_on_bar(&mut app, group, false);
+            let short = draw(&mut app);
+            assert!(long > short + 20.0, "{tool:?}: {short} then {long}");
+            set_on_bar(&mut app, group, true);
+            assert_eq!(draw(&mut app), long, "{tool:?}");
+        }
+    }
     use tracedraw_core::geometry::Rect as R;
 
     /// A horizontal line has no height and a vertical one no width: the
@@ -5068,6 +5702,26 @@ mod tests {
         app.create_box_shape(Point::new(10.0, 10.0), Point::new(50.0, 30.0));
         let s = app.selected_rc()[0].clone();
         assert!(matches!(s.kind, ShapeKind::Polygon { complex: None, .. }));
+    }
+
+    #[test]
+    fn a_corner_style_on_square_corners_gives_them_a_size() {
+        let mut app = App::headless();
+        app.rect_corners = Corners::uniform(0.0, CornerKind::Round);
+        app.tool = crate::tools::Tool::Rectangle;
+        app.create_box_shape(Point::new(10.0, 10.0), Point::new(50.0, 30.0));
+        edit_corners(&mut app, CornerEdit::Kind(CornerKind::Chamfer));
+        let s = app.selected_rc()[0].clone();
+        let (_, c) = s.kind.rect_corners().unwrap();
+        assert_eq!(c.kind, CornerKind::Chamfer);
+        assert!(c.radii.iter().all(|r| (r - 2.0).abs() < 1e-9), "{c:?}");
+        // Corners that already have a size keep it.
+        edit_corners(&mut app, CornerEdit::Size(0, 3.0));
+        edit_corners(&mut app, CornerEdit::Kind(CornerKind::Scallop));
+        let s = app.selected_rc()[0].clone();
+        let (_, c) = s.kind.rect_corners().unwrap();
+        assert_eq!(c.kind, CornerKind::Scallop);
+        assert!(c.radii.iter().all(|r| (r - 3.0).abs() < 1e-9), "{c:?}");
     }
 
     #[test]

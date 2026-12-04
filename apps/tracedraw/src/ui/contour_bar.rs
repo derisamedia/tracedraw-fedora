@@ -4,6 +4,7 @@
 //! colours; the object and colour accelerations. They show the selected
 //! contour and edit the selected contours live.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::contour_tool::{blend_key, join_key, ContourDirection};
 use crate::i18n::tr;
@@ -37,6 +38,23 @@ fn accel(ui: &mut Ui, key: &str, v: &mut f64) -> bool {
 
 /// The controls, a group to a row.
 pub fn contour_controls(app: &mut App, ui: &mut Ui) {
+    contour_controls_in(app, ui, false);
+}
+
+/// A row of the controls: in the docker (`wrap`) it breaks onto further
+/// lines when the panel is narrowed, as the Properties docker's rows do,
+/// instead of running past the panel's edge (#4148); in the bar it stays
+/// one line.
+fn group_row<R>(ui: &mut Ui, wrap: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if wrap {
+        ui.horizontal_wrapped(add).inner
+    } else {
+        ui.horizontal(add).inner
+    }
+}
+
+/// [`contour_controls`], its rows wrapped when `wrap` (the docker).
+pub fn contour_controls_in(app: &mut App, ui: &mut Ui, wrap: bool) {
     app.sync_contour_settings();
     // A box of these controls typed into and left with Enter: the focus
     // it held before them is gone after them.
@@ -44,10 +62,10 @@ pub fn contour_controls(app: &mut App, ui: &mut Ui) {
     let palette = app.palette.clone();
     let mut s = app.contour;
     let mut changed = false;
-    ui.horizontal(|ui| {
+    group_row(ui, wrap, |ui| {
         for d in ContourDirection::ALL {
             if ui
-                .selectable_label(s.direction == d, tr(d.key()))
+                .iselectable(s.direction == d, d.key())
                 .rich_tip(crate::ui::tips::keyed(d.key()))
                 .clicked()
                 && s.direction != d
@@ -57,7 +75,7 @@ pub fn contour_controls(app: &mut App, ui: &mut Ui) {
             }
         }
     });
-    ui.horizontal(|ui| {
+    group_row(ui, wrap, |ui| {
         crate::ui::toolbar::dim_labelled_as(ui, "docker.steps", "contour.steps_desc", |ui| {
             // A slider (with its number box), stepped on a logarithmic
             // scale so the first steps are easy to pick (#1265).
@@ -71,6 +89,12 @@ pub fn contour_controls(app: &mut App, ui: &mut Ui) {
                     .changed();
             });
         });
+        // In the panel each control goes on a line of its own: wrapped
+        // side by side they broke anywhere in a narrow panel and left the
+        // height of a wide one unused (#4489).
+        if wrap {
+            ui.end_row();
+        }
         let mut o = app.units.world_from_mm(s.offset);
         if crate::ui::toolbar::dim_labelled_as(ui, "docker.offset", "contour.offset_desc", |ui| {
             ui.add(
@@ -86,6 +110,9 @@ pub fn contour_controls(app: &mut App, ui: &mut Ui) {
         {
             s.offset = app.units.world_to_mm(o);
             changed = true;
+        }
+        if wrap {
+            ui.end_row();
         }
         crate::ui::keynav::ComboBox::from_id_salt("contour_corners")
             .selected_text(tr(join_key(s.corners)))
@@ -105,7 +132,7 @@ pub fn contour_controls(app: &mut App, ui: &mut Ui) {
             .response
             .rich_tip(tr("contour.corners"));
     });
-    ui.horizontal(|ui| {
+    group_row(ui, wrap, |ui| {
         crate::ui::keynav::ComboBox::from_id_salt("contour_blend")
             .selected_text(tr(blend_key(s.color_blend)))
             .width(110.0)
@@ -123,6 +150,9 @@ pub fn contour_controls(app: &mut App, ui: &mut Ui) {
             })
             .response
             .rich_tip(tr("docker.color_blend"));
+        if wrap {
+            ui.end_row();
+        }
         changed |= color_pick(
             ui,
             &palette,
@@ -154,8 +184,11 @@ pub fn contour_controls(app: &mut App, ui: &mut Ui) {
             true,
         );
     });
-    ui.horizontal(|ui| {
+    group_row(ui, wrap, |ui| {
         changed |= accel(ui, "docker.object_acceleration", &mut s.accel_objects);
+        if wrap {
+            ui.end_row();
+        }
         changed |= accel(ui, "docker.color_acceleration", &mut s.accel_colors);
     });
     if changed {
@@ -181,13 +214,14 @@ fn apply_on_enter(app: &mut App) {
 
 /// Selected objects that can take a contour and have none: a group too,
 /// drawn round its objects (#3245); Apply was not offered for one, so a
-/// selected group seemed unable to take a contour (#3667).
+/// selected group seemed unable to take a contour (#3667). A picture too,
+/// round its opaque pixels, as a drag with the tool gives it: Apply was
+/// left off the bar and the panel for pictures (#5098).
 fn has_bare(app: &App) -> bool {
     app.selected_shapes().iter().any(|s| {
         !s.effects
             .iter()
             .any(|e| matches!(e, tracedraw_core::live::Effect::Contour { .. }))
-            && !matches!(s.kind, tracedraw_core::ShapeKind::Bitmap { .. })
     })
 }
 
@@ -201,26 +235,31 @@ fn start_copy_contour(app: &mut App) {
 /// Apply (for selected objects with no contour), Clear Contour, Break
 /// Apart and Copy Contour From.
 pub fn contour_actions(app: &mut App, ui: &mut Ui) {
+    contour_actions_in(app, ui, false);
+}
+
+/// [`contour_actions`], the buttons wrapped when `wrap` (the docker).
+pub fn contour_actions_in(app: &mut App, ui: &mut Ui, wrap: bool) {
     let has = app.selected_contour().is_some();
     let bare = has_bare(app);
-    ui.horizontal(|ui| {
+    group_row(ui, wrap, |ui| {
         if bare
             && ui
-                .button(tr("docker.apply"))
+                .ibutton("docker.apply")
                 .rich_tip(crate::ui::tips::pair("docker.apply", "contour.apply_desc"))
                 .clicked()
         {
             app.add_contour();
         }
         if ui
-            .add_enabled(has, egui::Button::new(tr("contour.clear")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("contour.clear"))
             .rich_tip(crate::ui::tips::keyed("contour.clear"))
             .clicked()
         {
             app.clear_contour();
         }
         if ui
-            .add_enabled(has, egui::Button::new(tr("docker.break_apart")))
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("docker.break_apart"))
             .rich_tip(crate::ui::tips::pair(
                 "docker.break_apart",
                 "toolbar.effect_break_apart_desc",
@@ -232,7 +271,7 @@ pub fn contour_actions(app: &mut App, ui: &mut Ui) {
         if ui
             .add_enabled(
                 !app.selection.is_empty(),
-                egui::Button::new(tr("contour.copy_from")),
+                crate::ui::btn_icons::Ib::new("contour.copy_from"),
             )
             .rich_tip(crate::ui::tips::pair(
                 "contour.copy_from",
@@ -252,7 +291,7 @@ pub fn contour_bar(app: &mut App, ui: &mut Ui) {
     contour_actions(app, ui);
     if app.selection.is_empty() {
         sep(ui);
-        dim(ui, tr("toolbar.contour_hint"));
+        crate::ui::propbar::bar_hint(ui, tr("toolbar.contour_hint"));
     }
 }
 
@@ -303,6 +342,62 @@ mod tests {
         app.contour.direction = ContourDirection::Outside;
         frame(&mut app, true);
         assert_eq!(app.contour.direction, ContourDirection::Inside);
+    }
+
+    /// #4836: an object with a contour selected with the Pick tool shows
+    /// the contour's controls on the property bar, read from its contour.
+    #[test]
+    fn the_pick_bar_shows_a_selected_objects_contour() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("square");
+        app.select(vec![id]);
+        app.contour.steps = 4;
+        app.add_contour();
+        app.tool = crate::tools::Tool::Pick;
+        app.contour.steps = 1;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            crate::ui::toolbar::property_bar(&mut app, ui);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.contour.steps, 4, "the bar reads the object's contour");
+    }
+
+    /// #5098: a selected picture is offered Apply, and Apply gives it
+    /// its contour.
+    #[test]
+    fn a_picture_is_offered_apply() {
+        let mut app = App::headless();
+        app.tool = crate::tools::Tool::Contour;
+        let img = image::RgbaImage::from_fn(20, 20, |_, _| image::Rgba([200, 40, 40, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png");
+        let id = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                width_px: 20,
+                height_px: 20,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("picture");
+        app.select(vec![id]);
+        assert!(has_bare(&app), "Apply is offered for a picture");
+        apply_on_enter(&mut app);
+        let s = app.doc().find_shape(id).expect("picture");
+        assert!(s
+            .effects
+            .iter()
+            .any(|e| matches!(e, tracedraw_core::live::Effect::Contour { .. })));
+        assert!(!has_bare(&app));
     }
 
     /// A selected group is offered Apply, and Copy Contour From gives

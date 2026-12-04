@@ -219,9 +219,9 @@ fn resized_table(s: &Shape, t: Affine) -> Option<ShapeKind> {
 /// The kind of `s` (a text fitted to a path) with its letters scaled by
 /// the scale `t` instead of the text and its path (#2962): the path stays
 /// where it is, so the text stays on the curve it was fitted to, bigger or
-/// smaller, as far from it in proportion. A side handle's scale is the
-/// letters' scale; a corner's (or any scale on both axes) gives the
-/// geometric mean of the two.
+/// smaller, as far from it in proportion. A side handle stretches each
+/// letter along the line, wider or taller (#4442); a corner scales them
+/// both ways.
 fn resized_fitted_text(s: &Shape, t: Affine) -> Option<ShapeKind> {
     let (sx, sy) = axis_scale(t)?;
     let ShapeKind::Text {
@@ -235,20 +235,14 @@ fn resized_fitted_text(s: &Shape, t: Affine) -> Option<ShapeKind> {
     else {
         return None;
     };
-    let k = if (sx - 1.0).abs() < 1e-9 {
-        sy
-    } else if (sy - 1.0).abs() < 1e-9 {
-        sx
-    } else {
-        (sx * sy).sqrt()
-    };
-    if !(k.is_finite() && k > 1e-6) || (k - 1.0).abs() < 1e-9 {
+    let ok = |k: f64| k.is_finite() && k > 1e-6;
+    if !(ok(sx) && ok(sy)) || ((sx - 1.0).abs() < 1e-9 && (sy - 1.0).abs() < 1e-9) {
         return None;
     }
     let mut on_path = on_path.clone();
-    on_path.distance *= k;
+    on_path.distance *= sy;
     Some(ShapeKind::Text {
-        spans: scale_letters(spans, k, k),
+        spans: scale_letters(spans, sx, sy),
         origin: *origin,
         frame: *frame,
         align: *align,
@@ -594,9 +588,25 @@ impl App {
         // revision bump used to clear the whole cache and re-lay out every
         // shown frame on each keystroke. Unchanged frames keep their hit;
         // a wrap change reaches the flow and thus the key.
-        use std::hash::{Hash, Hasher};
+        // The kind's text streams into the hasher (no string made for
+        // each frame shown), with the font generation and the default
+        // tab step, which move the letters too (#4941).
+        use std::hash::Hasher;
+        use std::io::Write as _;
+        struct Feed<'h>(&'h mut std::collections::hash_map::DefaultHasher);
+        impl std::io::Write for Feed<'_> {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.write(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}", s.kind).hash(&mut h);
+        let _ = write!(Feed(&mut h), "{:?}", s.kind);
+        h.write_u64(tracedraw_text::fonts().generation());
+        h.write_u64(tracedraw_core::default_tab_step().to_bits());
         let key = h.finish();
         let mut cache = self.overflow_cache.borrow_mut();
         if let Some((k, v)) = cache.get(&s.id) {
@@ -620,12 +630,18 @@ impl App {
                     para,
                     on_path: None,
                 };
-                tracedraw_text::fonts().layout(&req).overflow
+                // From the outline or measure the font cache keeps: a
+                // text drawn already is not laid out again (#4941).
+                tracedraw_text::fonts().overflow_cached(&req)
             }
             _ => false,
         };
-        if cache.len() > 4000 {
-            cache.clear();
+        // One entry let go at a time past the limit: clearing them all at
+        // 4,000 made a page of 10,000 shown frames lay every frame out
+        // again on each change of selection (#4941).
+        while cache.len() >= OVERFLOW_KEPT {
+            let Some(k) = cache.keys().next().copied() else { break };
+            cache.remove(&k);
         }
         cache.insert(s.id, (key, v));
         v
@@ -638,31 +654,23 @@ impl App {
     /// (resized for a scale, else moved, turned or slanted with the
     /// selection).
     pub fn shown_text_frames(&self, preview: Option<Affine>) -> Vec<ShownFrame> {
-        let doc = self.doc();
-        let Ok(page) = doc.page(self.page) else {
-            return Vec::new();
-        };
         let editing = self.text_edit.as_ref().map(|te| te.shape);
+        if !self.settings.show_text_frames && editing.is_none() && self.selection.is_empty() {
+            return Vec::new();
+        }
+        let isolated = self.symbol_edit_index().is_some();
         let mut out = Vec::new();
-        for s in page
-            .layers
-            .iter()
-            .filter(|l| l.visible)
-            .flat_map(|l| &l.shapes)
-            .filter(|s| s.visible)
-        {
-            if self.symbol_edit_index().is_some() && self.outside_clip_edit(s.id) {
-                continue;
+        self.for_canvas_marker(true, |s| {
+            if isolated && self.outside_clip_edit(s.id) {
+                return;
             }
-            // Only text frames: asking every object whether it is selected
-            // cost a search of the selection each (#367).
             let Some(mut c) = s.text_frame_corners() else {
-                continue;
+                return;
             };
             let selected = self.selection.contains(&s.id);
             let chosen = selected || editing == Some(s.id);
             if !(self.settings.show_text_frames || chosen) {
-                continue;
+                return;
             }
             // A frame being resized tells whether its text fits as it
             // flows in it now.
@@ -690,7 +698,7 @@ impl App {
                 editing: editing == Some(s.id),
                 overflow: live.map_or_else(|| self.text_overflows(s), |l| l.overflow),
             });
-        }
+        });
         out
     }
 }
@@ -710,6 +718,27 @@ mod tests {
         app.finish_text();
         app.select(vec![id]);
         id
+    }
+
+    #[test]
+    fn canvas_marker_index_tracks_visibility_and_document_changes() {
+        let mut app = App::headless();
+        let id = paragraph(&mut app);
+        let marked = |app: &App| {
+            let mut ids = Vec::new();
+            app.for_canvas_marker(true, |shape| ids.push(shape.id));
+            ids
+        };
+        assert_eq!(marked(&app), vec![id]);
+        assert_eq!(marked(&app), vec![id]);
+        app.run(tracedraw_core::Command::SetVisible { shapes: vec![id], visible: false });
+        assert!(marked(&app).is_empty());
+        app.engine.undo().expect("undo visibility");
+        assert_eq!(marked(&app), vec![id]);
+        let mut doc = app.doc().clone();
+        doc.page_mut(app.page).expect("page").layers[0].shapes.clear();
+        app.engine = tracedraw_core::Engine::new(doc);
+        assert!(marked(&app).is_empty());
     }
 
     /// An empty paragraph text frame shows a hint on screen, until it
@@ -890,6 +919,7 @@ mod tests {
                 even: false,
             },
             snapped: (false, false),
+            flat: (false, false),
             start_geometry: None,
         };
         assert!(glyph_scale_drag(&drag));
@@ -1097,4 +1127,46 @@ mod tests {
         assert!(app.shown_text_frames(None).is_empty());
         assert!(app.doc().shape(id).is_ok());
     }
+
+    /// #4941: past 4,000 frames the overflow answers are all kept, so a
+    /// page of many shown frames is not laid out again on every change of
+    /// selection; a frame whose text changes is asked again.
+    #[test]
+    fn thousands_of_shown_frames_keep_their_overflow() {
+        tracedraw_text::install();
+        let app = App::headless();
+        let family = tracedraw_text::fonts().families().first().cloned().expect("a font");
+        let shapes: Vec<Shape> = (0..5000u64)
+            .map(|k| {
+                Shape::new(
+                    tracedraw_core::id::ShapeId(1_000_000 + k),
+                    ShapeKind::Text {
+                        spans: vec![tracedraw_core::TextSpan::new(
+                            &format!("{k} words one two three four five six seven eight nine"),
+                            &family,
+                            if k % 2 == 0 { 2.0 } else { 24.0 },
+                        )],
+                        origin: Point::new(0.0, 0.0),
+                        frame: Some(Size::new(20.0, 10.0)),
+                        align: tracedraw_core::TextAlign::Left,
+                        para: Default::default(),
+                        on_path: None,
+                    },
+                )
+            })
+            .collect();
+        let first: Vec<bool> = shapes.iter().map(|s| app.text_overflows(s)).collect();
+        assert_eq!(app.overflow_cache.borrow().len(), shapes.len());
+        assert!(first[0] != first[1], "small fits, huge overflows");
+        let again: Vec<bool> = shapes.iter().map(|s| app.text_overflows(s)).collect();
+        assert_eq!(first, again);
+        let mut grown = shapes[0].clone();
+        if let ShapeKind::Text { spans, .. } = &mut grown.kind {
+            spans[0].size_pt = 24.0;
+        }
+        assert!(app.text_overflows(&grown));
+    }
 }
+
+/// How many texts' overflow [`App::text_overflows`] keeps (#4941).
+const OVERFLOW_KEPT: usize = 64_000;

@@ -5,12 +5,17 @@
 
 use crate::ui::dialogs::{
     ExportState, PrintState, AI_VERSIONS, EXPORT_COLOR_MODES, EXPORT_FORMATS, EXPORT_SCALE_RANGE,
-    EXPORT_SIZE_UNITS, PDF_STANDARDS,
+    EXPORT_SIZE_UNITS, ICO_SIZES, PDF_STANDARDS,
 };
 use serde::{Deserialize, Serialize};
 
 fn yes() -> bool {
     true
+}
+
+/// TIFF exports start LZW-compressed (#4802).
+fn lzw() -> usize {
+    1
 }
 
 /// Options > Global > Printing: what the Print dialog starts with.
@@ -25,6 +30,9 @@ pub struct PrintPrefs {
     pub color_bars: bool,
     pub densitometer: bool,
     pub page_info: bool,
+    /// The Print dialog and Print Preview start with Current page as the
+    /// pages to print, not the whole drawing (#4957).
+    pub current_page: bool,
     /// An index into the Print dialog's sheets (0 fits the sheet to the
     /// pages).
     pub sheet: usize,
@@ -74,6 +82,8 @@ pub struct PrintPrefs {
     /// The printer's colour profile file and the intent by name (#3374).
     pub output_profile: Option<String>,
     pub output_intent: String,
+    /// The Print dialog shows its preview beside the settings (#4837).
+    pub inline_preview: bool,
 }
 
 impl Default for PrintPrefs {
@@ -89,6 +99,7 @@ impl Default for PrintPrefs {
             registration_marks: st.registration_marks,
             color_bars: st.color_bars,
             densitometer: st.densitometer,
+            current_page: false,
             page_info: st.page_info,
             sheet: st.sheet,
             landscape: st.landscape,
@@ -115,6 +126,7 @@ impl Default for PrintPrefs {
             keep_size: st.keep_size,
             output_profile: None,
             output_intent: st.output_intent.name().to_string(),
+            inline_preview: false,
         }
     }
 }
@@ -132,6 +144,8 @@ impl PrintPrefs {
             color_bars: self.color_bars,
             densitometer: self.densitometer,
             page_info: self.page_info,
+            range: if self.current_page { 1 } else { 0 },
+            all_pages: !self.current_page,
             sheet: if self.sheet <= crate::ui::dialogs::CUSTOM_SHEET {
                 self.sheet
             } else {
@@ -237,6 +251,9 @@ pub struct FormatPrefs {
     pub export_quality: u8,
     /// WebP without loss.
     pub export_webp_lossless: bool,
+    /// TIFF: the compression, an index (0 none, 1 LZW, 2 ZIP; #4802).
+    #[serde(default = "lzw")]
+    pub export_tiff_compression: usize,
     /// PNG, WebP and GIF.
     pub export_transparent: bool,
     /// PDF: 0 plain, 1 X-1a, 2 X-3, 3 X-4.
@@ -245,6 +262,16 @@ pub struct FormatPrefs {
     pub output_condition: String,
     /// PDF bleed, mm.
     pub pdf_bleed_mm: f64,
+    /// PDF picture compression and target size (#4265).
+    pub pdf_compress: bool,
+    pub pdf_quality: u8,
+    pub pdf_target: bool,
+    pub pdf_target_mb: f64,
+    /// The target size in kilobytes (#4452).
+    pub pdf_target_kb: bool,
+    /// The PDF page size while compressing, and the custom one (#4617).
+    pub pdf_page: usize,
+    pub pdf_page_mm: (f64, f64),
     /// The unit of the bitmap size fields (#617).
     pub export_size_unit: usize,
     /// Bitmaps: the scale of the artwork (1 = as drawn, #617).
@@ -304,10 +331,18 @@ impl Default for FormatPrefs {
             export_dpi: st.dpi,
             export_quality: st.quality,
             export_webp_lossless: st.webp_lossless,
+            export_tiff_compression: st.tiff_compression,
             export_transparent: st.transparent,
             pdf_standard: st.pdf_standard,
             output_condition: st.output_condition,
             pdf_bleed_mm: st.bleed_mm,
+            pdf_compress: st.pdf_compress,
+            pdf_quality: st.pdf_quality,
+            pdf_target: st.pdf_target,
+            pdf_target_mb: st.pdf_target_mb,
+            pdf_target_kb: st.pdf_target_kb,
+            pdf_page: st.pdf_page,
+            pdf_page_mm: st.pdf_page_mm,
             export_size_unit: st.size_unit,
             export_scale: st.scale,
             export_color_mode: st.color_mode,
@@ -358,6 +393,9 @@ pub struct LayoutPreset {
     pub cols: u32,
     pub rows: u32,
     pub page_order: usize,
+    /// The pages run again until the sheet is full (#4806).
+    #[serde(default)]
+    pub repeat_sequence: bool,
     /// The sheet by name: "fit" (fitted to the pages), "custom", or a
     /// paper size's name ("A4"); `sheet_size` is the Custom size.
     pub sheet: String,
@@ -377,6 +415,9 @@ pub struct LayoutPreset {
     pub booklet_up: usize,
     pub creep: f64,
     pub booklet_gap: f64,
+    /// The booklet bound at the top (#4515).
+    #[serde(default)]
+    pub booklet_top: bool,
     pub bleed: bool,
     pub bleed_limit: f64,
     pub crop_marks: bool,
@@ -597,6 +638,7 @@ impl LayoutPreset {
             cols: st.cols,
             rows: st.rows,
             page_order: st.page_order,
+            repeat_sequence: st.repeat_sequence,
             sheet,
             sheet_size: st.custom_sheet,
             landscape: st.landscape,
@@ -611,6 +653,7 @@ impl LayoutPreset {
             booklet_up: st.booklet_up,
             creep: st.creep,
             booklet_gap: st.booklet_gap,
+            booklet_top: st.booklet_top,
             bleed: st.bleed,
             bleed_limit: st.bleed_limit,
             crop_marks: st.crop_marks,
@@ -639,6 +682,7 @@ impl LayoutPreset {
         st.cols = self.cols.clamp(1, 99);
         st.rows = self.rows.clamp(1, 99);
         st.page_order = self.page_order.min(3);
+        st.repeat_sequence = self.repeat_sequence;
         let size_ok = |s: tracedraw_core::geometry::Size| {
             s.width.is_finite()
                 && s.height.is_finite()
@@ -672,9 +716,10 @@ impl LayoutPreset {
         }
         st.booklet_binding = self.booklet_binding.min(1);
         st.signature_sheets = self.signature_sheets.clamp(1, 32);
-        st.booklet_up = self.booklet_up.min(2);
+        st.booklet_up = self.booklet_up.min(5);
         st.creep = num(self.creep, 0.0, 20.0, 0.0);
         st.booklet_gap = num(self.booklet_gap, 0.0, 100.0, 0.0);
+        st.booklet_top = self.booklet_top;
         st.bleed = self.bleed;
         st.bleed_limit = num(self.bleed_limit, 0.0, 50.0, d.bleed_limit);
         st.crop_marks = self.crop_marks;
@@ -735,6 +780,8 @@ pub struct ExportPreset {
     pub name: String,
     pub format: usize,
     pub dpi: f64,
+    /// ICO side length in pixels.
+    pub ico_size: u32,
     pub quality: u8,
     pub transparent: bool,
     pub selection_only: bool,
@@ -745,6 +792,9 @@ pub struct ExportPreset {
     pub bleed_mm: f64,
     pub output_condition: String,
     pub webp_lossless: bool,
+    /// TIFF: the compression (#4802).
+    #[serde(default = "lzw")]
+    pub tiff_compression: usize,
     /// The bitmap size's unit and the scale (#617).
     pub size_unit: usize,
     pub scale: f64,
@@ -797,6 +847,7 @@ impl ExportPreset {
             name: name.trim().to_string(),
             format: st.format,
             dpi: st.dpi,
+            ico_size: st.ico_size,
             quality: st.quality,
             transparent: st.transparent,
             selection_only: st.selection_only,
@@ -806,6 +857,7 @@ impl ExportPreset {
             bleed_mm: st.bleed_mm,
             output_condition: st.output_condition.clone(),
             webp_lossless: st.webp_lossless,
+            tiff_compression: st.tiff_compression,
             size_unit: st.size_unit,
             scale: st.scale,
             color_mode: st.color_mode,
@@ -832,6 +884,9 @@ impl ExportPreset {
         if self.dpi.is_finite() {
             st.dpi = self.dpi.clamp(crate::ui::dialogs::MIN_EXPORT_DPI, 2400.0);
         }
+        if ICO_SIZES.contains(&self.ico_size) {
+            st.ico_size = self.ico_size;
+        }
         st.quality = self.quality.clamp(1, 100);
         st.transparent = self.transparent;
         st.selection_only = self.selection_only;
@@ -849,6 +904,7 @@ impl ExportPreset {
             st.output_condition = self.output_condition.chars().take(64).collect();
         }
         st.webp_lossless = self.webp_lossless;
+        st.tiff_compression = self.tiff_compression.min(crate::export::TIFF_COMPRESSIONS - 1);
         if self.svg_text < crate::ui::dialogs::SVG_TEXT_KEYS.len() {
             st.svg_text = self.svg_text;
         }
@@ -1001,14 +1057,19 @@ impl FormatPrefs {
             d.format
         };
         // A remembered export of this format keeps its page choice.
-        let all_pages = self
+        let last = self
             .export_by_format
             .iter()
-            .find(|p| self.remember_last && p.format == format)
-            .map_or(ExportState::pages_by_default(format), |p| p.all_pages);
+            .find(|p| self.remember_last && p.format == format);
+        let all_pages = last.map_or(ExportState::pages_by_default(format), |p| p.all_pages);
+        let ico_size = last
+            .map(|p| p.ico_size)
+            .filter(|size| ICO_SIZES.contains(size))
+            .unwrap_or(d.ico_size);
         ExportState {
             format,
             all_pages,
+            ico_size,
             dpi: if self.export_dpi.is_finite() {
                 self.export_dpi
                     .clamp(crate::ui::dialogs::MIN_EXPORT_DPI, 2400.0)
@@ -1018,6 +1079,7 @@ impl FormatPrefs {
             quality: self.export_quality.clamp(1, 100),
             transparent: self.export_transparent,
             webp_lossless: self.export_webp_lossless,
+            tiff_compression: self.export_tiff_compression.min(crate::export::TIFF_COMPRESSIONS - 1),
             pdf_standard: if self.pdf_standard < PDF_STANDARDS.len() {
                 self.pdf_standard
             } else {
@@ -1032,6 +1094,32 @@ impl FormatPrefs {
                 self.pdf_bleed_mm.clamp(0.0, 50.0)
             } else {
                 d.bleed_mm
+            },
+            // Compress pictures and the target file size start off at
+            // each export, whatever the last one used: a compression
+            // left on from before shrank the pictures of the next PDF
+            // unasked (#4749). Their quality and size are kept.
+            pdf_compress: false,
+            pdf_quality: self.pdf_quality.clamp(1, 100),
+            pdf_target: false,
+            pdf_target_mb: if self.pdf_target_mb.is_finite() && self.pdf_target_mb > 0.0 {
+                self.pdf_target_mb.min(10_000.0)
+            } else {
+                d.pdf_target_mb
+            },
+            pdf_target_kb: self.pdf_target_kb,
+            pdf_page: if self.pdf_page < crate::export::PDF_PAGE_SIZES.len() {
+                self.pdf_page
+            } else {
+                0
+            },
+            pdf_page_mm: {
+                let ok = |v: f64| v.is_finite() && (10.0..=5000.0).contains(&v);
+                if ok(self.pdf_page_mm.0) && ok(self.pdf_page_mm.1) {
+                    self.pdf_page_mm
+                } else {
+                    d.pdf_page_mm
+                }
             },
             remember: self.remember_last,
             size_unit: if self.export_size_unit < EXPORT_SIZE_UNITS.len() {
@@ -1062,10 +1150,18 @@ impl FormatPrefs {
         self.export_dpi = st.dpi;
         self.export_quality = st.quality;
         self.export_webp_lossless = st.webp_lossless;
+        self.export_tiff_compression = st.tiff_compression;
         self.export_transparent = st.transparent;
         self.pdf_standard = st.pdf_standard;
         self.output_condition = st.output_condition.clone();
         self.pdf_bleed_mm = st.bleed_mm;
+        self.pdf_compress = st.pdf_compress;
+        self.pdf_quality = st.pdf_quality;
+        self.pdf_target = st.pdf_target;
+        self.pdf_target_mb = st.pdf_target_mb;
+        self.pdf_target_kb = st.pdf_target_kb;
+        self.pdf_page = st.pdf_page;
+        self.pdf_page_mm = st.pdf_page_mm;
         self.export_size_unit = st.size_unit;
         self.export_scale = st.scale;
         self.export_color_mode = st.color_mode;
@@ -1144,6 +1240,10 @@ pub struct WarningPrefs {
     /// drawn on the CPU and slow while a graphics card is idle
     /// (`ui::gpu_hint`); desktop only.
     pub hardware_acceleration: bool,
+    /// Before the image editing mode's Finish puts a picture's layers
+    /// together for good (they are kept neither in memory nor in the
+    /// file, #4112).
+    pub pixel_flatten: bool,
 }
 
 impl Default for WarningPrefs {
@@ -1156,6 +1256,7 @@ impl Default for WarningPrefs {
             accept_missing_fonts_keep: true,
             shelf_remove: true,
             hardware_acceleration: true,
+            pixel_flatten: true,
         }
     }
 }
@@ -1316,9 +1417,25 @@ impl CurvePrefs {
     }
 
     /// The simplification tolerance of a freehand stroke in screen
-    /// pixels: 0.2 at no smoothing, 1.3 at the default 50, 2.4 at 100.
+    /// pixels: 0.2 at no smoothing, 1.3 at the default 50, then faster
+    /// up to 4 at 100, where the stroke is fitted with long smooth
+    /// curves (#4068; it stopped at 2.4, still showing the hand's
+    /// wobbles at the top of the scale).
     pub fn freehand_tolerance_px(&self) -> f64 {
-        0.2 + f64::from(self.smoothing.min(100)) / 100.0 * 2.2
+        let s = f64::from(self.smoothing.min(100));
+        if s <= 50.0 {
+            0.2 + s / 100.0 * 2.2
+        } else {
+            1.3 + (s - 50.0) / 50.0 * 2.7
+        }
+    }
+
+    /// Above 50, how far (screen pixels, the spread of a Gaussian along
+    /// the stroke) the drawn points are evened out before the stroke is
+    /// fitted: 0 up to 50, 6 at 100 (#4068). `None` when they are not.
+    pub fn freehand_presmooth_px(&self) -> Option<f64> {
+        let s = f64::from(self.smoothing.min(100));
+        (s > 50.0).then(|| (s - 50.0) / 50.0 * 6.0)
     }
 
     /// The turn, degrees, past which a freehand node is a cusp; `None`
@@ -1472,6 +1589,26 @@ mod tests {
         assert!(old.export_presets.is_empty());
     }
 
+    /// #4957: with Current page only on, Print starts on the current page.
+    #[test]
+    fn print_can_start_with_the_current_page_only() {
+        let st = PrintPrefs::default().state();
+        assert_eq!((st.range, st.all_pages), (0, true));
+        let p = PrintPrefs {
+            current_page: true,
+            ..PrintPrefs::default()
+        };
+        let st = p.state();
+        assert_eq!((st.range, st.all_pages), (1, false));
+        let mut app = crate::app::App::headless();
+        app.settings.printing.current_page = true;
+        app.print();
+        let crate::ui::dialogs::Dialog::Print(st) = &app.dialog else {
+            panic!("no Print dialog");
+        };
+        assert_eq!(st.range, 1);
+    }
+
     #[test]
     fn print_preferences_start_the_print_dialog() {
         let mut p = PrintPrefs::default();
@@ -1578,6 +1715,26 @@ mod tests {
         app.recall_export_format(&mut st, png);
         app.recall_export_format(&mut st, pdf);
         assert!(!st.all_pages);
+    }
+
+    #[test]
+    fn ico_export_size_is_kept_in_presets_and_remembered_choices() {
+        let st = ExportState {
+            format: crate::quick_export::format_index("ico"),
+            ico_size: 48,
+            ..ExportState::default()
+        };
+        let mut prefs = FormatPrefs::default();
+        prefs.remember(&st);
+        let json = serde_json::to_string(&prefs).unwrap();
+        let saved: FormatPrefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved.state().ico_size, 48);
+        let mut restored = ExportState::default();
+        saved.export_by_format[0].apply(&mut restored);
+        assert_eq!(restored.ico_size, 48);
+        let old: ExportPreset = serde_json::from_str(r#"{"name":"old"}"#).unwrap();
+        old.apply(&mut restored);
+        assert_eq!(restored.ico_size, crate::ui::dialogs::DEFAULT_ICO_SIZE);
     }
 
     /// The DXF export's unit is kept in a preset and comes back, and the
@@ -1705,6 +1862,21 @@ mod tests {
         // Preferences from before have no size: as drawn, in pixels.
         let old: ExportPreset = serde_json::from_str(r#"{"name":"x","format":2}"#).expect("old");
         assert_eq!((old.size_unit, old.scale), (0, 1.0));
+    }
+
+    #[test]
+    fn the_print_range_applied_stays_for_the_session() {
+        // #4531: Apply keeps the print range; the next Print dialog starts
+        // with it.
+        use crate::ui::dialogs::Dialog;
+        let mut app = crate::app::App::headless();
+        app.print_range_applied = Some((2, "2-3".into(), 1, 4));
+        app.print();
+        let Dialog::Print(st) = &app.dialog else {
+            panic!("print dialog");
+        };
+        assert_eq!((st.range, st.pages.as_str(), st.parity, st.copies), (2, "2-3", 1, 4));
+        assert!(st.all_pages);
     }
 
     #[test]

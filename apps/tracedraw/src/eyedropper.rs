@@ -62,6 +62,234 @@ fn shows_other_than_its_fill(s: &tracedraw_core::Shape) -> bool {
     (several && !matches!(s.kind, ShapeKind::Bitmap { .. })) || s.opacity < 1.0 || effects
 }
 
+/// The colour model `colors` were all made in (a spot colour counts as
+/// its process colour's), when they share one other than RGB: what they
+/// show is read back in it, not in the screen's RGB (#4403, #4438).
+fn shared_model(colors: impl IntoIterator<Item = Color>) -> Option<&'static str> {
+    let mut model = None;
+    for c in colors {
+        let m = match c {
+            Color::Registration => continue,
+            Color::Spot { .. } => c.process().model_name(),
+            c => c.model_name(),
+        };
+        match model {
+            None => model = Some(m),
+            Some(prev) if prev != m => return None,
+            _ => {}
+        }
+    }
+    model.filter(|m| *m != "RGB")
+}
+
+/// The inks (cyan, magenta, yellow, black) any of `colors` uses; all
+/// four when none uses one (or none is a CMYK colour).
+fn inks_of(colors: &[Color]) -> [bool; 4] {
+    let mut inks = [false; 4];
+    for c in colors {
+        let c = match c {
+            Color::Spot { .. } => c.process(),
+            c => *c,
+        };
+        if let Color::Cmyk { c, m, y, k } = c {
+            for (i, v) in [c, m, y, k].into_iter().enumerate() {
+                inks[i] |= v > 0.001;
+            }
+        }
+    }
+    if inks.iter().any(|i| *i) {
+        inks
+    } else {
+        [true; 4]
+    }
+}
+
+/// `found`, read back from the screen colour `rgb` (0..1), with each ink
+/// moved to an amount the colours under the pointer use (alone, or two
+/// of them overprinted, as Multiply mixes them), or to a whole percent,
+/// when the screen shows that colour the same to within two levels of
+/// 255. The screen keeps only 256 levels a channel, so a yellow of Y100
+/// read back as Y98 and cyan over yellow as C96 Y100 (#4784).
+fn snap_to_known_inks(found: Color, rgb: [f32; 3], known: &[Color]) -> Color {
+    let Color::Cmyk { c, m, y, k } = found else {
+        return found;
+    };
+    let found = [c, m, y, k];
+    let inks: Vec<[f32; 4]> = known
+        .iter()
+        .map(|c| match c {
+            Color::Spot { .. } => c.process(),
+            c => *c,
+        })
+        .filter_map(|c| match c {
+            Color::Cmyk { c, m, y, k } => Some([c, m, y, k]),
+            _ => None,
+        })
+        .take(12)
+        .collect();
+    let mut options: [Vec<f32>; 4] = Default::default();
+    for (i, o) in options.iter_mut().enumerate() {
+        let mut add = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            if !o.iter().any(|w| (w - v).abs() < 1e-4) {
+                o.push(v);
+            }
+        };
+        add(found[i]);
+        if found[i] == 0.0 {
+            continue;
+        }
+        for a in &inks {
+            add(a[i]);
+            for b in &inks {
+                add(a[i] + b[i]);
+            }
+        }
+        add((found[i] * 100.0).round() / 100.0);
+        o.truncate(10);
+    }
+    let target = rgb.map(|v| (v * 255.0).round());
+    let off = |v: [f32; 4]| -> f32 {
+        let o = Color::Cmyk { c: v[0], m: v[1], y: v[2], k: v[3] }.to_rgb_f32();
+        (0..3)
+            .map(|i| ((o[i] * 255.0).round() - target[i]).abs())
+            .fold(0.0, f32::max)
+    };
+    // Each ink is "known" when it is an amount a colour under the pointer
+    // uses: the reading with the most known inks wins, then the closest.
+    let is_known = |i: usize, v: f32| {
+        v == 0.0
+            || inks.iter().any(|a| {
+                (a[i] - v).abs() < 1e-4
+                    || inks.iter().any(|b| ((a[i] + b[i]).min(1.0) - v).abs() < 1e-4)
+            })
+    };
+    let mut best = (found, 0usize, off(found));
+    for &c in &options[0] {
+        for &m in &options[1] {
+            for &y in &options[2] {
+                for &k in &options[3] {
+                    let v = [c, m, y, k];
+                    let e = off(v);
+                    if e > 2.0 {
+                        continue;
+                    }
+                    let n = (0..4).filter(|&i| is_known(i, v[i])).count();
+                    if n > best.1 || (n == best.1 && e < best.2) {
+                        best = (v, n, e);
+                    }
+                }
+            }
+        }
+    }
+    let [c, m, y, k] = best.0;
+    Color::Cmyk { c, m, y, k }
+}
+
+/// The CMYK colour made of the inks in `inks` only that the screen shows
+/// as `rgb` (0..1), each ink in whole tenths of a percent: what a
+/// gradient, a see-through or merged object of those inks shows, read
+/// back as ink amounts. Converting the screen colour through the press
+/// profile instead put a little of every ink in: a yellow of C0 M0 Y100
+/// came back C3 M0 Y88, a blue of C100 M100 Y0 as C100 M98 Y12 (#4672).
+fn cmyk_shown_as(rgb: [f32; 3], inks: [bool; 4]) -> Color {
+    let idx: Vec<usize> = (0..4).filter(|i| inks[*i]).collect();
+    let n = idx.len();
+    let full = |x: &[f64]| -> [f32; 4] {
+        let mut v = [0f32; 4];
+        for (j, &i) in idx.iter().enumerate() {
+            v[i] = x[j] as f32;
+        }
+        v
+    };
+    let shown = |x: &[f64]| -> [f64; 3] {
+        let [c, m, y, k] = full(x);
+        let o = Color::Cmyk { c, m, y, k }.to_rgb_f32();
+        [o[0] as f64, o[1] as f64, o[2] as f64]
+    };
+    let t = [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64];
+    let mut x = vec![0.5f64; n];
+    for _ in 0..60 {
+        let f0 = shown(&x);
+        let r: Vec<f64> = (0..3).map(|i| f0[i] - t[i]).collect();
+        // Jacobian by small steps, inwards at the ends of the range.
+        let mut jac = vec![[0f64; 3]; n];
+        for j in 0..n {
+            let h = if x[j] > 0.5 { -1e-3 } else { 1e-3 };
+            let mut xs = x.clone();
+            xs[j] += h;
+            let f1 = shown(&xs);
+            for i in 0..3 {
+                jac[j][i] = (f1[i] - f0[i]) / h;
+            }
+        }
+        // (JᵀJ + λI) dx = -Jᵀr, solved by elimination.
+        let mut a = vec![vec![0f64; n + 1]; n];
+        for p in 0..n {
+            for q in 0..n {
+                a[p][q] = (0..3).map(|i| jac[p][i] * jac[q][i]).sum::<f64>();
+            }
+            a[p][p] += 1e-6;
+            a[p][n] = -(0..3).map(|i| jac[p][i] * r[i]).sum::<f64>();
+        }
+        for col in 0..n {
+            let piv = (col..n)
+                .max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))
+                .unwrap_or(col);
+            a.swap(col, piv);
+            let d = a[col][col];
+            if d.abs() < 1e-12 {
+                continue;
+            }
+            for row in 0..n {
+                if row != col {
+                    let f = a[row][col] / d;
+                    for k in col..=n {
+                        a[row][k] -= f * a[col][k];
+                    }
+                }
+            }
+        }
+        let mut moved = 0f64;
+        for j in 0..n {
+            let d = a[j][j];
+            let dx = if d.abs() < 1e-12 { 0.0 } else { a[j][n] / d };
+            let nx = (x[j] + dx).clamp(0.0, 1.0);
+            moved = moved.max((nx - x[j]).abs());
+            x[j] = nx;
+        }
+        if moved < 1e-6 {
+            break;
+        }
+    }
+    let snap = |v: f32| {
+        let v = (v * 1000.0).round() / 1000.0;
+        if v < 0.006 {
+            0.0
+        } else if v > 0.994 {
+            1.0
+        } else {
+            v
+        }
+    };
+    let [c, m, y, k] = full(&x);
+    Color::Cmyk {
+        c: snap(c),
+        m: snap(m),
+        y: snap(y),
+        k: snap(k),
+    }
+}
+
+/// The colours a fill is made of.
+fn fill_colors(f: &Fill) -> Vec<Color> {
+    match f {
+        Fill::Solid(c) => vec![*c],
+        Fill::Fountain(g) => g.stops.iter().map(|s| s.color).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The CMYK inks of the pixels around (`fx`, `fy`) of a `w` x `h` picture
 /// in `planes` (its cyan, magenta, yellow and black channels one under
 /// the other, 255 full ink), averaged over a box of `n` x `n` pixels.
@@ -259,6 +487,42 @@ impl App {
         self.eyedropper_sampling(resample) || self.pending_palette_sample
     }
 
+    /// Shift pressed and let go with nothing else (no click, no other key
+    /// or modifier) while the Colour Eyedropper is the tool: Select
+    /// becomes Apply (once a colour was sampled) and Apply becomes Select
+    /// (#4723). Shift+click still puts the colour on the outline.
+    pub fn eyedropper_shift_tap_frame(&mut self, ctx: &egui::Context) {
+        if self.tool != crate::tools::Tool::ColorEyedropper || ctx.text_edit_focused() {
+            self.eyedropper_shift_tap = None;
+            return;
+        }
+        let (shift, other) = ctx.input(|i| {
+            let m = i.modifiers;
+            let other = m.ctrl
+                || m.alt
+                || m.command
+                || i.pointer.any_down()
+                || i.pointer.any_pressed()
+                || i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))
+                });
+            (m.shift, other)
+        });
+        match (self.eyedropper_shift_tap, shift) {
+            (None, true) => self.eyedropper_shift_tap = Some(!other),
+            (Some(clean), true) => self.eyedropper_shift_tap = Some(clean && !other),
+            (Some(true), false) if !other => {
+                self.eyedropper_shift_tap = None;
+                if self.eyedropper_apply {
+                    self.eyedropper_apply = false;
+                } else if self.eyedropper_color.is_some() {
+                    self.eyedropper_apply = true;
+                }
+            }
+            (_, false) => self.eyedropper_shift_tap = None,
+        }
+    }
+
     /// Does the Colour Eyedropper wait to sample (Select mode)?
     pub fn eyedropper_sampling(&self, resample: bool) -> bool {
         self.tool == crate::tools::Tool::ColorEyedropper
@@ -451,6 +715,108 @@ impl App {
         })
     }
 
+    /// `c`, a colour shown on screen at `p`, in the colour model `m` of
+    /// the objects there: in CMYK, made of the inks those objects use
+    /// (#4672), else converted.
+    fn shown_in_model(&self, c: Color, m: &'static str, p: Point) -> Color {
+        if m == "CMYK" {
+            let known = self.colors_at(p);
+            let rgb = c.to_rgb_f32();
+            snap_to_known_inks(cmyk_shown_as(rgb, inks_of(&known)), rgb, &known)
+        } else {
+            c.convert_to(m)
+        }
+    }
+
+    /// The fill colours of every visible object whose box holds `p`, in
+    /// groups and clip frames too, and of the drop shadows reaching it.
+    fn colors_at(&self, p: Point) -> Vec<Color> {
+        fn walk(s: &tracedraw_core::Shape, p: Point, out: &mut Vec<Color>) {
+            if !s.visible {
+                return;
+            }
+            match &s.kind {
+                ShapeKind::Group { children } => {
+                    for c in children {
+                        walk(c, p, out);
+                    }
+                }
+                ShapeKind::ClipFrame { frame, contents } => {
+                    walk(frame, p, out);
+                    for c in contents {
+                        walk(c, p, out);
+                    }
+                }
+                _ => {
+                    if s.bounds().contains(p) {
+                        out.extend(fill_colors(&s.fill));
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for l in self.page_layers().into_iter().filter(|l| l.visible) {
+            for s in &l.shapes {
+                walk(s, p, &mut out);
+                if let Some(sh) = s.shadow.as_ref().filter(|_| s.visible) {
+                    if self.shadow_reaches(s, sh, p) {
+                        out.push(sh.color);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the drop shadow `sh` of `s` reaches `p`.
+    fn shadow_reaches(&self, s: &tracedraw_core::Shape, sh: &tracedraw_core::Shadow, p: Point) -> bool {
+        let b = self.visual_bounds(s);
+        let reach = (sh.blur.abs() * 2.0).min(1000.0);
+        (b + sh.offset)
+            .union(b)
+            .inflate(reach, reach)
+            .contains(p)
+    }
+
+    /// Whether a drop shadow shows at `p` over what lies there: one
+    /// reaches it and `p` is not inside the object casting it (which
+    /// covers its own shadow).
+    fn shadow_over(&self, p: Point) -> bool {
+        self.page_layers()
+            .into_iter()
+            .filter(|l| l.visible)
+            .flat_map(|l| l.shapes.iter())
+            .filter(|s| s.visible)
+            .any(|s| {
+                s.shadow
+                    .as_ref()
+                    .is_some_and(|sh| self.shadow_reaches(s, sh, p))
+                    && !crate::tools2::point_in_path(&s.page_path(), p)
+            })
+    }
+
+    /// The colour model of the drop shadow of the topmost object whose
+    /// shadow reaches `p`, when not RGB.
+    fn shadow_model_at(&self, p: Point) -> Option<&'static str> {
+        self.page_layers()
+            .into_iter()
+            .rev()
+            .filter(|l| l.visible)
+            .flat_map(|l| l.shapes.iter().rev())
+            .filter(|s| s.visible)
+            .find_map(|s| {
+                let sh = s.shadow.as_ref()?;
+                let b = self.visual_bounds(s);
+                let reach = (sh.blur.abs() * 2.0).min(1000.0);
+                (b + sh.offset)
+                    .union(b)
+                    .inflate(reach, reach)
+                    .contains(p)
+                    .then(|| shared_model([sh.color]))
+            })
+            .flatten()
+    }
+
     /// [`App::sample_color_with`] reading `leaf` (page space) when given,
     /// its own pixels, not what is drawn over it.
     fn sample_color_from(
@@ -471,7 +837,14 @@ impl App {
                 // No object here: a drop shadow, a glow, a blend's step
                 // or the paper may still show; its colour is read as
                 // shown (#4051).
-                None => return self.shown_color_at(p).filter(|c| *c != Color::WHITE),
+                None => {
+                    let c = self.shown_color_at(p).filter(|c| *c != Color::WHITE)?;
+                    // A drop shadow reads in its colour's model (#4438).
+                    return Some(match self.shadow_model_at(p) {
+                        Some(m) => self.shown_in_model(c, m, p),
+                        None => c,
+                    });
+                }
             }
         };
         let s = &s;
@@ -479,12 +852,30 @@ impl App {
             if let Some(st) = &s.stroke {
                 return Some(st.color);
             }
-        } else if !beneath && shows_other_than_its_fill(s) {
+        } else if !beneath && self.shadow_over(p) {
+            // A drop shadow cast over the object read (the square under a
+            // shadowed circle) shows there: the colour is read as shown,
+            // the shadow darkening it, not as the object's own fill
+            // (#4672).
+            if let Some(c) = self.shown_color_at(p) {
+                return Some(match shared_model(self.colors_at(p)) {
+                    Some(m) => self.shown_in_model(c, m, p),
+                    None => c,
+                });
+            }
+        }
+        if !outline && !beneath && shows_other_than_its_fill(s) {
             // A gradient, a transparency, a merge mode or an effect: the
             // colour is read as the drawing shows it there, with what
             // shows through, not as the object's first colour (#4051).
             if let Some(c) = self.shown_color_at(p) {
-                return Some(c);
+                // A gradient, a see-through or merged fill reads in the
+                // model its colours were made in (CMYK, HSB, Lab…), not
+                // as the screen's RGB (#4403, #4438).
+                return Some(match shared_model(fill_colors(&s.fill)) {
+                    Some(m) => self.shown_in_model(c, m, p),
+                    None => c,
+                });
             }
         }
         if let ShapeKind::Bitmap {
@@ -532,6 +923,7 @@ impl App {
                     let n = self.eyedropper_sample.max(1) as i64;
                     let half = (n - 1) / 2;
                     let (mut r, mut g, mut b, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+                    let mut see_through = false;
                     for dy in -half..(n - half) {
                         for dx in -half..(n - half) {
                             let x = fx.floor() as i64 + dx;
@@ -541,10 +933,25 @@ impl App {
                                 continue;
                             }
                             let px = img.get_pixel(x as u32, y as u32);
-                            r += px[0] as u64;
-                            g += px[1] as u64;
-                            b += px[2] as u64;
-                            cnt += 1;
+                            see_through |= px[3] < 255;
+                            // Weighed by how much each pixel shows.
+                            let a = px[3] as u64;
+                            r += px[0] as u64 * a;
+                            g += px[1] as u64 * a;
+                            b += px[2] as u64 * a;
+                            cnt += a;
+                        }
+                    }
+                    // A see-through part of the picture (a cut-out's empty
+                    // background, a soft edge) reads as the drawing shows
+                    // it there, with what lies beneath: its hidden pixel
+                    // colour (often white or black) was read, and applied
+                    // it looked as if the object had gone transparent
+                    // (#4166). Read beneath the shapes (Alt), a wholly
+                    // empty spot gives nothing.
+                    if see_through && !beneath {
+                        if let Some(c) = self.shown_color_at(p) {
+                            return Some(c);
                         }
                     }
                     if let (Some(r), Some(g), Some(b)) =
@@ -599,7 +1006,7 @@ impl App {
             let reach = crate::interaction::outline_reach(s, s.transform);
             let tol = self.object_pick_tol();
             if reach > 0.0
-                && crate::canvas::distance_to_path(&s.page_path(), p) <= reach.max(tol * 0.5)
+                && crate::canvas::path_within(&s.page_path(), p, reach.max(tol * 0.5))
             {
                 return Some(st.color);
             }
@@ -616,7 +1023,7 @@ impl App {
                 let st = s.stroke.as_ref()?;
                 let reach = crate::interaction::outline_reach(s, s.transform);
                 let tol = self.object_pick_tol();
-                (crate::canvas::distance_to_path(&s.page_path(), p) <= (tol * 1.5).max(reach + tol))
+                crate::canvas::path_within(&s.page_path(), p, (tol * 1.5).max(reach + tol))
                     .then_some(st.color)
             }
         }
@@ -824,23 +1231,38 @@ impl App {
             self.pick_mask_color_at(p);
         } else {
             let apply = self.eyedropper_apply && self.eyedropper_color.is_some() && !resample;
+            // Started from the status bar's outline part: the colour goes
+            // to the outline, as with Shift (#4671); sampling still reads
+            // the fill first.
+            let to_outline = shift || self.eyedropper_to_outline;
             if apply {
                 if let Some(c) = self.eyedropper_color {
-                    self.apply_color_at(p, c, shift);
+                    self.apply_color_at(p, c, to_outline);
                 }
                 if self.settings.eyedropper_sample_after_apply {
                     self.eyedropper_apply = false;
                 }
             } else if let Some(c) = self.sample_color_at(p, shift) {
-                self.took_sampled_color(c, shift);
+                // Read from an object of the selection (the picture just
+                // placed, still selected): the colour is kept for Apply,
+                // not put back onto that selection. On a picture it went
+                // in as the picture's fill, the picture itself changed
+                // and nothing was left to apply elsewhere (#4166).
+                let from_selection = self
+                    .hit_test_to_read(p)
+                    .is_some_and(|id| self.selection.contains(&id));
+                if from_selection {
+                    self.keep_sampled_color(c);
+                } else {
+                    self.took_sampled_color(c, to_outline);
+                }
             }
         }
     }
 
-    /// A colour the Color Eyedropper sampled, from an object or from the
-    /// window's pixels (#3040): it is kept, the tool goes on to Apply, and
-    /// with objects selected it goes straight onto them.
-    pub fn took_sampled_color(&mut self, c: Color, shift: bool) {
+    /// The Color Eyedropper's sampled colour kept for Apply and shown in
+    /// the Color docker, without going onto the selection.
+    fn keep_sampled_color(&mut self, c: Color) {
         self.eyedropper_color = Some(c);
         self.eyedropper_apply = true;
         crate::ui::color_docker::take_sampled_color(self, c);
@@ -848,6 +1270,13 @@ impl App {
             "status.sampled_color",
             &[("c", &crate::app::color_description(c))],
         );
+    }
+
+    /// A colour the Color Eyedropper sampled, from an object or from the
+    /// window's pixels (#3040): it is kept, the tool goes on to Apply, and
+    /// with objects selected it goes straight onto them.
+    pub fn took_sampled_color(&mut self, c: Color, shift: bool) {
+        self.keep_sampled_color(c);
         // With objects selected the colour goes straight onto them, as a
         // palette swatch would: the fill, or the outline with Shift, in
         // one undo step (#2551).
@@ -874,6 +1303,15 @@ impl App {
         self.set_tool(crate::tools::Tool::ColorEyedropper);
         self.eyedropper_apply = false;
         self.mask.picking = false;
+        self.eyedropper_to_outline = false;
+    }
+
+    /// The eyedroppers beside the status bar's fill and outline (#4671):
+    /// the Color Eyedropper, sampling; the colour then goes to the fill
+    /// of the objects clicked, or to their outline from the outline part.
+    pub fn status_eyedropper(&mut self, outline: bool) {
+        self.docker_eyedropper();
+        self.eyedropper_to_outline = outline;
     }
 
     /// Esc or the Select Color button: back to sampling.
@@ -997,6 +1435,202 @@ mod tests {
         });
         app.select(Vec::new());
         assert_eq!(app.sample_color_at(Point::new(80.0, 45.0), false), Some(c));
+        // #4403: a gradient of CMYK colours reads in CMYK, its cyan end
+        // mostly cyan ink.
+        let ramp = rect(&mut app, Rect::new(0.0, 70.0, 100.0, 90.0));
+        app.run(Command::SetFill {
+            shapes: vec![ramp],
+            fill: Fill::Fountain(Fountain::two(
+                FountainKind::Linear,
+                c,
+                Color::Cmyk {
+                    c: 0.0,
+                    m: 0.0,
+                    y: 1.0,
+                    k: 0.0,
+                },
+                0.0,
+            )),
+        });
+        app.select(Vec::new());
+        match app.sample_color_at(Point::new(5.0, 80.0), false) {
+            Some(Color::Cmyk { c, y, .. }) => assert!(c > 0.6 && y < 0.4, "{c} {y}"),
+            other => panic!("not CMYK: {other:?}"),
+        }
+    }
+
+    /// #4672: a colour shown on screen reads back as the inks of the
+    /// objects there, exactly for a colour of those inks.
+    #[test]
+    fn a_shown_cmyk_colour_reads_back_as_its_inks() {
+        let cmyk = |c: f32, m: f32, y: f32, k: f32| Color::Cmyk { c, m, y, k };
+        for (col, inks) in [
+            (cmyk(0.0, 0.0, 1.0, 0.0), [false, true, true, false]),
+            (cmyk(0.0, 1.0, 1.0, 0.0), [false, true, true, false]),
+            (cmyk(1.0, 1.0, 0.0, 0.0), [true, true, false, false]),
+            (cmyk(1.0, 0.0, 0.0, 0.0), [true, true, false, false]),
+            (cmyk(1.0, 0.0, 1.0, 0.0), [true, true, true, false]),
+            (cmyk(0.0, 0.5, 1.0, 0.0), [false, true, true, false]),
+            (cmyk(0.0, 0.0, 0.0, 0.5), [false, false, false, true]),
+        ] {
+            let back = cmyk_shown_as(col.to_rgb_f32(), inks);
+            let (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c0, m: m0, y: y0, k: k0 }) =
+                (back, col)
+            else {
+                panic!("{back:?}")
+            };
+            for (a, b) in [(c, c0), (m, m0), (y, y0), (k, k0)] {
+                assert!((a - b).abs() < 0.011, "{col:?} read {back:?}");
+            }
+        }
+    }
+
+    /// #4672: a CMYK gradient reads its own inks at its ends (yellow
+    /// C0 M0 Y100 came back C3 M0 Y88), and a drop shadow cast over the
+    /// object beneath darkens what is read there.
+    /// #4784: a screen colour a level or two off an ink amount the
+    /// colours there use reads back as that amount: Y100 at the end of a
+    /// red to yellow gradient, cyan and yellow overprinted as C100 Y100.
+    #[test]
+    fn cmyk_readings_snap_to_the_inks_in_use() {
+        let cmyk = |c: f32, m: f32, y: f32, k: f32| Color::Cmyk { c, m, y, k };
+        let red = cmyk(0.0, 1.0, 1.0, 0.0);
+        let yellow = cmyk(0.0, 0.0, 1.0, 0.0);
+        let cyan = cmyk(1.0, 0.0, 0.0, 0.0);
+        let near = |col: Color, d: f32| {
+            let o = col.to_rgb_f32();
+            [o[0], (o[1] - d / 255.0).max(0.0), o[2]]
+        };
+        let rgb = near(yellow, 1.0);
+        let read = snap_to_known_inks(cmyk_shown_as(rgb, inks_of(&[red, yellow])), rgb, &[red, yellow]);
+        assert_eq!(read, yellow);
+        let both = cmyk(1.0, 0.0, 1.0, 0.0);
+        let rgb = near(both, 1.0);
+        let read = snap_to_known_inks(cmyk_shown_as(rgb, inks_of(&[cyan, yellow])), rgb, &[cyan, yellow]);
+        assert_eq!(read, both);
+    }
+
+    #[test]
+    fn cmyk_gradients_and_shadows_read_as_shown() {
+        use tracedraw_core::style::{Fountain, FountainKind};
+        let mut app = App::headless();
+        let red = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+        let yellow = Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 };
+        let ramp = rect(&mut app, Rect::new(0.0, 0.0, 100.0, 20.0));
+        app.run(Command::SetFill {
+            shapes: vec![ramp],
+            fill: Fill::Fountain(Fountain::two(FountainKind::Linear, red, yellow, 0.0)),
+        });
+        app.select(Vec::new());
+        match app.sample_color_at(Point::new(99.5, 10.0), false) {
+            Some(Color::Cmyk { c, m, y, k }) => {
+                assert!(c == 0.0 && k == 0.0 && m < 0.03 && y > 0.98, "{c} {m} {y} {k}")
+            }
+            other => panic!("not CMYK: {other:?}"),
+        }
+        match app.sample_color_at(Point::new(0.5, 10.0), false) {
+            Some(Color::Cmyk { c, m, y, k }) => {
+                assert!(c == 0.0 && k == 0.0 && m > 0.97 && y > 0.98, "{c} {m} {y} {k}")
+            }
+            other => panic!("not CMYK: {other:?}"),
+        }
+        // A square, and a circle over it casting a shadow down and right.
+        let square = rect(&mut app, Rect::new(0.0, 40.0, 60.0, 100.0));
+        let cyan = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
+        app.run(Command::SetFill {
+            shapes: vec![square],
+            fill: Fill::Solid(cyan),
+        });
+        let caster = rect(&mut app, Rect::new(10.0, 50.0, 40.0, 80.0));
+        app.run(Command::SetFill {
+            shapes: vec![caster],
+            fill: Fill::Solid(Color::Cmyk { c: 1.0, m: 1.0, y: 0.0, k: 0.0 }),
+        });
+        let mut sh = tracedraw_core::Shadow::default();
+        sh.color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 };
+        sh.offset = tracedraw_core::geometry::Vec2::new(4.0, 4.0);
+        sh.blur = 0.0;
+        sh.opacity = 0.5;
+        app.run(Command::SetShadow {
+            shapes: vec![caster],
+            shadow: Some(sh),
+        });
+        app.select(Vec::new());
+        // Just past the caster's corner, in its shadow: darker than cyan.
+        let p = Point::new(42.0, 82.0);
+        let read = app.sample_color_at(p, false).expect("read");
+        assert_ne!(read, cyan, "the shadow was left out");
+        let [r0, g0, b0] = cyan.to_rgb8();
+        let [r, g, b] = read.to_rgb8();
+        assert!(u32::from(r) + u32::from(g) + u32::from(b) + 30 < u32::from(r0) + u32::from(g0) + u32::from(b0), "{read:?}");
+        // Away from the shadow the square reads its own cyan.
+        assert_eq!(app.sample_color_at(Point::new(55.0, 45.0), false), Some(cyan));
+    }
+
+    /// #4438: a gradient, a see-through fill and a drop shadow read in
+    /// the model their colours were made in, HSB, Lab or CMYK, not RGB;
+    /// colours of mixed models read in RGB.
+    #[test]
+    fn shown_colours_read_in_the_model_they_were_made_in() {
+        use tracedraw_core::style::{Fountain, FountainKind};
+        let mut app = App::headless();
+        let hsb = rect(&mut app, Rect::new(0.0, 0.0, 100.0, 20.0));
+        app.run(Command::SetFill {
+            shapes: vec![hsb],
+            fill: Fill::Fountain(Fountain::two(
+                FountainKind::Linear,
+                Color::Hsb { h: 0.0, s: 1.0, b: 1.0 },
+                Color::Hsb { h: 240.0, s: 1.0, b: 1.0 },
+                0.0,
+            )),
+        });
+        let lab = rect(&mut app, Rect::new(0.0, 30.0, 40.0, 50.0));
+        app.run(Command::SetFill {
+            shapes: vec![lab],
+            fill: Fill::Solid(Color::Lab { l: 50.0, a: 60.0, b: 30.0 }),
+        });
+        app.run(Command::SetOpacity {
+            shapes: vec![lab],
+            opacity: 0.5,
+        });
+        let mixed = rect(&mut app, Rect::new(0.0, 60.0, 100.0, 80.0));
+        app.run(Command::SetFill {
+            shapes: vec![mixed],
+            fill: Fill::Fountain(Fountain::two(
+                FountainKind::Linear,
+                Color::Hsb { h: 0.0, s: 1.0, b: 1.0 },
+                Color::rgb8(0, 0, 255),
+                0.0,
+            )),
+        });
+        let shadowed = rect(&mut app, Rect::new(120.0, 40.0, 140.0, 60.0));
+        app.run(Command::SetFill {
+            shapes: vec![shadowed],
+            fill: Fill::Solid(Color::rgb8(250, 250, 0)),
+        });
+        app.run(Command::SetShadow {
+            shapes: vec![shadowed],
+            shadow: Some(tracedraw_core::Shadow {
+                offset: tracedraw_core::geometry::Vec2::new(6.0, -6.0),
+                opacity: 1.0,
+                blur: 0.0,
+                color: Color::Cmyk {
+                    c: 0.0,
+                    m: 0.0,
+                    y: 0.0,
+                    k: 1.0,
+                },
+                ..Default::default()
+            }),
+        });
+        app.select(Vec::new());
+        let model = |app: &App, p: Point| app.sample_color_at(p, false).map(|c| c.model_name());
+        assert_eq!(model(&app, Point::new(5.0, 10.0)), Some("HSB"));
+        assert_eq!(model(&app, Point::new(20.0, 40.0)), Some("Lab"));
+        assert_eq!(model(&app, Point::new(5.0, 70.0)), Some("RGB"));
+        // The shadow alone, beside the object.
+        let off = app.sample_color_at(Point::new(143.0, 37.0), false);
+        assert_eq!(off.map(|c| c.model_name()), Some("CMYK"), "{off:?}");
     }
 
     /// An object with a Hue/Saturation/Lightness effect gives the colour
@@ -1273,6 +1907,49 @@ mod tests {
     /// Ctrl+click in Apply mode samples again, with either eyedropper,
     /// and changes nothing on the drawing; the colour eyedropper's
     /// Ctrl+Shift+click reads the outline first (#1302).
+    /// #4723: Shift pressed and let go alone switches Apply and Select;
+    /// Shift held through a click does not.
+    #[test]
+    fn a_shift_tap_switches_select_and_apply() {
+        let mut app = App::headless();
+        app.tool = crate::tools::Tool::ColorEyedropper;
+        app.eyedropper_color = Some(Color::rgb8(10, 20, 30));
+        app.eyedropper_apply = true;
+        let ctx = egui::Context::default();
+        let mut step = |app: &mut App, shift: bool, events: Vec<egui::Event>| {
+            let mods = egui::Modifiers {
+                shift,
+                ..Default::default()
+            };
+            let mut all = vec![egui::Event::ModifiersChanged(mods)];
+            all.extend(events);
+            let input = egui::RawInput {
+                events: all,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.eyedropper_shift_tap_frame(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        step(&mut app, true, Vec::new());
+        step(&mut app, false, Vec::new());
+        assert!(!app.eyedropper_apply, "to Select");
+        step(&mut app, true, Vec::new());
+        step(&mut app, false, Vec::new());
+        assert!(app.eyedropper_apply, "back to Apply");
+        // Shift with a key pressed meanwhile: no switch.
+        step(&mut app, true, Vec::new());
+        let key = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        step(&mut app, true, vec![key]);
+        step(&mut app, false, Vec::new());
+        assert!(app.eyedropper_apply, "kept");
+    }
+
     #[test]
     fn ctrl_click_samples_again_in_apply_mode() {
         let mut app = App::headless();
@@ -1568,6 +2245,50 @@ mod tests {
         assert_eq!(app.sample_picture_beneath(off), None);
     }
 
+    /// Tracing a photo: a plain click reads what the drawing shows there.
+    /// Inside an outline drawn over the photo (no fill) it is the photo's
+    /// colour; through a half transparent shape, the mix seen; on an
+    /// opaque shape, the shape's own colour, and Alt reads the photo
+    /// under it (#4083).
+    #[test]
+    fn a_plain_click_reads_what_shows_over_a_traced_photo() {
+        let mut app = App::headless();
+        let green = Color::rgb8(0, 160, 0);
+        let img = image::RgbaImage::from_pixel(40, 40, image::Rgba([0, 160, 0, 255]));
+        let id = app.place_image_at(img, None, None).expect("picture");
+        let b = app.doc().find_shape(id).unwrap().bounds();
+        let p = b.center();
+        // An outline only, over the photo.
+        let outline = rect(&mut app, b.inflate(-b.width() / 4.0, -b.height() / 4.0));
+        app.run(Command::SetFill {
+            shapes: vec![outline],
+            fill: Fill::None,
+        });
+        app.select(Vec::new());
+        assert_eq!(app.sample_color_at(p, false), Some(green));
+        // Filled red, half transparent: the mix shows.
+        app.run(Command::SetFill {
+            shapes: vec![outline],
+            fill: Fill::Solid(Color::rgb8(255, 0, 0)),
+        });
+        app.run(Command::SetOpacity {
+            shapes: vec![outline],
+            opacity: 0.5,
+        });
+        app.select(Vec::new());
+        let mixed = app.sample_color_at(p, false).expect("a colour");
+        assert_ne!(mixed, green);
+        assert_ne!(mixed, Color::rgb8(255, 0, 0));
+        // Opaque: the shape's colour; Alt reads the photo.
+        app.run(Command::SetOpacity {
+            shapes: vec![outline],
+            opacity: 1.0,
+        });
+        app.select(Vec::new());
+        assert_eq!(app.sample_color_at(p, false), Some(Color::rgb8(255, 0, 0)));
+        assert_eq!(app.sample_picture_beneath(p), Some(green));
+    }
+
     /// Pictures give their pixels: placed alone, in a group, inside a clip
     /// frame, and kept as JPEG bytes (#403: pictures gave no colour).
     #[test]
@@ -1851,6 +2572,60 @@ mod tests {
             app.sample_color_at(Point::new(50.0, 70.0), false),
             Some(Color::rgb8(200, 0, 0))
         );
+    }
+
+    /// #4166: a colour read from the picture that is selected (just
+    /// placed) is kept for Apply; the picture is left as it is.
+    #[test]
+    fn a_colour_read_from_the_selected_picture_is_kept_for_apply() {
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        let img = image::RgbaImage::from_pixel(20, 20, image::Rgba([255, 0, 0, 255]));
+        let pic = app.place_image_at(img, None, None).expect("picture");
+        let b = app.doc().find_shape(pic).unwrap().bounds();
+        let target = rect(&mut app, Rect::new(b.x1 + 10.0, b.y0, b.x1 + 20.0, b.y1));
+        app.select(vec![pic]);
+        let before = app.doc().find_shape(pic).unwrap().clone();
+        app.eyedropper_click(b.center(), false, false, false);
+        let red = Color::rgb8(255, 0, 0);
+        assert_eq!(app.eyedropper_color, Some(red));
+        assert!(app.eyedropper_apply);
+        let after = app.doc().find_shape(pic).unwrap();
+        assert_eq!(after.fill, before.fill, "the picture keeps its fill");
+        // Applied to the other object.
+        let c = app.doc().find_shape(target).unwrap().bounds().center();
+        app.eyedropper_click(c, false, false, false);
+        assert_eq!(
+            app.doc().find_shape(target).unwrap().fill,
+            Fill::Solid(red)
+        );
+    }
+
+    /// #4166: a see-through part of a picture reads as shown there (the
+    /// paper, here white), not as the hidden colour of its empty pixels;
+    /// a solid part reads its own colour.
+    #[test]
+    fn a_see_through_part_of_a_picture_reads_as_shown() {
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        // Left half solid blue, right half empty pixels holding red.
+        let img = image::RgbaImage::from_fn(20, 20, |x, _| {
+            if x < 10 {
+                image::Rgba([0, 0, 255, 255])
+            } else {
+                image::Rgba([255, 0, 0, 0])
+            }
+        });
+        let pic = app.place_image_at(img, None, None).expect("picture");
+        app.select(vec![]);
+        let b = app.doc().find_shape(pic).unwrap().bounds();
+        let left = Point::new(b.x0 + b.width() * 0.25, b.center().y);
+        let right = Point::new(b.x0 + b.width() * 0.75, b.center().y);
+        assert_eq!(app.sample_color_at(left, false), Some(Color::rgb8(0, 0, 255)));
+        let c = app.sample_color_at(right, false).expect("a colour");
+        assert_ne!(c, Color::rgb8(255, 0, 0), "{c:?}");
+        let [r, g, bl] = c.to_rgb8();
+        assert!(r > 240 && g > 240 && bl > 240, "{c:?}");
     }
 
     /// With objects selected, the colour sampled goes straight onto them

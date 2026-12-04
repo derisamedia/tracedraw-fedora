@@ -3,6 +3,7 @@
 //! run, the "still running" notice with Stop, the Macro Manager docker and
 //! the Macro Editor (Alt+F11). See docs/behavior/vba.md.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::macro_forms::{LiveControl, LiveForm};
@@ -78,6 +79,7 @@ pub fn frame(app: &mut App, ctx: &Context) {
     confirm(app, ctx);
     run_dialog(app, ctx);
     error_dialog(app, ctx);
+    skipped_dialog(app, ctx);
     running_notice(app, ctx);
     editor(app, ctx);
 }
@@ -328,6 +330,86 @@ fn error_dialog(app: &mut App, ctx: &Context) {
     }
 }
 
+/// The most steps the skipped list shows.
+const SKIPPED_SHOWN: usize = 12;
+
+/// After a run that kept going: what was skipped, each step opening the
+/// Macro Editor at its line (#4315).
+fn skipped_dialog(app: &mut App, ctx: &Context) {
+    if app.macros.error.is_some() || app.macros.run.is_some() {
+        return;
+    }
+    let Some((name, steps, project)) = app.macros.skipped.clone() else {
+        return;
+    };
+    let mut close = false;
+    let mut open: Option<(String, u32)> = None;
+    crate::ui::chrome::window(tr("macros.skipped_title")).show(ctx, |ui| {
+        ui.set_max_width(520.0);
+        ui.horizontal_top(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+            paint_icon(ui, r, 48);
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.add(egui::Label::new(trf("macros.skipped_heading", &[("name", &name)])).wrap());
+                ui.add_space(4.0);
+                let can_open = project < app.macros.projects.len();
+                for (e, times) in steps.iter().take(SKIPPED_SHOWN) {
+                    let mut text = e.description.clone();
+                    if *times > 1 {
+                        text.push_str(&format!(
+                            " ({})",
+                            trf("macros.skipped_times", &[("n", &times.to_string())])
+                        ));
+                    }
+                    let place = trf(
+                        "macros.error_where",
+                        &[
+                            ("m", &e.module),
+                            ("p", if e.procedure.is_empty() { "-" } else { &e.procedure }),
+                            ("l", &e.line.to_string()),
+                        ],
+                    );
+                    let r = ui.add(
+                        egui::Label::new(format!("• {text}\n   {place}"))
+                            .wrap()
+                            .sense(if can_open && !e.module.is_empty() {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            }),
+                    );
+                    if r.clicked() {
+                        open = Some((e.module.clone(), e.line));
+                    }
+                }
+                if steps.len() > SKIPPED_SHOWN {
+                    ui.label(
+                        RichText::new(trf(
+                            "macros.skipped_more",
+                            &[("n", &(steps.len() - SKIPPED_SHOWN).to_string())],
+                        ))
+                        .color(Tokens::text_dim()),
+                    );
+                }
+            });
+        });
+        if buttons(ui, &[tr("dialog.close")], 0).is_some() {
+            close = true;
+        }
+    });
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if esc || crate::ui::chrome::take_close_request(ctx) {
+        close = true;
+    }
+    if let Some((module, line)) = open {
+        app.macros.skipped = None;
+        app.edit_macro(project, &module, Some(line));
+    } else if close {
+        app.macros.skipped = None;
+    }
+}
+
 // ---------------------------------------------- warnings before a run
 
 fn confirm(app: &mut App, ctx: &Context) {
@@ -498,7 +580,7 @@ fn running_notice(app: &mut App, ctx: &Context) {
                         ui.spinner();
                     }
                     ui.label(trf("macros.still_running", &[("name", &name)]));
-                    if ui.button(tr("macros.stop")).clicked() {
+                    if ui.ibutton("macros.stop").clicked() {
                         stop = true;
                     }
                 });
@@ -599,6 +681,70 @@ fn control_rect(form: &LiveForm, i: usize, origin: Pos2) -> Rect {
         Vec2::new(c.width, c.height)
     };
     Rect::from_min_size(at, size * PX)
+}
+
+/// The order controls paint in: each container, then what sits in it,
+/// siblings in the form's order, so a frame drawn later covers an earlier
+/// one together with all its controls (#4610).
+fn paint_order(form: &LiveForm) -> Vec<usize> {
+    fn walk(form: &LiveForm, parent: Option<usize>, out: &mut Vec<usize>, seen: &mut [bool]) {
+        for (i, c) in form.controls.iter().enumerate() {
+            if c.parent == parent && !seen[i] {
+                seen[i] = true;
+                out.push(i);
+                walk(form, Some(i), out, seen);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(form.controls.len());
+    let mut seen = vec![false; form.controls.len()];
+    walk(form, None, &mut out, &mut seen);
+    // A control whose container is missing still draws.
+    for (i, s) in seen.iter().enumerate() {
+        if !s {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Whether a frame or multi-page among `later` (painted after control `i`,
+/// which they don't hold) covers the whole of it.
+fn covered(form: &LiveForm, later: &[usize], i: usize, rects: &[Rect]) -> bool {
+    later.iter().any(|&j| {
+        covers(form.controls[j].kind) && !is_inside(form, i, j) && rects[j].contains_rect(rects[i])
+    })
+}
+
+/// Containers that paint a solid face over what is under them.
+fn covers(kind: ControlKind) -> bool {
+    matches!(kind, ControlKind::Frame | ControlKind::MultiPage)
+}
+
+/// Whether control `i` sits, at any depth, in control `j`.
+fn is_inside(form: &LiveForm, i: usize, j: usize) -> bool {
+    let mut p = form.controls[i].parent;
+    while let Some(k) = p {
+        if k == j {
+            return true;
+        }
+        p = form.controls[k].parent;
+    }
+    false
+}
+
+/// The room container `j` (at `rect`) gives what sits in it.
+fn container_inner(form: &LiveForm, j: usize, rect: Rect) -> Rect {
+    match form.controls[j].kind {
+        ControlKind::Frame => Rect::from_min_max(
+            Pos2::new(rect.left() + PX, rect.top() + 7.0 * PX),
+            rect.max - Vec2::splat(PX),
+        ),
+        ControlKind::MultiPage => {
+            Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 18.0 * PX), rect.max)
+        }
+        _ => rect,
+    }
 }
 
 fn font(c: &LiveControl) -> egui::FontId {
@@ -812,23 +958,22 @@ fn forms(app: &mut App, ctx: &Context) {
 
 fn draw_controls(ui: &mut Ui, form: &LiveForm, origin: Pos2, acts: &mut FormActions) {
     let id = form.id;
-    // Containers first so what sits inside draws over them.
-    let mut order: Vec<usize> = (0..form.controls.len()).collect();
-    let depth = |mut i: usize| {
-        let mut d = 0;
-        while let Some(p) = form.controls[i].parent {
-            d += 1;
-            i = p;
-        }
-        d
-    };
-    order.sort_by_key(|i| depth(*i));
-    for i in order {
-        if !form.shows(i) {
+    let order: Vec<usize> = paint_order(form)
+        .into_iter()
+        .filter(|i| form.shows(*i))
+        .collect();
+    let rects: Vec<Rect> = (0..form.controls.len())
+        .map(|i| control_rect(form, i, origin))
+        .collect();
+    for (k, &i) in order.iter().enumerate() {
+        let c = &form.controls[i];
+        let rect = rects[i];
+        // A frame or multi-page drawn later that covers the whole control
+        // hides it, as a form whose code moves one frame over another to
+        // switch between them (#4610).
+        if covered(form, &order[k + 1..], i, &rects) {
             continue;
         }
-        let c = &form.controls[i];
-        let rect = control_rect(form, i, origin);
         let name = c.name.as_str();
         let enabled = c.enabled;
         let focus_wanted = form
@@ -846,6 +991,13 @@ fn draw_controls(ui: &mut Ui, form: &LiveForm, origin: Pos2, acts: &mut FormActi
         );
         if !enabled {
             cui.disable();
+        }
+        // What sits in a frame or a page is cut at its edges.
+        let mut p = c.parent;
+        while let Some(j) = p {
+            let inner = container_inner(form, j, rects[j]);
+            cui.set_clip_rect(cui.clip_rect().intersect(inner));
+            p = form.controls[j].parent;
         }
         let resp: Option<egui::Response> =
             Some(&mut cui).and_then(|ui| -> Option<egui::Response> {
@@ -932,13 +1084,12 @@ fn draw_controls(ui: &mut Ui, form: &LiveForm, origin: Pos2, acts: &mut FormActi
                         let r = rect.shrink2(Vec2::new(0.0, 0.0));
                         let top = r.top() + 6.0 * PX;
                         let frame = Rect::from_min_max(Pos2::new(r.left(), top), r.max);
-                        if let Some(b) = c.back {
-                            ui.painter().rect_filled(
-                                frame,
-                                0.0,
-                                color(Some(b), Color32::TRANSPARENT),
-                            );
-                        }
+                        // A frame is opaque: one moved over another hides it.
+                        ui.painter().rect_filled(
+                            frame,
+                            0.0,
+                            color(c.back.or(form.back), Color32::from_rgb(0xF0, 0xF0, 0xF0)),
+                        );
                         ui.painter().rect_stroke(
                             frame,
                             2.0,
@@ -1398,7 +1549,7 @@ pub fn manager(app: &mut App, ui: &mut Ui) {
     let mut act: Option<&str> = None;
     ui.horizontal_wrapped(|ui| {
         if ui
-            .button(tr("macros.load"))
+            .ibutton("macros.load")
             .rich_tip(tr("macros.load_hint"))
             .clicked()
         {
@@ -1407,7 +1558,7 @@ pub fn manager(app: &mut App, ui: &mut Ui) {
         if ui
             .add_enabled(
                 chosen_macro.is_some() && !running,
-                egui::Button::new(tr("macros.run")),
+                crate::ui::btn_icons::Ib::new("macros.run"),
             )
             .rich_tip(crate::ui::tips::keyed("macros.run"))
             .rich_disabled_tip(crate::ui::tips::keyed("macros.run"))
@@ -1417,14 +1568,14 @@ pub fn manager(app: &mut App, ui: &mut Ui) {
         }
         if running
             && ui
-                .button(tr("macros.stop"))
+                .ibutton("macros.stop")
                 .rich_tip(crate::ui::tips::keyed("macros.stop"))
                 .clicked()
         {
             act = Some("stop");
         }
         if ui
-            .add_enabled(chosen.is_some(), egui::Button::new(tr("macros.edit")))
+            .add_enabled(chosen.is_some(), crate::ui::btn_icons::Ib::new("macros.edit"))
             .rich_tip(crate::ui::tips::keyed("macros.edit"))
             .rich_disabled_tip(crate::ui::tips::keyed("macros.edit"))
             .clicked()
@@ -1432,7 +1583,7 @@ pub fn manager(app: &mut App, ui: &mut Ui) {
             act = Some("edit");
         }
         if ui
-            .add_enabled(chosen.is_some(), egui::Button::new(tr("macros.rename")))
+            .add_enabled(chosen.is_some(), crate::ui::btn_icons::Ib::new("macros.rename"))
             .rich_tip(crate::ui::tips::keyed("macros.rename"))
             .rich_disabled_tip(crate::ui::tips::keyed("macros.rename"))
             .clicked()
@@ -1442,7 +1593,7 @@ pub fn manager(app: &mut App, ui: &mut Ui) {
         if ui
             .add_enabled(
                 chosen.is_some() && !running,
-                egui::Button::new(tr("macros.unload")),
+                crate::ui::btn_icons::Ib::new("macros.unload"),
             )
             .rich_tip(crate::ui::tips::keyed("macros.unload"))
             .rich_disabled_tip(crate::ui::tips::keyed("macros.unload"))
@@ -1451,7 +1602,18 @@ pub fn manager(app: &mut App, ui: &mut Ui) {
             act = Some("unload");
         }
         if ui
-            .add_enabled(chosen.is_some(), egui::Button::new(tr("macros.export")))
+            .add_enabled(
+                chosen.is_some() && !running,
+                crate::ui::btn_icons::Ib::new("macros.delete"),
+            )
+            .rich_tip(crate::ui::tips::keyed("macros.delete"))
+            .rich_disabled_tip(crate::ui::tips::keyed("macros.delete"))
+            .clicked()
+        {
+            act = Some("delete");
+        }
+        if ui
+            .add_enabled(chosen.is_some(), crate::ui::btn_icons::Ib::new("macros.export"))
             .rich_tip(crate::ui::tips::keyed("macros.export"))
             .rich_disabled_tip(crate::ui::tips::keyed("macros.export"))
             .clicked()
@@ -1494,6 +1656,53 @@ pub fn manager(app: &mut App, ui: &mut Ui) {
             Some(false) => app.macros.renaming = None,
             None => {}
         }
+    }
+    // Delete the chosen project, module or macro, once confirmed (#4409).
+    if let Some((p, m, n)) = app.macros.deleting.clone() {
+        let what = match (&m, &n) {
+            (_, Some(n)) => n.clone(),
+            (Some(m), None) => m.clone(),
+            _ => app
+                .macros
+                .projects
+                .get(p)
+                .map(|x| x.name().to_string())
+                .unwrap_or_default(),
+        };
+        let mut done = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(trf("macros.delete_confirm", &[("n", &what)]));
+            if ui
+                .add(crate::ui::btn_icons::Ib::new("macros.delete"))
+                .rich_tip(crate::ui::tips::keyed("macros.delete"))
+                .clicked()
+            {
+                done = Some(true);
+            }
+            if ui
+                .button(tr("dialog.cancel"))
+                .rich_tip(crate::ui::tips::keyed("macros.rename_cancel"))
+                .clicked()
+            {
+                done = Some(false);
+            }
+        });
+        match done {
+            Some(true) => {
+                app.macros.deleting = None;
+                delete_chosen(app, p, m, n);
+            }
+            Some(false) => app.macros.deleting = None,
+            None => {}
+        }
+    }
+    // Keep going past what TraceDraw cannot do (#4315).
+    if ui
+        .checkbox(&mut app.settings.macros_keep_going, tr("macros.keep_going"))
+        .rich_tip(tr("macros.keep_going_hint"))
+        .changed()
+    {
+        app.save_settings();
     }
     ui.separator();
     if app.macros.projects.is_empty() {
@@ -1663,12 +1872,43 @@ pub fn manager(app: &mut App, ui: &mut Ui) {
                 app.shortcut_editor.entries.clear();
             }
         }
+        "delete" => app.macros.deleting = chosen,
         "export" => {
             if let Some((p, m, _)) = chosen {
                 app.export_macros(p, m.as_deref());
             }
         }
         _ => {}
+    }
+}
+
+/// Delete what the manager has chosen: a whole project (as Unload does),
+/// a module, or one macro (#4409).
+pub(crate) fn delete_chosen(app: &mut App, p: usize, m: Option<String>, n: Option<String>) {
+    let Some(m) = m else {
+        app.macros.remove(p);
+        app.macros.chosen = None;
+        if app.macros.editor.as_ref().is_some_and(|e| e.project == p) {
+            app.macros.editor = None;
+        }
+        app.shortcut_editor.entries.clear();
+        return;
+    };
+    match app.macros.delete_part(p, &m, n.as_deref()) {
+        Ok(()) => {
+            app.macros.chosen = Some((p, Some(m.clone()), None)).filter(|_| n.is_some());
+            if app
+                .macros
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.project == p && e.module.eq_ignore_ascii_case(&m))
+            {
+                app.macros.editor = None;
+            }
+            app.shortcut_editor.entries.clear();
+            app.status = trf("macros.deleted", &[("n", n.as_deref().unwrap_or(&m))]);
+        }
+        Err(e) => app.status = e,
     }
 }
 
@@ -1886,26 +2126,26 @@ fn editor(app: &mut App, ctx: &Context) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(ed.dirty, egui::Button::new(tr("macros.save")))
+                    .add_enabled(ed.dirty, crate::ui::btn_icons::Ib::new("macros.save"))
                     .rich_tip("Ctrl+S")
                     .clicked()
                 {
                     act = Some("save");
                 }
                 if ui
-                    .add_enabled(!running, egui::Button::new(tr("macros.run_sub")))
+                    .add_enabled(!running, crate::ui::btn_icons::Ib::new("macros.run_sub"))
                     .rich_tip(tr("macros.run_sub_hint"))
                     .clicked()
                 {
                     act = Some("run");
                 }
-                if running && ui.button(tr("macros.stop")).clicked() {
+                if running && ui.ibutton("macros.stop").clicked() {
                     act = Some("stop");
                 }
                 ui.separator();
                 ui.label(tr("macros.find"));
                 let r = ui.add(egui::TextEdit::singleline(&mut ed.find).desired_width(160.0));
-                if ui.button(tr("macros.find_next")).clicked()
+                if ui.ibutton("macros.find_next").clicked()
                     || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
                     act = Some("find");
@@ -1935,14 +2175,14 @@ fn editor(app: &mut App, ctx: &Context) {
                 }
                 ui.separator();
                 if ui
-                    .selectable_label(ed.show_report, tr("convert.check"))
+                    .iselectable(ed.show_report, "convert.check")
                     .rich_tip(tr("convert.check_hint"))
                     .clicked()
                 {
                     act = Some(if ed.show_report { "hide_report" } else { "check" });
                 }
                 if ui
-                    .button(tr("convert.fix"))
+                    .ibutton("convert.fix")
                     .rich_tip(tr("convert.fix_hint"))
                     .clicked()
                 {
@@ -1951,7 +2191,7 @@ fn editor(app: &mut App, ctx: &Context) {
                 if ed.js_tab {
                     ui.separator();
                     if ui
-                        .button(tr("convert.convert_again"))
+                        .ibutton("convert.convert_again")
                         .rich_tip(tr("convert.convert_again_hint"))
                         .clicked()
                     {
@@ -1973,7 +2213,7 @@ fn editor(app: &mut App, ctx: &Context) {
                     if ui
                         .add_enabled(
                             !running && !ed.js_run.is_empty(),
-                            egui::Button::new(tr("convert.run_js")),
+                            crate::ui::btn_icons::Ib::new("convert.run_js"),
                         )
                         .rich_tip(tr("convert.run_js_hint"))
                         .clicked()
@@ -1981,14 +2221,14 @@ fn editor(app: &mut App, ctx: &Context) {
                         act = Some("run_js");
                     }
                     if ui
-                        .add_enabled(!ed.js.is_empty(), egui::Button::new(tr("convert.save_js")))
+                        .add_enabled(!ed.js.is_empty(), crate::ui::btn_icons::Ib::new("convert.save_js"))
                         .rich_tip(tr("convert.save_js_hint"))
                         .clicked()
                     {
                         act = Some("save_js");
                     }
                     if ui
-                        .add_enabled(!ed.js.is_empty(), egui::Button::new(tr("convert.to_scripts")))
+                        .add_enabled(!ed.js.is_empty(), crate::ui::btn_icons::Ib::new("convert.to_scripts"))
                         .rich_tip(tr("convert.to_scripts_hint"))
                         .clicked()
                     {
@@ -2433,6 +2673,69 @@ mod tests {
             let tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id));
             assert_eq!(tex.map(|t| t.size()), Some([16, 16]), "{name}");
         }
+    }
+
+    /// A form that moves one frame over another to switch between them
+    /// (#4610): each frame paints with its own controls, and the frame
+    /// moved on top hides the one under it.
+    #[test]
+    fn a_frame_moved_over_another_hides_it() {
+        use tracedraw_vba_project::{Control, Form};
+        let mut form = Form {
+            name: "F".into(),
+            width: 200.0,
+            height: 220.0,
+            enabled: true,
+            ..Form::default()
+        };
+        let mut push = |kind, name: &str, left, w, h, parent: Option<usize>| {
+            let mut c = Control::new(kind, name);
+            c.left = left;
+            c.top = 6.0;
+            c.width = w;
+            c.height = h;
+            match parent {
+                Some(p) => form.controls[p].children.push(c),
+                None => form.controls.push(c),
+            }
+        };
+        push(ControlKind::Frame, "Frame1", 6.0, 180.0, 200.0, None);
+        push(ControlKind::Frame, "Frame2", 200.0, 180.0, 200.0, None);
+        push(
+            ControlKind::CommandButton,
+            "Next",
+            10.0,
+            40.0,
+            20.0,
+            Some(0),
+        );
+        push(ControlKind::Label, "Photos", 10.0, 40.0, 20.0, Some(1));
+        let mut live = LiveForm::from_model(1, "F", Some(&form));
+        let names = |live: &LiveForm, order: &[usize]| -> Vec<String> {
+            order
+                .iter()
+                .map(|i| live.controls[*i].name.clone())
+                .collect()
+        };
+        let order = paint_order(&live);
+        assert_eq!(names(&live, &order), ["Frame1", "Next", "Frame2", "Photos"]);
+        let hidden = |live: &LiveForm| -> Vec<String> {
+            let rects: Vec<Rect> = (0..live.controls.len())
+                .map(|i| control_rect(live, i, Pos2::ZERO))
+                .collect();
+            let order = paint_order(live);
+            let mut out = Vec::new();
+            for (k, &i) in order.iter().enumerate() {
+                if covered(live, &order[k + 1..], i, &rects) {
+                    out.push(live.controls[i].name.clone());
+                }
+            }
+            out
+        };
+        assert!(hidden(&live).is_empty());
+        // The form's code: Frame2.Left = 6.
+        live.control_mut("Frame2").unwrap().left = 6.0;
+        assert_eq!(hidden(&live), ["Frame1", "Next"]);
     }
 
     /// A form takes the room of its size, however many controls it has

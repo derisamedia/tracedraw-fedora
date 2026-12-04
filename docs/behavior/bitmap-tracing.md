@@ -37,6 +37,20 @@ with the last trace's settings, no dialog), Open Last Trace Settings
 presets; a bitmap's right-click menu has the same (#452, `ops2::tests::the_last_trace_can_be_repeated_and_reopened`).
 The last trace is kept for the session.
 
+The menus list one preset for each kind of picture, and the dialog each
+opens lists them all in its Image type list (#5085): Outline has Line
+Art, Logo and Photo (High Detail); Centerline has Technical Drawing and
+Sketch. Automatic (Quick Trace) needs no choice:
+it takes the settings from the picture (see Photos below). The Trace
+button of a bitmap's property bar lists the same in groups: Quick Trace
+and Quick Silhouette Trace, then Outline and Centerline under their
+names. Each entry has a picture of the kind of result it gives (a black
+shape, a ring in black and white, two flat colours, a framed landscape,
+hairlines over a square and circle, drawn wavy lines) and a tip saying
+what it is for, in the property bar's list, Image > Trace, the
+right-click menu and the dialog's Image type list
+(`ui::menus::tests::every_trace_entry_has_its_own_picture_and_a_description`).
+
 ### Progress window
 
 Automatic, Repeat Last Trace and the dialog's OK (when its preview has
@@ -541,6 +555,53 @@ Corners are found on the polygon of each lightly smoothed border
   does not bend on, whatever the other does (the corner where the stem
   of a B meets its top).
 
+## Even curves
+
+A picture traced as it is (not enlarged first, Geometric shapes off)
+has its borders drawn by `trace_smooth`, so a clean drawing comes out
+with about as many nodes as it was drawn with, whatever its size in
+pixels (#5087).
+
+- **Edges placed by the picture.** A border walked along the pixels is
+  a staircase. Each of its points is moved across the border to where
+  the picture is half way between what it shows on the one side and on
+  the other, looked at point by point two pixels either way (colour and
+  opacity together, so the edge of a shape on nothing counts). An
+  anti-aliased edge is placed to a few hundredths of a pixel this way. A
+  point that shows no plain step moves as its neighbours do; a border
+  the picture places at fewer than half its points stays; the two ends
+  of an open border stay, since other borders end there.
+- **Hard edges.** A picture drawn without anti-aliasing is traced on
+  its own pixel grid, and its stair steps are taken out by their shape:
+  a slanted line is a row of treads of nearly one length with risers a
+  pixel high, and it runs through the middle of each, so every such run
+  gives its middle; a long run beside short steps gives its two ends;
+  the corner between two runs of two pixels or more is a corner of the
+  drawing and stays.
+- **Sharp corners.** Besides the corners found for small soft pictures
+  (Corners, above), a point is a corner when the border turns there by
+  the corner angle or more than its two sides, each nearly straight over
+  four pixels, would turn by themselves: an arc, however tight, is none.
+  The corner is put where its two sides meet.
+- **Fewest pieces.** Each stretch between two corners is drawn with the
+  cheapest chain of straight lines and curves that stays within the
+  tolerance, chosen for the whole stretch at once. Every curve leaves
+  and arrives along the border's own direction there (the slope of the
+  points five pixels either side), so pieces meet smoothly. A straight
+  line costs less than a curve, two lines in a row more: a straight
+  side stays a line and an arc is never drawn in short lines. One curve
+  turns a little over a quarter turn at most, so circles stay round.
+- **Specks along edges.** A patch of a few pixels between two regions
+  whose colour is a shade of one of them (the rings a compressed
+  picture shows beside a strong edge) joins that region. A patch with
+  one colour all round it, or with a colour of its own, stays.
+
+Centreline traces use the same pieces: the skeleton's stair corners
+are thinned away, lines are walked both ways from where they start and
+carried on to the line they run into (branches meet, loops close),
+spurs shorter than the stroke is wide are dropped, and each line is
+smoothed by a share of the stroke width between its sharp corners.
+
 ## Enlarged pictures
 
 `Settings::pixel_scale` says how many pixels of the picture make one
@@ -746,6 +807,65 @@ region of its own closing the letter).
 - The cleaning of edges, fringes and specks runs at every detail, 100
   included.
 
+## Geometric shapes
+
+The Geometric shapes box (Settings tab, under Image; outline only, off
+at first) is for logos and drawn shapes. Off, the trace is exactly as
+described above. On (`trace::Settings::geometric`, code in
+`trace_shapes.rs`):
+
+1. Pre-processing: the thin bands of other colours a compressed picture
+   leaves along an edge between two colours go, at most 2.5 px of the
+   art thick, whatever their colour, as long as they are no more than
+   40 (luma) darker than the darker side or lighter than the lighter
+   one (an outline drawn between the two stays). This runs with the
+   cleaning of fringes and again after the ends are settled, so the
+   edge of a shape with the colour beside it is one border all round.
+   Noise is taken out as the detail asks, no more (a further pass ate
+   small print), and the picture is enlarged only when Enlarge small
+   pictures first is on.
+2. Every border is fitted faithfully (see "Faithful fit and the
+   check"), picture enlarged or not: sides that run straight are exact
+   lines, bends are arcs, corners between straight sides are sharp at
+   the crossing of their lines, and lines within a degree and a half of
+   level or upright are set level or upright.
+3. Symmetry: a ring all round one region (no third colour on it), at
+   least 8 px of the art across each way and up to 6000 points long,
+   is mirrored across the upright and then the level line through its
+   centroid. When every mirrored point lies within 1 px of the ring
+   (root mean square 0.35 px or less), each point moves half way to
+   the mirror image of the nearest point on the ring, so the ring is
+   exactly symmetric before it is fitted.
+4. Whole shapes: such a ring, at least 4 px of the art across its
+   narrow side, is measured against a whole circle (the centroid of its
+   area, the mean distance from it), a whole ellipse (axes and turn from
+   the second moments of its area: semi-axes twice the square roots of
+   their eigenvalues) and a whole rectangle (turned the way its sides
+   run, the length-weighted mean of four times each piece's angle; as
+   wide and high as they reach; the corner radius with the least root
+   mean square of the signed distance, a radius under 0.5 px being a
+   square corner). The tolerance is 0.75 px of the art or 1.2 % of the
+   shape's size, whichever is more; 95 % of the fitted curve's points
+   must lie within it, none further than 2.5 times it (a speck of noise
+   on the edge), the root mean square within 45 % of it, and the same
+   for the border's own points with 0.5 px more. The shape must also
+   cover the area the border holds, give or take the tolerance along
+   its outline: the outline of a thin open ring runs near a circle all
+   along but holds next to nothing, and stays as it is. Of the shapes that pass, the simplest wins:
+   circle, ellipse, rectangle, rounded rectangle. A shape within 1.5
+   degrees of level or upright is set level or upright. The circle and
+   the ellipse are four cubics, the rounded rectangle four lines and
+   four quarter circles.
+
+All of this works on the shared borders, before the regions' rings are
+put together from them, so two colours side by side still meet along
+one curve with no gap: a dot inside a badge is one circle, the dot's
+outline and the hole in the badge.
+
+Vectorizing by an outside service with the user's own key is the Trace
+with AI button of the same dialog (`behavior/ai-vectorize.md`); it is
+nothing is sent until it is pressed.
+
 ## Gradients
 
 In flat art, the bands the colour reduction cuts a blend into are one
@@ -769,6 +889,48 @@ on the Colors tab makes its region flat.
 Logo: detail 75, smoothing 20, 16 colours (50, 25, 8 before: letters
 melted and slogans were lost). Detailed logo: detail 90, smoothing 15,
 32 colours (75, 20, 24 before).
+
+## Photos
+
+A picture counts as a photo (`trace::is_photo`) when its eight commonest
+colours (of 4096, sixteen steps a channel) hold less than half of its
+opaque pixels and at least a quarter of them differ a little (4 to 39
+in a channel) from the pixel beside them: many colours and grain. A
+drawing of flat colours fails the first, a smooth gradient the second.
+At most about 160,000 pixels are looked at, evenly spread.
+
+- The Optimized preset, which Quick Trace uses, traces a photo with the
+  colours and smoothing of Photo (High Detail) (96 colours, smoothing
+  15), unless its colours or colour mode were changed
+  (`trace::photo_tests::the_automatic_preset_takes_photo_colours_for_a_photo`).
+- Before the colours are chosen the grain is evened out, at a detail
+  under the one that keeps noise and when the picture is not enlarged:
+  twice, each pixel becomes the mean of the pixels within two of it
+  that are within 24 of it in every channel, so a surface becomes one
+  colour and the edge between two surfaces stays as sharp as it was
+  (`evening_removes_grain_and_keeps_edges`). Drawings are left as they
+  are: evening them moved their edges.
+- Remove > Background colour, found automatically, removes nothing from
+  a photo: its pale backdrop is part of the picture and removing it
+  left holes all over (`a_photo_keeps_its_backdrop`). A background
+  colour specified in the dialog is still removed.
+
+## Compressed drawings
+
+A picture that is no photo yet has at least 7% of grainy pixels is a
+drawing saved with lossy compression (`trace::is_compressed`). Beside
+its strong edges it carries ripples that become specks of their own
+colour. When it is not enlarged, a patch small enough to be a speck
+with one colour all round it joins that colour when another colour
+lies within 6 pixels of its box, the patch is no more unlike its
+surround than 0.8 times what that colour is, and it differs from its
+surround along the line to that colour (at most half of the difference
+off it; a difference under 24 has no direction and counts as a shade).
+The glint in an eye, brighter than anything near it, a dot of a hue of
+its own and a speck far from every edge stay
+(`ripples_beside_an_edge_join_what_surrounds_them`). A drawing saved at
+quality 40 traced with Logo went from 2440 nodes to about 2100, with
+Clipart from 1792 to about 1530.
 
 ## Best settings (Optimized, Best optimization)
 
@@ -799,6 +961,17 @@ polylines, smoothed (Catmull-Rom) and output as curves with a stroke
 width equal to the mean local thickness.
 
 ## Checks
+
+- `trace::tests::geometric_shapes_draw_true_circles_and_rounded_rectangles`:
+  a noisy logo (a red dot, a blue badge with rounded corners holding a
+  green dot) traced with Geometric shapes: the dots are four cubics
+  within 0.35 px of true circles, the badge is exactly as wide and high
+  as drawn with four rounded corners, no page shows between the green
+  dot and the badge, and the box is off at first.
+- `trace_shapes::tests`: rough circles, turned ellipses, rounded badges
+  and turned squares made whole; stars, a bitten circle, tiny dots and
+  the outline of an open ring left alone; the whole shape runs the same way round; a nearly
+  symmetric ring made symmetric and a lopsided one left alone.
 
 - `pick_drag_tests::the_trace_preview_follows_a_slider_without_a_button`:
   a click on the Detail slider changes the value and the trace on show

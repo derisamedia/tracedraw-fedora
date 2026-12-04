@@ -96,8 +96,14 @@ step count, side and end colours, and the steps the file stores go
   inside one (To centre and Both stay as they are); the distance from the start
   is `steps * offset` (the steps kept, the offset following). The
   contour is drawn live while dragging; one undo step.
-- A click selects the object under the pointer (or nothing). Bitmaps get
-  no contour.
+- A click selects the object under the pointer (or nothing).
+- A picture takes a contour (#3245): with see-through pixels the steps go
+  round its opaque pixels (read at most 512 cells along its longer side,
+  a cell opaque when any pixel in it is at least half opaque, steps
+  straightened within 0.75 of a cell, specks under 4 cells left out),
+  otherwise round its box; they are filled from white toward the last
+  step's colour (`live::tests::a_picture_takes_its_contour_round_what_shows`,
+  `contour_tool::tests::a_picture_takes_a_contour`).
 - A group takes a contour (#3245): the steps go round the area its
   objects cover as one (their union, so overlapping objects make one
   outline), in the fill and outline of the first object in it that has a
@@ -145,7 +151,7 @@ pixels more when that is larger, #2731):
   is offered for a selected group too; it was not, so a group seemed
   unable to take a contour from the bar (d#3667). Copy Contour From...
   waits for a click on another object and gives the selected objects
-  its contour, as Object > Copy Effect > Contour From does; a right
+  its contour, as Object > Effects > Copy Effect > Contour From does; a right
   click cancels (d#3667,
   `contour_bar::tests::a_group_is_offered_apply_and_a_contour_can_be_copied`).
 - Object > Break Contour Group Apart (Ctrl+K, and the right-click

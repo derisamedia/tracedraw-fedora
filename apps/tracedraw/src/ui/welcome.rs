@@ -1,6 +1,7 @@
 //! Welcome Screen: Get Started (new, open, recent documents), Workspace,
 //! What's New, Learn, Templates.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::{App, WelcomeTab};
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
@@ -27,64 +28,64 @@ pub(crate) const HISTORY_LEN: usize = 10;
 /// version being built.
 pub(crate) const RELEASES: &[Release] = &[
     Release {
-        version: "0.51.1",
-        date: "2026-11-23",
-        title: "welcome.news.v0_51_1_title",
-        body: "welcome.news.v0_51_1_body",
+        version: "0.58.0",
+        date: "2026-12-04",
+        title: "welcome.news.v0_58_0_title",
+        body: "welcome.news.v0_58_0_body",
     },
     Release {
-        version: "0.51.0",
-        date: "2026-11-23",
-        title: "welcome.news.v0_51_0_title",
-        body: "welcome.news.v0_51_0_body",
+        version: "0.57.1",
+        date: "2026-12-02",
+        title: "welcome.news.v0_57_1_title",
+        body: "welcome.news.v0_57_1_body",
     },
     Release {
-        version: "0.50.3",
-        date: "2026-11-22",
-        title: "welcome.news.v0_50_3_title",
-        body: "welcome.news.v0_50_3_body",
+        version: "0.57.0",
+        date: "2026-12-02",
+        title: "welcome.news.v0_57_0_title",
+        body: "welcome.news.v0_57_0_body",
     },
     Release {
-        version: "0.50.2",
-        date: "2026-11-21",
-        title: "welcome.news.v0_50_2_title",
-        body: "welcome.news.v0_50_2_body",
+        version: "0.56.0",
+        date: "2026-12-01",
+        title: "welcome.news.v0_56_0_title",
+        body: "welcome.news.v0_56_0_body",
     },
     Release {
-        version: "0.50.1",
-        date: "2026-11-21",
-        title: "welcome.news.v0_50_1_title",
-        body: "welcome.news.v0_50_1_body",
+        version: "0.55.1",
+        date: "2026-12-01",
+        title: "welcome.news.v0_55_1_title",
+        body: "welcome.news.v0_55_1_body",
     },
     Release {
-        version: "0.50.0",
-        date: "2026-11-21",
-        title: "welcome.news.v0_50_0_title",
-        body: "welcome.news.v0_50_0_body",
+        version: "0.55.0",
+        date: "2026-12-01",
+        title: "welcome.news.v0_55_0_title",
+        body: "welcome.news.v0_55_0_body",
     },
     Release {
-        version: "0.49.0",
-        date: "2026-11-19",
-        title: "welcome.news.v0_49_0_title",
-        body: "welcome.news.v0_49_0_body",
+        version: "0.54.1",
+        date: "2026-11-30",
+        title: "welcome.news.v0_54_1_title",
+        body: "welcome.news.v0_54_1_body",
     },
     Release {
-        version: "0.48.0",
-        date: "2026-11-16",
-        title: "welcome.news.v0_48_0_title",
-        body: "welcome.news.v0_48_0_body",
+        version: "0.54.0",
+        date: "2026-11-30",
+        title: "welcome.news.v0_54_0_title",
+        body: "welcome.news.v0_54_0_body",
     },
     Release {
-        version: "0.47.0",
-        date: "2026-11-16",
-        title: "welcome.news.v0_47_0_title",
-        body: "welcome.news.v0_47_0_body",
+        version: "0.53.0",
+        date: "2026-11-26",
+        title: "welcome.news.v0_53_0_title",
+        body: "welcome.news.v0_53_0_body",
     },
     Release {
-        version: "0.46.0",
-        date: "2026-11-14",
-        title: "welcome.news.v0_46_0_title",
-        body: "welcome.news.v0_46_0_body",
+        version: "0.52.0",
+        date: "2026-11-24",
+        title: "welcome.news.v0_52_0_title",
+        body: "welcome.news.v0_52_0_body",
     },
 ];
 
@@ -298,7 +299,10 @@ fn start_buttons(app: &mut App, ui: &mut Ui) {
 /// on its own except on a `phone`, whose whole page scrolls.
 fn recent_documents(app: &mut App, ui: &mut Ui, phone: bool) {
     ui.strong(tr("welcome.recent_documents"));
-    let recent = app.settings.recent_files.clone();
+    // As many as Options > General keeps (#4608); a lower number set
+    // there leaves out the oldest until the list is next written.
+    let kept = app.settings.recent_documents_kept();
+    let recent: Vec<_> = app.settings.recent_files.iter().take(kept).cloned().collect();
     if recent.is_empty() {
         ui.label(egui::RichText::new(tr("welcome.no_recent")).color(Tokens::text_dim()));
     }
@@ -605,11 +609,19 @@ fn recent_row(app: &mut App, ui: &mut Ui, path: &std::path::Path, look: &RowLook
             action = RecentAction::Remove;
         }
     }
-    resp.context_menu(|ui| {
-        if ui
-            .button(tr("welcome.remove_recent"))
-            .rich_tip(crate::ui::tips::keyed("welcome.remove_recent"))
-            .clicked()
+    crate::ui::context_menus::filter_popup(
+        egui::Popup::context_menu(&resp),
+        &app.settings.context_menus,
+        "recent_file",
+    )
+    .show(|ui| {
+        let _menu =
+            crate::ui::context_menus::Scope::new(&app.settings.context_menus, "recent_file");
+        if crate::ui::context_menus::show_item(ui, "welcome.remove_recent")
+            && ui
+                .ibutton("welcome.remove_recent")
+                .rich_tip(crate::ui::tips::keyed("welcome.remove_recent"))
+                .clicked()
         {
             action = RecentAction::Remove;
             ui.close();
@@ -662,12 +674,12 @@ fn workspace(app: &mut App, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     if ui
                         .selectable_label(
-                            app.workspace == ws,
+                            app.workspace == ws && !app.custom_workspace_on,
                             egui::RichText::new(tr(key)).size(13.0),
                         )
                         .clicked()
                     {
-                        app.set_workspace(ws);
+                        app.pick_workspace(ws);
                         app.save_settings();
                     }
                     ui.label(
@@ -677,6 +689,26 @@ fn workspace(app: &mut App, ui: &mut Ui) {
                     );
                 });
             }
+            // The everyday commands and tools only, or all of them (#4569).
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let mut simple = app.settings.simple_interface;
+                if ui
+                    .checkbox(
+                        &mut simple,
+                        egui::RichText::new(tr("menu.window.simple_interface")).size(13.0),
+                    )
+                    .changed()
+                {
+                    app.settings.simple_interface = simple;
+                    app.save_settings();
+                }
+                ui.label(
+                    egui::RichText::new(tr("welcome.simple_interface_desc"))
+                        .color(Tokens::text_dim())
+                        .size(11.0),
+                );
+            });
             ui.add_space(12.0);
             ui.strong(tr("options.language"));
             let current = crate::i18n::language();
@@ -761,12 +793,12 @@ fn templates(app: &mut App, ui: &mut Ui) {
                 }
             }
             ui.add_space(6.0);
-            if ui.button(tr("tpl.more")).clicked() {
+            if ui.ibutton("tpl.more").clicked() {
                 app.open_template_dialog();
             }
             ui.add_space(12.0);
             ui.strong(tr("welcome.my_templates"));
-            if ui.button(tr("welcome.open_template")).clicked() {
+            if ui.ibutton("welcome.open_template").clicked() {
                 crate::files::Dialog::new()
                     .add_filter("TraceDraw template", &["tdt", "tdraw"])
                     .pick_file(app, |app, p| app.open_as_template(p));
@@ -923,6 +955,7 @@ mod tests {
             .map(|i| std::path::PathBuf::from(format!("/no/such/folder/drawing-{i}.tdraw")))
             .collect();
         app.settings.recent_files = paths.clone();
+        app.settings.recent_documents = paths.len();
         let ctx = crate::theme::ui_context();
         run(&ctx, &mut app, Vec::new());
         run(&ctx, &mut app, Vec::new());
@@ -974,6 +1007,7 @@ mod tests {
             .map(|i| std::path::PathBuf::from(format!("/no/such/folder/drawing-{i}.tdraw")))
             .collect();
         app.settings.recent_files = paths.clone();
+        app.settings.recent_documents = paths.len();
         let ctx = crate::theme::ui_context();
         run(&ctx, &mut app, Vec::new());
         let new_at = run(&ctx, &mut app, Vec::new()).expect("the New Document button");
@@ -1283,5 +1317,84 @@ mod tests {
             cursor_over(&mut app, &tr(RELEASES[0].body)),
             egui::CursorIcon::Text
         );
+    }
+}
+
+#[cfg(test)]
+mod hidden_recent_popup_tests {
+    use super::*;
+
+    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| welcome_screen(app, ui));
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    fn right_click(app: &mut App, ctx: &egui::Context, position: egui::Pos2) {
+        frame(app, ctx, vec![egui::Event::PointerMoved(position)]);
+        for pressed in [true, false] {
+            frame(
+                app,
+                ctx,
+                vec![egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        frame(app, ctx, Vec::new());
+    }
+
+    #[test]
+    fn hidden_recent_menu_closes_without_removing_the_file_or_reopening() {
+        let path = std::path::PathBuf::from("missing-context-menu-recent.tdraw");
+        let mut app = App::headless();
+        app.show_welcome = true;
+        app.welcome_tab = WelcomeTab::GetStarted;
+        app.settings.recent_files = vec![path.clone()];
+        let ctx = crate::theme::ui_context();
+        frame(&mut app, &ctx, Vec::new());
+        frame(&mut app, &ctx, Vec::new());
+        let position = ctx
+            .read_response(recent_row_id(&path))
+            .expect("recent row")
+            .rect
+            .center();
+        right_click(&mut app, &ctx, position);
+        assert!(egui::Popup::is_any_open(&ctx), "default menu opens");
+        app.settings
+            .context_menus
+            .set_visible("recent_file", "welcome.remove_recent", false);
+        frame(&mut app, &ctx, Vec::new());
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "existing empty menu closes"
+        );
+        right_click(&mut app, &ctx, position);
+        assert!(!egui::Popup::is_any_open(&ctx), "hidden menu stays closed");
+        assert_eq!(app.settings.recent_files, vec![path]);
+        app.settings
+            .context_menus
+            .set_visible("recent_file", "welcome.remove_recent", true);
+        frame(&mut app, &ctx, Vec::new());
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "restoring does not reopen it"
+        );
+        right_click(&mut app, &ctx, position);
+        assert!(egui::Popup::is_any_open(&ctx), "a fresh click opens it");
     }
 }

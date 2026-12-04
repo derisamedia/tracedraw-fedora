@@ -7,6 +7,7 @@
 //! uninstalled; folders, installed files, Favorites and collections are
 //! kept in the settings. See docs/behavior/font-manager.md.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
@@ -483,6 +484,9 @@ pub struct Catalog {
     loading: Option<mpsc::Receiver<Vec<FaceRecord>>>,
     folders: HashMap<PathBuf, Vec<FaceRecord>>,
     folder_jobs: HashMap<PathBuf, mpsc::Receiver<Vec<FaceRecord>>>,
+    /// Fonts being installed into the system (#4650): the files in the
+    /// font folder, or why not.
+    os_job: Option<mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
     pictures: HashMap<(String, String, u16), Option<Picture>>,
 }
 
@@ -649,8 +653,124 @@ impl Catalog {
 fn keep(all: Vec<FaceRecord>, keys: &[String]) -> Vec<FaceRecord> {
     let mut seen = BTreeSet::new();
     all.into_iter()
-        .filter(|r| keys.contains(&r.key()) && seen.insert(r.key()))
+        .filter(|r| {
+            (keys.contains(&r.key()) || keys.contains(&alias_key(r))) && seen.insert(r.key())
+        })
         .collect()
+}
+
+/// A face by its family and style, as collections read from a file keep
+/// it (#4959): such a file names faces that way, not by PostScript name.
+fn alias_key(r: &FaceRecord) -> String {
+    format!("{}|{}", r.family, r.style)
+}
+
+/// The collections of a font-collection file (#4959): `group` elements
+/// named by their `name`, each listing `font` elements whose `DBFamily`
+/// and `DBSubFamily` name a face (the layout of the file the user sent).
+/// Faces are kept as "family|style". `None`: not such a file.
+pub(crate) fn parse_collections_xml(text: &str) -> Option<Vec<FontCollection>> {
+    let doc = roxmltree::Document::parse(text).ok()?;
+    let mut out: Vec<FontCollection> = Vec::new();
+    for g in doc.descendants().filter(|n| n.has_tag_name("group")) {
+        let name = clean_name(g.attribute("name").unwrap_or_default());
+        let mut fonts = Vec::new();
+        for f in g.children().filter(|n| n.has_tag_name("font")) {
+            let family = clean_name(f.attribute("DBFamily").unwrap_or_default());
+            if family.is_empty() {
+                continue;
+            }
+            let style = clean_name(f.attribute("DBSubFamily").unwrap_or_default());
+            let style = if style.is_empty() { "Regular".to_string() } else { style };
+            let key = format!("{family}|{style}");
+            if !fonts.contains(&key) {
+                fonts.push(key);
+            }
+        }
+        if name.is_empty() && fonts.is_empty() {
+            continue;
+        }
+        let name = if name.is_empty() { format!("{}", out.len() + 1) } else { name };
+        out.push(FontCollection { name, fonts });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A name of the file without the marks around it (U+2402, U+2403).
+fn clean_name(s: &str) -> String {
+    s.trim_matches(|c: char| c == '\u{2402}' || c == '\u{2403}' || c.is_whitespace())
+        .to_string()
+}
+
+/// `collections` written in the layout [`parse_collections_xml`] reads;
+/// each key is named by the family and style of its face in `faces`.
+pub(crate) fn collections_xml(collections: &[FontCollection], faces: &[FaceRecord]) -> String {
+    fn esc(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+    let mut out = String::from("<?xml version=\"1.0\"?>\r\n<Export><UserGroups>");
+    for c in collections {
+        out.push_str(&format!("<group name=\"{}\">", esc(&c.name)));
+        let mut seen = BTreeSet::new();
+        for k in &c.fonts {
+            let (family, style) = match faces.iter().find(|r| &r.key() == k || &alias_key(r) == k) {
+                Some(r) => (r.family.clone(), r.style.clone()),
+                None => match k.split_once('|') {
+                    Some((f, s)) => (f.to_string(), s.to_string()),
+                    None => (k.clone(), String::new()),
+                },
+            };
+            if !seen.insert((family.clone(), style.clone())) {
+                continue;
+            }
+            out.push_str(&format!(
+                "<font DBFamily=\"\u{2402}{}\u{2403}\" DBSubFamily=\"\u{2402}{}\u{2403}\"/>",
+                esc(&family),
+                esc(&style)
+            ));
+        }
+        out.push_str("</group>");
+    }
+    out.push_str("</UserGroups></Export>\r\n");
+    out
+}
+
+/// Add the collections of `text` to `into`: one of the same name takes the
+/// faces it lacks. The count of collections read (0: not such a file).
+pub(crate) fn merge_collections(into: &mut Vec<FontCollection>, text: &str) -> usize {
+    let Some(read) = parse_collections_xml(text) else {
+        return 0;
+    };
+    let n = read.len();
+    for c in read {
+        match into.iter_mut().find(|o| o.name == c.name) {
+            Some(o) => {
+                for k in c.fonts {
+                    if !o.fonts.contains(&k) {
+                        o.fonts.push(k);
+                    }
+                }
+            }
+            None => into.push(c),
+        }
+    }
+    n
+}
+
+fn import_collections(app: &mut App, path: &std::path::Path) {
+    let text = crate::files::read(path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let n = merge_collections(&mut app.settings.font_manager.collections, &text);
+    app.status = if n == 0 {
+        tr("font_manager.collections_none")
+    } else {
+        app.save_settings();
+        trf("font_manager.collections_imported", &[("n", &n.to_string())])
+    };
 }
 
 /// A sample outline (em 1.0, y up) drawn dark on transparent at `em_px`
@@ -727,6 +847,8 @@ enum Action {
     AddFolder,
     AddFont,
     Install(Vec<FaceRecord>),
+    /// Into the system's font folder, for the user or every user (#4650).
+    InstallOs(Vec<FaceRecord>, crate::font_install::Scope),
     Uninstall(Vec<FaceRecord>),
     RemoveFolder(PathBuf),
     UseInDrawing(String),
@@ -736,6 +858,8 @@ enum Action {
     FromCollection(usize, Vec<String>),
     NewCollection,
     DeleteCollection(usize),
+    ImportCollections,
+    ExportCollections,
     Help,
 }
 
@@ -743,9 +867,11 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
     if let Some(dir) = crate::files::take_picked("font-manager-folder") {
         add_font_folder(app, st, dir);
     }
+    take_os_install(app, st);
     let busy = app
         .font_catalog
-        .refresh(&app.settings.font_manager.folders.clone());
+        .refresh(&app.settings.font_manager.folders.clone())
+        || app.font_catalog.os_job.is_some();
     if busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -805,7 +931,14 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(LEFT_W);
-                        left_panes(ui, st, &mut prefs, &app.font_catalog, &mut actions);
+                        left_panes(
+                            ui,
+                            st,
+                            &mut prefs,
+                            &app.font_catalog,
+                            &app.settings.context_menus,
+                            &mut actions,
+                        );
                     },
                 );
                 ui.separator();
@@ -946,6 +1079,73 @@ fn add_font_folder(app: &mut App, st: &mut FontManagerState, dir: PathBuf) {
     app.save_settings();
 }
 
+/// The font files of `faces` to install into the system, each with the
+/// name Windows lists it under. A Type 1 font goes as the OpenType font
+/// it is turned into, which every system reads.
+fn os_items(faces: &[FaceRecord]) -> Vec<crate::font_install::Item> {
+    let mut by_path: Vec<(PathBuf, Vec<(String, String)>)> = Vec::new();
+    for r in faces.iter().filter(|r| os_installable(r)) {
+        let Some(p) = &r.path else { continue };
+        let face = (r.family.clone(), r.style.clone());
+        match by_path.iter_mut().find(|(q, _)| q == p) {
+            Some((_, f)) => f.push(face),
+            None => by_path.push((p.clone(), vec![face])),
+        }
+    }
+    by_path
+        .into_iter()
+        .filter_map(|(path, faces)| {
+            let source = if tracedraw_text::type1::is_type1_file(&path) {
+                let bytes = tracedraw_text::type1::convert_file(&path)?;
+                let stem = path
+                    .file_stem()
+                    .map_or_else(|| "font".into(), |s| s.to_string_lossy().to_string());
+                let dir = std::env::temp_dir().join("tracedraw-type1");
+                std::fs::create_dir_all(&dir).ok()?;
+                let out = dir.join(format!("{stem}.otf"));
+                std::fs::write(&out, bytes).ok()?;
+                out
+            } else {
+                path
+            };
+            let name = crate::font_install::registry_name(&faces, &source);
+            Some(crate::font_install::Item { source, name })
+        })
+        .collect()
+}
+
+/// A face whose file can go into the system's font folder: a file of
+/// its own, not one of the system's fonts already.
+fn os_installable(r: &FaceRecord) -> bool {
+    r.path.is_some() && !r.system && crate::font_install::available()
+}
+
+/// Take the result of an install into the system: the fonts are loaded
+/// at once from the font folder, where every start finds them again.
+fn take_os_install(app: &mut App, st: &mut FontManagerState) {
+    let Some(rx) = &app.font_catalog.os_job else {
+        return;
+    };
+    let result = match rx.try_recv() {
+        Ok(r) => r,
+        Err(mpsc::TryRecvError::Empty) => return,
+        Err(mpsc::TryRecvError::Disconnected) => Err(tr("font_manager.os_install_denied")),
+    };
+    app.font_catalog.os_job = None;
+    match result {
+        Ok(paths) => {
+            let fonts = tracedraw_text::fonts();
+            fonts.install_paths(&paths);
+            st.note = Some(trf(
+                "font_manager.os_installed_n",
+                &[("n", &paths.len().to_string())],
+            ));
+            app.font_families = fonts.available_families();
+        }
+        Err(e) => st.note = Some(trf("font_manager.os_install_failed", &[("e", &e)])),
+    }
+}
+
 /// Carry out an action.
 fn run(app: &mut App, st: &mut FontManagerState, a: Action) {
     let fonts = tracedraw_text::fonts();
@@ -994,6 +1194,26 @@ fn run(app: &mut App, st: &mut FontManagerState, a: Action) {
             log::info!("installed for TraceDraw: {}", added.join(", "));
             app.font_families = fonts.available_families();
             app.save_settings();
+        }
+        Action::InstallOs(faces, scope) => {
+            if app.font_catalog.os_job.is_some() {
+                return;
+            }
+            let items = os_items(&faces);
+            if items.is_empty() {
+                return;
+            }
+            st.note = Some(tr("font_manager.os_installing"));
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            {
+                app.font_catalog.os_job =
+                    Some(spawn(move || crate::font_install::install(&items, scope)));
+            }
+            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+            {
+                let _ = scope;
+                st.note = Some(tr("font_manager.os_install_unavailable"));
+            }
         }
         Action::Uninstall(faces) => {
             // All at once: one by one went over every face for each file
@@ -1057,10 +1277,31 @@ fn run(app: &mut App, st: &mut FontManagerState, a: Action) {
             app.save_settings();
         }
         Action::FromCollection(i, keys) => {
+            // A face kept by family and style (an imported collection) goes too.
+            let aliases: Vec<String> = app
+                .font_catalog
+                .all()
+                .iter()
+                .filter(|r| keys.contains(&r.key()))
+                .map(alias_key)
+                .collect();
+            let prefs = &mut app.settings.font_manager;
             if let Some(c) = prefs.collections.get_mut(i) {
-                c.fonts.retain(|k| !keys.contains(k));
+                c.fonts.retain(|k| !keys.contains(k) && !aliases.contains(k));
             }
             app.save_settings();
+        }
+        Action::ImportCollections => {
+            crate::files::Dialog::new()
+                .add_filter(tr("font_manager.collection_files"), &["xml"])
+                .pick_file(app, |app, path| import_collections(app, &path));
+        }
+        Action::ExportCollections => {
+            let xml = collections_xml(&prefs.collections, &app.font_catalog.all());
+            crate::files::Dialog::new()
+                .add_filter(tr("font_manager.collection_files"), &["xml"])
+                .set_file_name("font_collections.xml")
+                .save_bytes(app, xml.into_bytes());
         }
         Action::NewCollection => {
             let n = prefs.collections.len() + 1;
@@ -1095,11 +1336,11 @@ fn menu_row(
     let keys: Vec<String> = selected.iter().map(|r| r.key()).collect();
     let any = !selected.is_empty();
     egui::MenuBar::new().ui(ui, |ui| {
-        ui.menu_button(tr("font_manager.menu_file"), |ui| {
+        ui.imenu_button("font_manager.menu_file", |ui| {
             let folder = crate::files::FolderUse::FontFolder;
             let mut add = ui.add_enabled(
                 folder_enabled(folder),
-                egui::Button::new(tr("font_manager.add_folder")),
+                crate::ui::btn_icons::Ib::new("font_manager.add_folder"),
             );
             if let Some(tip) = folder.tip() {
                 add = add.rich_tip_always(tr(tip));
@@ -1108,17 +1349,37 @@ fn menu_row(
                 actions.push(Action::AddFolder);
                 ui.close();
             }
-            if ui.button(tr("font_manager.add_font")).clicked() {
+            if ui.ibutton("font_manager.add_font").clicked() {
                 actions.push(Action::AddFont);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .ibutton("font_manager.import_collections")
+                .rich_tip(crate::ui::tips::keyed("font_manager.import_collections"))
+                .clicked()
+            {
+                actions.push(Action::ImportCollections);
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    !prefs.collections.is_empty(),
+                    crate::ui::btn_icons::Ib::new("font_manager.export_collections"),
+                )
+                .rich_tip(crate::ui::tips::keyed("font_manager.export_collections"))
+                .clicked()
+            {
+                actions.push(Action::ExportCollections);
                 ui.close();
             }
         })
         .response
         .rich_tip(crate::ui::tips::keyed("font_manager.menu_file"));
-        ui.menu_button(tr("font_manager.menu_edit"), |ui| {
+        ui.imenu_button("font_manager.menu_edit", |ui| {
             ui.add_enabled_ui(any, |ui| {
-                ui.menu_button(tr("font_manager.add_to_collection"), |ui| {
-                    if ui.button(tr("font_manager.favorites")).clicked() {
+                ui.imenu_button("font_manager.add_to_collection", |ui| {
+                    if ui.ibutton("font_manager.favorites").clicked() {
                         actions.push(Action::ToFavorites(keys.clone()));
                         ui.close();
                     }
@@ -1138,34 +1399,49 @@ fn menu_row(
             if ui
                 .add_enabled(
                     any && from.is_some(),
-                    egui::Button::new(tr("font_manager.remove_from_collection")),
+                    crate::ui::btn_icons::Ib::new("font_manager.remove_from_collection"),
                 )
                 .clicked()
             {
                 actions.extend(from);
                 ui.close();
             }
-            if ui.button(tr("font_manager.select_none")).clicked() {
+            if ui.ibutton("font_manager.select_none").clicked() {
                 st.selected.clear();
                 ui.close();
             }
         })
         .response
         .rich_tip(crate::ui::tips::keyed("font_manager.menu_edit"));
-        ui.menu_button(tr("font_manager.menu_font"), |ui| {
+        ui.imenu_button("font_manager.menu_font", |ui| {
             let can_install = selected.iter().any(|r| !r.installed && r.path.is_some());
             if ui
-                .add_enabled(can_install, egui::Button::new(tr("font_manager.install")))
+                .add_enabled(can_install, crate::ui::btn_icons::Ib::new("font_manager.install"))
                 .clicked()
             {
                 actions.push(Action::Install(selected.to_vec()));
                 ui.close();
             }
+            if crate::font_install::available() {
+                let can_os = selected.iter().any(os_installable);
+                for (key, scope) in [
+                    ("font_manager.install_user", crate::font_install::Scope::User),
+                    ("font_manager.install_all_users", crate::font_install::Scope::AllUsers),
+                ] {
+                    if ui
+                        .add_enabled(can_os, crate::ui::btn_icons::Ib::new(key))
+                        .clicked()
+                    {
+                        actions.push(Action::InstallOs(selected.to_vec(), scope));
+                        ui.close();
+                    }
+                }
+            }
             let can_uninstall = selected.iter().any(|r| uninstallable(r, prefs));
             if ui
                 .add_enabled(
                     can_uninstall,
-                    egui::Button::new(tr("font_manager.uninstall")),
+                    crate::ui::btn_icons::Ib::new("font_manager.uninstall"),
                 )
                 .clicked()
             {
@@ -1176,7 +1452,7 @@ fn menu_row(
             if ui
                 .add_enabled(
                     one.is_some(),
-                    egui::Button::new(tr("font_manager.use_in_drawing")),
+                    crate::ui::btn_icons::Ib::new("font_manager.use_in_drawing"),
                 )
                 .clicked()
             {
@@ -1188,7 +1464,7 @@ fn menu_row(
         })
         .response
         .rich_tip(crate::ui::tips::keyed("font_manager.menu_font"));
-        ui.menu_button(tr("font_manager.menu_view"), |ui| {
+        ui.imenu_button("font_manager.menu_view", |ui| {
             let mut details = prefs.details;
             if ui
                 .checkbox(&mut details, tr("font_manager.show_details"))
@@ -1201,8 +1477,8 @@ fn menu_row(
         })
         .response
         .rich_tip(crate::ui::tips::keyed("font_manager.menu_view"));
-        ui.menu_button(tr("font_manager.menu_help"), |ui| {
-            if ui.button(tr("font_manager.help")).clicked() {
+        ui.imenu_button("font_manager.menu_help", |ui| {
+            if ui.ibutton("font_manager.help").clicked() {
                 actions.push(Action::Help);
                 ui.close();
             }
@@ -1483,7 +1759,7 @@ fn toolbar(
         egui::Popup::menu(&add_to)
             .id(egui::Id::new("font_manager_add_to"))
             .show(|ui| {
-                if ui.button(tr("font_manager.favorites")).clicked() {
+                if ui.ibutton("font_manager.favorites").clicked() {
                     actions.push(Action::ToFavorites(keys.clone()));
                     ui.close();
                 }
@@ -1493,7 +1769,7 @@ fn toolbar(
                         ui.close();
                     }
                 }
-                if ui.button(tr("font_manager.new_collection")).clicked() {
+                if ui.ibutton("font_manager.new_collection").clicked() {
                     actions.push(Action::NewCollection);
                     ui.close();
                 }
@@ -1548,7 +1824,7 @@ fn toolbar(
         egui::Popup::menu(&opts)
             .id(egui::Id::new("font_manager_sample_opts"))
             .show(|ui| {
-                if ui.button(tr("font_manager.sample_family")).clicked() {
+                if ui.ibutton("font_manager.sample_family").clicked() {
                     prefs.sample.clear();
                     ui.close();
                 }
@@ -1652,6 +1928,7 @@ fn left_panes(
     st: &mut FontManagerState,
     prefs: &mut FontManagerPrefs,
     cat: &Catalog,
+    context_menu_prefs: &crate::ui::context_menus::Preferences,
     actions: &mut Vec<Action>,
 ) {
     let h = ui.available_height();
@@ -1695,8 +1972,21 @@ fn left_panes(
                             if r.clicked() {
                                 st.library = lib;
                             }
-                            r.context_menu(|ui| {
-                                if ui.button(tr("font_manager.remove_folder")).clicked() {
+                            crate::ui::context_menus::filter_popup(
+                                egui::Popup::context_menu(&r),
+                                context_menu_prefs,
+                                "font_folder",
+                            )
+                            .show(|ui| {
+                                let _menu = crate::ui::context_menus::Scope::new(
+                                    context_menu_prefs,
+                                    "font_folder",
+                                );
+                                if crate::ui::context_menus::show_item(
+                                    ui,
+                                    "font_manager.remove_folder",
+                                ) && ui.ibutton("font_manager.remove_folder").clicked()
+                                {
                                     actions.push(Action::RemoveFolder(dir.clone()));
                                     ui.close();
                                 }
@@ -1754,14 +2044,39 @@ fn left_panes(
                                 {
                                     actions.push(Action::ToCollection(i, keys));
                                 }
-                                r.context_menu(|ui| {
-                                    if ui.button(tr("font_manager.rename")).clicked() {
-                                        st.renaming = Some((i, prefs.collections[i].name.clone()));
-                                        ui.close();
-                                    }
-                                    if ui.button(tr("font_manager.delete_collection")).clicked() {
-                                        actions.push(Action::DeleteCollection(i));
-                                        ui.close();
+                                crate::ui::context_menus::filter_popup(
+                                    egui::Popup::context_menu(&r),
+                                    context_menu_prefs,
+                                    "font_collection",
+                                )
+                                .show(|ui| {
+                                    let _menu = crate::ui::context_menus::Scope::new(
+                                        context_menu_prefs,
+                                        "font_collection",
+                                    );
+                                    crate::ui::context_menu_filter::ordered_menu! { ui;
+                                        "font_manager.rename" => {
+                                            if crate::ui::context_menus::show_item(
+                                                ui,
+                                                "font_manager.rename",
+                                            ) && ui.ibutton("font_manager.rename").clicked()
+                                            {
+                                                st.renaming = Some((i, prefs.collections[i].name.clone()));
+                                                ui.close();
+                                            }
+                                        },
+                                        "font_manager.delete_collection" => {
+                                            if crate::ui::context_menus::show_item(
+                                                ui,
+                                                "font_manager.delete_collection",
+                                            ) && ui
+                                                .ibutton("font_manager.delete_collection")
+                                                .clicked()
+                                            {
+                                                actions.push(Action::DeleteCollection(i));
+                                                ui.close();
+                                            }
+                                        }
                                     }
                                 });
                             }
@@ -1792,7 +2107,7 @@ fn left_panes(
                     if ui
                         .add_enabled(
                             !st.filters.is_empty(),
-                            egui::Button::new(tr("font_manager.clear_filters")).small(),
+                            crate::ui::btn_icons::Ib::new("font_manager.clear_filters").small(),
                         )
                         .rich_tip(crate::ui::tips::keyed("font_manager.clear_filters"))
                         .rich_disabled_tip(crate::ui::tips::keyed("font_manager.clear_filters"))
@@ -2313,51 +2628,119 @@ fn card(
         vec![key.clone()]
     };
     let one = vec![r.clone()];
-    resp.context_menu(|ui| {
-        if !r.installed && r.path.is_some() && ui.button(tr("font_manager.install")).clicked() {
-            actions.push(Action::Install(one.clone()));
-            ui.close();
-        }
-        if uninstallable(r, prefs) && ui.button(tr("font_manager.uninstall")).clicked() {
-            actions.push(Action::Uninstall(one.clone()));
-            ui.close();
-        }
-        if r.installed && ui.button(tr("font_manager.use_in_drawing")).clicked() {
-            actions.push(Action::UseInDrawing(r.family.clone()));
-            ui.close();
-        }
-        if prefs.favorites.contains(&key) {
-            if ui.button(tr("font_manager.remove_favorite")).clicked() {
-                actions.push(Action::FromFavorites(keys.clone()));
-                ui.close();
-            }
-        } else if ui.button(tr("font_manager.add_favorite")).clicked() {
-            actions.push(Action::ToFavorites(keys.clone()));
-            ui.close();
-        }
-        if !prefs.collections.is_empty() {
-            ui.menu_button(tr("font_manager.add_to_collection"), |ui| {
-                for (i, c) in prefs.collections.iter().enumerate() {
-                    if ui.button(&c.name).clicked() {
-                        actions.push(Action::ToCollection(i, keys.clone()));
+    crate::ui::context_menus::filter_popup(
+        egui::Popup::context_menu(&resp),
+        &app.settings.context_menus,
+        "font",
+    )
+    .show(|ui| {
+        let _menu = crate::ui::context_menus::Scope::new(&app.settings.context_menus, "font");
+        crate::ui::context_menu_filter::ordered_menu! { ui;
+            "font_manager.install" => {
+                if !r.installed
+                    && r.path.is_some()
+                    && crate::ui::context_menus::show_item(ui, "font_manager.install")
+                    && ui.ibutton("font_manager.install").clicked()
+                {
+                    actions.push(Action::Install(one.clone()));
+                    ui.close();
+                }
+            },
+            "font_manager.install_user" => {
+                if os_installable(r)
+                    && crate::ui::context_menus::show_item(ui, "font_manager.install_user")
+                    && ui.ibutton("font_manager.install_user").clicked()
+                {
+                    actions.push(Action::InstallOs(one.clone(), crate::font_install::Scope::User));
+                    ui.close();
+                }
+            },
+            "font_manager.install_all_users" => {
+                if os_installable(r)
+                    && crate::ui::context_menus::show_item(ui, "font_manager.install_all_users")
+                    && ui.ibutton("font_manager.install_all_users").clicked()
+                {
+                    actions.push(Action::InstallOs(
+                        one.clone(),
+                        crate::font_install::Scope::AllUsers,
+                    ));
+                    ui.close();
+                }
+            },
+            "font_manager.uninstall" => {
+                if uninstallable(r, prefs)
+                    && crate::ui::context_menus::show_item(ui, "font_manager.uninstall")
+                    && ui.ibutton("font_manager.uninstall").clicked()
+                {
+                    actions.push(Action::Uninstall(one.clone()));
+                    ui.close();
+                }
+            },
+            "font_manager.use_in_drawing" => {
+                if r.installed
+                    && crate::ui::context_menus::show_item(ui, "font_manager.use_in_drawing")
+                    && ui.ibutton("font_manager.use_in_drawing").clicked()
+                {
+                    actions.push(Action::UseInDrawing(r.family.clone()));
+                    ui.close();
+                }
+            },
+            "font_manager.remove_favorite" => {
+                if prefs.favorites.contains(&key)
+                    && crate::ui::context_menus::show_item(ui, "font_manager.remove_favorite")
+                    && ui.ibutton("font_manager.remove_favorite").clicked()
+                {
+                    actions.push(Action::FromFavorites(keys.clone()));
+                    ui.close();
+                }
+            },
+            "font_manager.add_favorite" => {
+                if !prefs.favorites.contains(&key)
+                    && crate::ui::context_menus::show_item(ui, "font_manager.add_favorite")
+                    && ui.ibutton("font_manager.add_favorite").clicked()
+                {
+                    actions.push(Action::ToFavorites(keys.clone()));
+                    ui.close();
+                }
+            },
+            "font_manager.add_to_collection" => {
+                if !prefs.collections.is_empty()
+                    && crate::ui::context_menus::show_item(ui, "font_manager.add_to_collection")
+                {
+                    ui.imenu_button("font_manager.add_to_collection", |ui| {
+                        let _branch = crate::ui::context_menu_filter::Branch::new("font_manager.add_to_collection");
+                        for (i, c) in prefs.collections.iter().enumerate() {
+                            ui.push_id(i, |ui| {
+                                if ui.button(&c.name).clicked() {
+                                    actions.push(Action::ToCollection(i, keys.clone()));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                }
+            },
+            "font_manager.remove_from_collection" => {
+                if let Library::Collection(i) = st.library {
+                    if crate::ui::context_menus::show_item(ui, "font_manager.remove_from_collection")
+                        && ui
+                            .ibutton("font_manager.remove_from_collection")
+                            .clicked()
+                    {
+                        actions.push(Action::FromCollection(i, keys.clone()));
                         ui.close();
                     }
                 }
-            });
-        }
-        if let Library::Collection(i) = st.library {
-            if ui
-                .button(tr("font_manager.remove_from_collection"))
-                .clicked()
-            {
-                actions.push(Action::FromCollection(i, keys.clone()));
-                ui.close();
+            },
+            "font_manager.show_details" => {
+                if crate::ui::context_menus::show_item(ui, "font_manager.show_details")
+                    && ui.ibutton("font_manager.show_details").clicked()
+                {
+                    st.focus = Some(key.clone());
+                    st.collapsed.insert("__toggle_details");
+                    ui.close();
+                }
             }
-        }
-        if ui.button(tr("font_manager.show_details")).clicked() {
-            st.focus = Some(key.clone());
-            st.collapsed.insert("__toggle_details");
-            ui.close();
         }
     });
 }
@@ -2567,6 +2950,45 @@ mod tests {
         assert_eq!(weight_class(350), 400);
         assert_eq!(weight_class(949), 900);
         assert_eq!((width_class(3), width_class(5), width_class(7)), (0, 1, 2));
+    }
+
+    #[test]
+    fn collection_files_are_read_and_written_4959() {
+        // The layout of the file attached to #4959.
+        let xml = "<?xml version=\"1.0\"?>\r\n<Export><MonitoredFolders><folder path=\"C:\\Fonts\\\" enabled=\"true\"/></MonitoredFolders><UserGroups>\
+            <group name=\"Antigas e \u{c9}poca\"><font DBFamily=\"\u{2402}Candlebright\u{2403}\" DBSubFamily=\"\u{2402}Regular\u{2403}\" DBWeight=\"400\"/>\
+            <font DBFamily=\"\u{2402}Young Heart\u{2403}\" DBSubFamily=\"\u{2402}Regular\u{2403}\"/><font DBFamily=\"\u{2402}Young Heart\u{2403}\" DBSubFamily=\"\u{2402}Regular\u{2403}\"/></group>\
+            <group name=\"Giz &amp; Kids\"><font DBFamily=\"\u{2402}Video Star\u{2403}\" DBSubFamily=\"\u{2402}Bold\u{2403}\"/></group></UserGroups></Export>";
+        let read = parse_collections_xml(xml).expect("collections");
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].name, "Antigas e \u{c9}poca");
+        assert_eq!(read[0].fonts, vec!["Candlebright|Regular", "Young Heart|Regular"]);
+        assert_eq!(read[1].name, "Giz & Kids");
+        assert_eq!(read[1].fonts, vec!["Video Star|Bold"]);
+        assert!(parse_collections_xml("<svg/>").is_none());
+        assert!(parse_collections_xml("not xml").is_none());
+
+        // A face kept by family and style is listed by the collection.
+        let mut r = face("Video Star", "Bold", 700, false);
+        r.postscript = "VideoStar-Bold".into();
+        assert_eq!(keep(vec![r.clone()], &read[1].fonts).len(), 1);
+
+        // Merging: a collection of the same name takes what it lacks.
+        let mut mine = vec![FontCollection {
+            name: "Giz & Kids".into(),
+            fonts: vec!["VideoStar-Bold".into()],
+        }];
+        assert_eq!(merge_collections(&mut mine, xml), 2);
+        assert_eq!(mine.len(), 2);
+        assert_eq!(mine[0].fonts, vec!["VideoStar-Bold", "Video Star|Bold"]);
+        assert_eq!(merge_collections(&mut mine, "<a/>"), 0);
+
+        // Written and read back, by family and style.
+        let out = collections_xml(&mine, &[r]);
+        assert!(out.contains("<group name=\"Giz &amp; Kids\">"));
+        let back = parse_collections_xml(&out).unwrap();
+        assert_eq!(back[0].fonts, vec!["Video Star|Bold"]);
+        assert_eq!(back[1].fonts, read[0].fonts);
     }
 
     #[test]

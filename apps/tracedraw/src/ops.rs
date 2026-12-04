@@ -8,6 +8,21 @@ use tracedraw_core::{
     Command, ShapeId,
 };
 
+/// A bitmap prepared without touching the document, including its PNG encoding.
+pub(crate) struct PreparedImage {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PreparedImage {
+    pub(crate) fn encode(img: image::RgbaImage) -> Result<Self, String> {
+        let (width, height) = img.dimensions();
+        let png = crate::bitmap_fx::encode(&img).ok_or_else(|| "PNG encode failed".to_string())?;
+        Ok(Self { png, width, height })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Left,
@@ -114,13 +129,6 @@ fn even_spread(boxes: &[(ShapeId, Rect)], room: Rect, horizontal: bool) -> Vec<C
     cmds
 }
 
-/// The nearest multiple of `step` from `origin` to `v`.
-fn nearest_line(v: f64, origin: f64, step: f64) -> f64 {
-    if !(step.is_finite() && step > 1e-9) {
-        return v;
-    }
-    origin + ((v - origin) / step).round() * step
-}
 
 /// How Object > Align and Distribute > Arrange in Grid lays the selected
 /// objects out.
@@ -175,6 +183,24 @@ fn gap_y_of(g: &GridArrange) -> f64 {
     }
 }
 
+/// How Fill With Copies lays out the copies; lengths in mm.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CopiesLayout {
+    /// The gaps between neighbouring copies.
+    pub gap_x: f64,
+    pub gap_y: f64,
+    /// Every other row half a step along and the rows closed up, so round
+    /// objects (rhinestones, punched holes) pack as a honeycomb (#4962).
+    pub stagger: bool,
+    /// Room kept clear along the larger object's edge.
+    pub margin: f64,
+}
+
+/// `v` when finite and positive, else 0.
+fn fin_pos(v: f64) -> f64 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
 impl App {
     /// The box Align and Distribute use for `s`: its bounds, grown by
     /// half its outline width with Use Outline.
@@ -186,6 +212,22 @@ impl App {
             }
             _ => b,
         }
+    }
+
+    /// The box of the clip frame whose contents are being edited.
+    pub(crate) fn edited_clip_frame_box(&self) -> Option<Rect> {
+        if !self.editing_clip_contents() {
+            return None;
+        }
+        let b = self
+            .clip_frame_edit
+            .as_ref()
+            .and_then(|(frame, _)| self.doc().find_shape(*frame))
+            .map(|f| f.bounds())?;
+        [b.x0, b.y0, b.x1, b.y1]
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(b)
     }
 
     /// Align to the last-selected object; with one object, to the page
@@ -208,7 +250,10 @@ impl App {
         if shapes.is_empty() {
             return;
         }
-        let page = self.page_rect();
+        // Inside a clip frame being edited, the frame takes the page's
+        // place: its contents line up with its box, as the page's
+        // objects do with the page (#4734).
+        let page = self.edited_clip_frame_box().unwrap_or_else(|| self.page_rect());
         let c = page.center();
         let target: Rect = match to {
             _ if how == Align::CenterPage => page,
@@ -218,11 +263,12 @@ impl App {
             AlignTo::ActiveObject | AlignTo::PageEdge | AlignTo::Grid => page,
             AlignTo::PageCenter => Rect::new(c.x, c.y, c.x, c.y),
         };
-        let grid = self.doc().metadata.grid;
-        let origin = self.grid_origin();
+        let geom = self.grid_geom();
         let on_grid = to == AlignTo::Grid && how != Align::CenterPage;
-        let gx = |v: f64| nearest_line(v, origin.x, grid.spacing_x);
-        let gy = |v: f64| nearest_line(v, origin.y, grid.spacing_y);
+        // Cell edges of the grid (#4395); an angled grid lines objects up
+        // on the crossings' rows and columns through its origin.
+        let gx = |v: f64| geom.nearest_edge(v, true);
+        let gy = |v: f64| geom.nearest_edge(v, false);
         let mut cmds = Vec::new();
         for s in &shapes {
             let b = self.align_box(s);
@@ -257,6 +303,20 @@ impl App {
         if !cmds.is_empty() {
             let _ = self.run_batch_keeping_lines("Align", &cmds);
         }
+    }
+
+    /// Center to Page Horizontally (`horizontal`) or Vertically (#3752):
+    /// each selected object moves across, or down, until its centre lies
+    /// on the page centre's line; the other direction stays.
+    pub fn center_to_page_axis(&mut self, horizontal: bool) {
+        // Align::CenterV lines the centres up on a vertical line (moves
+        // across); CenterH on a horizontal one (moves down).
+        let how = if horizontal {
+            Align::CenterV
+        } else {
+            Align::CenterH
+        };
+        self.align_with(how, crate::ops2::AlignTo::PageCenter);
     }
 
     /// Distribute between the outermost selected objects (the menu).
@@ -519,7 +579,23 @@ impl App {
         gap_x: f64,
         gap_y: f64,
     ) -> Option<(tracedraw_core::ShapeId, Rect, Vec<Vec2>)> {
-        use tracedraw_core::geometry::Shape as _;
+        self.fill_with_copies_layout_plan(&CopiesLayout {
+            gap_x,
+            gap_y,
+            ..Default::default()
+        })
+    }
+
+    /// [`App::fill_with_copies_plan`] with every setting: honeycomb rows
+    /// and a margin kept clear along the larger object's edge (#4962).
+    /// A copy fits when its own outline, not only its box, is inside the
+    /// larger object, at least the margin from its edge, and no part of
+    /// that edge (a hole, a notch) comes inside the copy.
+    pub fn fill_with_copies_layout_plan(
+        &self,
+        l: &CopiesLayout,
+    ) -> Option<(tracedraw_core::ShapeId, Rect, Vec<Vec2>)> {
+        use tracedraw_core::geometry::{flatten, PathEl, Shape as _};
         let shapes = self.selected_shapes();
         if shapes.len() != 2 {
             return None;
@@ -534,42 +610,95 @@ impl App {
             (&shapes[1], &shapes[0])
         };
         let fp = frame.page_path();
+        let ip = item.page_path();
         let fb = fp.bounding_box();
-        let ib = item.page_path().bounding_box();
+        let ib = ip.bounding_box();
         let (w, h) = (ib.width(), ib.height());
-        let (gx, gy) = (gap_x.max(0.0), gap_y.max(0.0));
+        let (gx, gy) = (fin_pos(l.gap_x), fin_pos(l.gap_y));
+        let margin = fin_pos(l.margin);
         if !(w > 1e-6 && h > 1e-6 && fb.is_finite() && ib.is_finite()) {
             return None;
         }
-        let cols = ((fb.width() + gx) / (w + gx)).floor() as usize;
-        let rows = ((fb.height() + gy) / (h + gy)).floor() as usize;
+        // The usable area: the frame's box less the margin.
+        let ub = Rect::new(fb.x0 + margin, fb.y0 + margin, fb.x1 - margin, fb.y1 - margin);
+        let (step_x, step_y) = if l.stagger {
+            // Round objects the gap apart across the rows too.
+            (w + gx, (h + gy) * 3f64.sqrt() / 2.0)
+        } else {
+            (w + gx, h + gy)
+        };
+        let half = if l.stagger { step_x / 2.0 } else { 0.0 };
+        let cols = ((ub.width() + gx) / step_x).floor().max(0.0) as usize;
+        let rows = if ub.height() + 1e-9 < h {
+            0
+        } else {
+            ((ub.height() - h) / step_y + 1e-9).floor() as usize + 1
+        };
         if cols == 0 || rows == 0 || cols.saturating_mul(rows) > 20_000 {
             return Some((item.id, ib, Vec::new()));
         }
-        let x0 = fb.x0 + (fb.width() - (cols as f64 * (w + gx) - gx)) / 2.0;
-        let y1 = fb.y1 - (fb.height() - (rows as f64 * (h + gy) - gy)) / 2.0;
-        // A place fits when points all over the copy's box, a hair inside
-        // its edges, are inside the larger object.
-        let fits = |r: Rect| {
-            let e = 1e-6 * (1.0 + w.max(h));
-            let r = Rect::new(r.x0 + e, r.y0 + e, r.x1 - e, r.y1 - e);
-            (0..=4).all(|i| {
-                (0..=4).all(|j| {
-                    fp.contains(Point::new(
-                        r.x0 + r.width() * f64::from(i) / 4.0,
-                        r.y0 + r.height() * f64::from(j) / 4.0,
-                    ))
-                })
+        // Centred in the usable area; shifted rows start half a step on.
+        let x0 = ub.x0 + (ub.width() - (cols as f64 * step_x - gx) - half) / 2.0;
+        let y1 = ub.y1 - (ub.height() - ((rows - 1) as f64 * step_y + h)) / 2.0;
+        // The copy's outline, pulled a hair towards its middle so a copy
+        // that just touches the edge still counts as inside.
+        let tol = (w.min(h) / 50.0).clamp(1e-3, 0.2);
+        let mut outline = Vec::new();
+        flatten(&ip, tol, &mut |el| {
+            if let PathEl::MoveTo(q) | PathEl::LineTo(q) = el {
+                outline.push(q);
+            }
+        });
+        let c = ib.center();
+        let e = 1e-6 * (1.0 + w.max(h));
+        let k = (1.0 - e / w.max(h)).max(0.0);
+        let outline: Vec<Point> = outline.into_iter().map(|q| c + (q - c) * k).collect();
+        // The frame's edge as segments, for the margin and for holes.
+        let mut edge: Vec<(Point, Point)> = Vec::new();
+        let mut start = Point::ZERO;
+        let mut last = Point::ZERO;
+        flatten(&fp, (fb.width().min(fb.height()) / 500.0).clamp(1e-3, 0.2), &mut |el| match el {
+            PathEl::MoveTo(q) => {
+                start = q;
+                last = q;
+            }
+            PathEl::LineTo(q) => {
+                edge.push((last, q));
+                last = q;
+            }
+            PathEl::ClosePath => {
+                edge.push((last, start));
+                last = start;
+            }
+            _ => {}
+        });
+        let near_edge = |q: Point| {
+            edge.iter().any(|&(a, b)| {
+                let ab = b - a;
+                let t = ((q - a).dot(ab) / ab.hypot2().max(1e-18)).clamp(0.0, 1.0);
+                (q - (a + ab * t)).hypot() < margin - e
             })
+        };
+        let fits = |d: Vec2| {
+            let r = ib + d;
+            outline.iter().all(|&q| fp.contains(q + d))
+                && (margin <= 0.0 || !outline.iter().any(|&q| near_edge(q + d)))
+                && !edge.iter().any(|&(a, _)| {
+                    a.x > r.x0 && a.x < r.x1 && a.y > r.y0 && a.y < r.y1 && ip.contains(a - d)
+                })
         };
         // Top row first, left to right, as text reads.
         let places: Vec<Vec2> = (0..rows)
-            .flat_map(|row| (0..cols).map(move |col| (row, col)))
+            .flat_map(|row| (0..=cols).map(move |col| (row, col)))
             .filter_map(|(row, col)| {
-                let x = x0 + col as f64 * (w + gx);
-                let y = y1 - row as f64 * (h + gy) - h;
-                let r = Rect::new(x, y, x + w, y + h);
-                fits(r).then(|| Vec2::new(r.x0 - ib.x0, r.y0 - ib.y0))
+                let shift = if row % 2 == 1 { half } else { 0.0 };
+                if col == cols && shift == 0.0 {
+                    return None;
+                }
+                let x = x0 + shift + col as f64 * step_x;
+                let y = y1 - row as f64 * step_y - h;
+                let d = Vec2::new(x - ib.x0, y - ib.y0);
+                fits(d).then_some(d)
             })
             .collect();
         Some((item.id, ib, places))
@@ -582,10 +711,19 @@ impl App {
     /// They become the selection, and the status line tells how many
     /// there are, which this returns (0: none fit).
     pub fn fill_with_copies(&mut self, gap_x: f64, gap_y: f64) -> usize {
+        self.fill_with_copies_layout(&CopiesLayout {
+            gap_x,
+            gap_y,
+            ..Default::default()
+        })
+    }
+
+    /// Fill With Copies with every setting (#4962).
+    pub fn fill_with_copies_layout(&mut self, l: &CopiesLayout) -> usize {
         let Some(layer) = self.active_layer() else {
             return 0;
         };
-        let Some((item_id, _, places)) = self.fill_with_copies_plan(gap_x, gap_y) else {
+        let Some((item_id, _, places)) = self.fill_with_copies_layout_plan(l) else {
             return 0;
         };
         let n = places.len();
@@ -1098,10 +1236,42 @@ impl App {
             .collect();
         let mut order = ids.clone();
         order.sort_by_key(|id| std::cmp::Reverse(self.doc().locate(*id).map_or(0, |(_, i)| i)));
-        let cmds: Vec<Command> = order
-            .iter()
-            .map(|id| Command::BreakApartKeepHoles { shape: *id })
-            .collect();
+        // A text (or other object that is not a curve yet) becomes curves
+        // first, in the same undo step: on a word not converted the
+        // command did nothing at all (#3700).
+        let symbols = self.doc().symbols.clone();
+        let mut cmds: Vec<Command> = Vec::new();
+        for id in &order {
+            let shape = self.doc().find_shape(*id).cloned();
+            if let Some(s) = shape.filter(|s| {
+                !matches!(
+                    s.kind,
+                    ShapeKind::Path { .. }
+                        | ShapeKind::ClipFrame { .. }
+                        | ShapeKind::Group { .. }
+                        | ShapeKind::Table(_)
+                        | ShapeKind::SymbolInstance { .. }
+                        | ShapeKind::Bitmap { .. }
+                ) && s.converts_to_curves()
+            }) {
+                let engine = &mut self.engine;
+                let mut next_id = || engine.new_shape_id();
+                if let Some(c) = s.converted_to_curves(&symbols, &mut next_id) {
+                    cmds.push(Command::SetShapeKind {
+                        shape: s.id,
+                        kind: c.kind,
+                    });
+                    if c.effects != s.effects || c.parked_effects != s.parked_effects {
+                        cmds.push(Command::SetEffectStack {
+                            shape: s.id,
+                            effects: c.effects,
+                            parked: c.parked_effects,
+                        });
+                    }
+                }
+            }
+            cmds.push(Command::BreakApartKeepHoles { shape: *id });
+        }
         if cmds.is_empty() {
             return;
         }
@@ -1551,8 +1721,11 @@ impl App {
             }
         };
         // Print-size pictures too (#2000).
-        let img = match crate::files::decode_picture(&bytes) {
-            Ok(i) => i.into_rgba8(),
+        let img = match crate::files::decode_picture(&bytes)
+            .map_err(|e| e.to_string())
+            .and_then(crate::files::rgba8_of)
+        {
+            Ok(i) => i,
             Err(e) => {
                 self.status = crate::i18n::trf(
                     "status.could_not_read",
@@ -1596,13 +1769,20 @@ impl App {
         name: Option<String>,
         dpi: Option<(f64, f64)>,
     ) -> Option<tracedraw_core::ShapeId> {
-        let (w, h) = img.dimensions();
-        let Some(png) = crate::bitmap_fx::encode(&img) else {
-            self.status =
-                crate::i18n::trf("status.could_not_encode_image", &[("e", "PNG encode failed")]);
-            return None;
+        let image = match PreparedImage::encode(img) {
+            Ok(image) => image,
+            Err(error) => {
+                self.status = crate::i18n::trf("status.could_not_encode_image", &[("e", &error)]);
+                return None;
+            }
         };
-        self.place_png_at(png, w, h, name, dpi)
+        self.place_prepared_image(
+            image,
+            name,
+            dpi,
+            self.page_rect().center(),
+            self.active_layer()?,
+        )
     }
 
     /// Place a picture already encoded as the PNG a bitmap keeps (`w` by
@@ -1616,19 +1796,45 @@ impl App {
         name: Option<String>,
         dpi: Option<(f64, f64)>,
     ) -> Option<tracedraw_core::ShapeId> {
+        let image = PreparedImage {
+            png,
+            width: w,
+            height: h,
+        };
+        self.place_prepared_image(
+            image,
+            name,
+            dpi,
+            self.page_rect().center(),
+            self.active_layer()?,
+        )
+    }
+
+    /// Commit an already encoded image at its final centre in one undo step.
+    pub(crate) fn place_prepared_image(
+        &mut self,
+        image: PreparedImage,
+        name: Option<String>,
+        dpi: Option<(f64, f64)>,
+        center: Point,
+        layer: tracedraw_core::LayerId,
+    ) -> Option<tracedraw_core::ShapeId> {
+        let PreparedImage {
+            png,
+            width: w,
+            height: h,
+        } = image;
         let (dpi_x, dpi_y) =
             dpi.unwrap_or((crate::image_dpi::DEFAULT_DPI, crate::image_dpi::DEFAULT_DPI));
         let mm_w = w as f64 * 25.4 / dpi_x;
         let mm_h = h as f64 * 25.4 / dpi_y;
-        let page = self.page_rect();
-        let c = page.center();
+        let c = center;
         let rect = Rect::new(
             c.x - mm_w / 2.0,
             c.y - mm_h / 2.0,
             c.x + mm_w / 2.0,
             c.y + mm_h / 2.0,
         );
-        let layer = self.active_layer()?;
         let id = self.engine.new_shape_id();
         let mut shape = Shape::new(
             id,
@@ -1822,6 +2028,62 @@ fn simplified(
     })
 }
 
+/// How close (mm) a piece of an open curve may lie to the edge of a
+/// closed object and still count as running along it (#4207).
+const EDGE_TOL: f64 = 0.02;
+
+/// Whether a point of `seg` away from its ends lies further than `tol`
+/// from every outline of `regions`.
+fn leaves_the_edges(seg: kurbo::PathSeg, regions: &[tracedraw_core::BezPath], tol: f64) -> bool {
+    use kurbo::ParamCurve;
+    [0.25, 0.5, 0.75].iter().any(|&t| {
+        let p = seg.eval(t);
+        regions.iter().all(|r| {
+            crate::canvas::nearest_on_path(r, p).is_none_or(|(_, d)| d > tol)
+        })
+    })
+}
+
+/// The parts of the open `line` outside the closed `regions` that do not
+/// only run along their edges.
+fn off_the_edges(
+    line: &tracedraw_core::BezPath,
+    regions: &[tracedraw_core::BezPath],
+    tol: f64,
+) -> tracedraw_core::BezPath {
+    let mut out = tracedraw_core::BezPath::new();
+    let mut end: Option<kurbo::Point> = None;
+    for seg in line.segments() {
+        if !leaves_the_edges(seg, regions, tol) {
+            end = None;
+            continue;
+        }
+        use kurbo::ParamCurve;
+        let a = seg.start();
+        if end.is_none_or(|e| (e - a).hypot() > 1e-9) {
+            out.move_to(a);
+        }
+        match seg {
+            kurbo::PathSeg::Line(l) => out.line_to(l.p1),
+            kurbo::PathSeg::Quad(q) => out.quad_to(q.p1, q.p2),
+            kurbo::PathSeg::Cubic(c) => out.curve_to(c.p1, c.p2, c.p3),
+        }
+        end = Some(seg.end());
+    }
+    out
+}
+
+/// Whether the open `line` runs only inside the closed `regions` or along
+/// their edges (#4207).
+fn line_within(line: &tracedraw_core::BezPath, regions: &[tracedraw_core::BezPath], tol: f64) -> bool {
+    use tracedraw_core::shaping::{cut_open, Keep};
+    if regions.is_empty() {
+        return false;
+    }
+    let outside = cut_open(line, regions, Keep::Outside);
+    off_the_edges(&outside, regions, tol).elements().is_empty()
+}
+
 /// The area an object covers on the page, as an outline read with the
 /// even-odd rule, for the shaping operations: text and curves set to the
 /// nonzero rule (#1919) without holes where their contours overlap, and
@@ -1867,9 +2129,32 @@ fn boundary_area(s: &Shape) -> (tracedraw_core::BezPath, bool) {
     if leaves.is_empty() {
         leaves.push(s.clone());
     }
-    if !leaves.iter().any(open) {
+    // An object's effects that draw shapes of their own (a contour's
+    // steps, a block shadow, an extrusion's faces) are part of what it
+    // covers: the boundary goes round them too (#4831).
+    if leaves.iter().any(|l| !l.effects.is_empty()) {
+        leaves = leaves
+            .into_iter()
+            .flat_map(|l| {
+                if l.effects.is_empty() {
+                    return vec![l];
+                }
+                let ev = tracedraw_core::live::evaluate(&l);
+                let mut main = ev.main;
+                main.effects.clear();
+                let mut out = ev.below;
+                out.push(main);
+                out.extend(ev.above);
+                for o in &mut out {
+                    o.effects.clear();
+                }
+                out
+            })
+            .collect();
+    } else if !leaves.iter().any(open) {
         return (shaping_area(s), false);
     }
+    let any_open = leaves.iter().any(open);
     let empty = tracedraw_core::BezPath::new();
     let mut all = tracedraw_core::BezPath::new();
     for leaf in &leaves {
@@ -1892,7 +2177,7 @@ fn boundary_area(s: &Shape) -> (tracedraw_core::BezPath, bool) {
             overlay(&all, &clean, Op::Weld)
         };
     }
-    (all, true)
+    (all, any_open)
 }
 
 /// What a picture target shows, for a shaping result to hold: the picture
@@ -2059,7 +2344,18 @@ impl App {
         // group by their place in it (#2640).
         let mut ordered = shapes.clone();
         ordered.sort_by_key(|s| self.z_key(s.id));
-        let target = shapes.last().cloned().unwrap_or_else(|| ordered[0].clone());
+        // Options > Edit: with objects picked one by one, Trim can cut the
+        // one picked first, so the one picked last cuts (#3898).
+        let first_is_target = op == Shaping::Trim
+            && self.settings.trim_last_cuts
+            && self.marquee_selection.as_ref() != Some(&self.selection);
+        let target = if first_is_target {
+            shapes.first()
+        } else {
+            shapes.last()
+        }
+        .cloned()
+        .unwrap_or_else(|| ordered[0].clone());
         // The object that keeps its attributes and is cut: the target, the
         // front one (Front Minus Back) or the back one (Back Minus Front).
         let kept = match op {
@@ -2067,7 +2363,10 @@ impl App {
             Shaping::BackMinusFront => ordered[0].clone(),
             _ => target.clone(),
         };
-        let open = |s: &Shape| matches!(s.kind, ShapeKind::Path { closed: false, .. });
+        // A curve marked open whose every part ends where it starts and
+        // that is filled is a closed area like any other: it welds, trims
+        // and is cut by its area (#4603).
+        let open = |s: &Shape| open_curve(s);
         // Weld of open curves alone: there is no area to unite, so the
         // curves are joined end to end where their ends meet (Object >
         // Join Curves, with its gap setting) into one object, instead of
@@ -2076,6 +2375,32 @@ impl App {
             self.weld_open_curves();
             return;
         }
+        // Weld with an open curve as the target whose line runs only
+        // inside the closed objects selected with it or along their edges
+        // (a star drawn with the Pen whose areas Area Fill filled, all
+        // selected): the line adds nothing to the area, so it goes with
+        // the welded objects and the last closed one keeps its
+        // attributes. It was the target, so its leftover pieces along the
+        // edges came back as lines across the welded shape (#4207).
+        let mut swallowed: Vec<tracedraw_core::ShapeId> = Vec::new();
+        let kept = if matches!(op, Shaping::Weld) && open(&kept) {
+            let regions: Vec<tracedraw_core::BezPath> = ordered
+                .iter()
+                .filter(|s| !open(s))
+                .map(Shape::page_path)
+                .collect();
+            let closed_last = shapes.iter().rev().find(|s| !open(s)).cloned();
+            match closed_last {
+                Some(c) if line_within(&kept.page_path(), &regions, EDGE_TOL) => {
+                    swallowed.push(kept.id);
+                    ordered.retain(|s| s.id != kept.id);
+                    c
+                }
+                _ => kept,
+            }
+        } else {
+            kept
+        };
         let subtracts = matches!(
             op,
             Shaping::Trim | Shaping::FrontMinusBack | Shaping::BackMinusFront
@@ -2111,6 +2436,7 @@ impl App {
         let target = kept;
         let mut used: Vec<tracedraw_core::ShapeId> = ordered.iter().map(|s| s.id).collect();
         used.extend(&slicer_ids);
+        used.extend(&swallowed);
         // The area each object fills: text and a curve that fills nonzero
         // (#1919) as the even-odd outline of that area, so its overlaps
         // are not read as holes, and a group as what its objects cover
@@ -2133,7 +2459,10 @@ impl App {
                         .iter()
                         .skip(1)
                         .fold(regions[0].clone(), |acc, p| overlay(&acc, p, Op::Weld));
-                    for el in cut_open(&line, &regions, Keep::Outside).elements() {
+                    // Not the pieces that only run along the edges of
+                    // the welded objects (#4207).
+                    let outside = cut_open(&line, &regions, Keep::Outside);
+                    for el in off_the_edges(&outside, &regions, EDGE_TOL).elements() {
                         welded.push(*el);
                     }
                     welded
@@ -2358,7 +2687,13 @@ impl App {
                 },
             );
             shape.opacity = attrs.opacity;
-            shape
+            // Options asks for a new picture of the result's shape
+            // instead of a clip frame (#4493).
+            if self.settings.shaping_frees_pictures {
+                App::free_framed_picture(&shape).unwrap_or(shape)
+            } else {
+                shape
+            }
         } else if let Some((own, held)) = clip {
             let path = if pieces.is_empty() {
                 result
@@ -3434,6 +3769,24 @@ mod curves_and_target_tests {
         (app, frame, circle)
     }
 
+    /// #4734: inside a clip frame being edited, Align Left (L) and
+    /// Center to Page (P) line a content up with the frame, not the page.
+    #[test]
+    fn align_inside_an_edited_clip_frame_takes_the_frame() {
+        let (mut app, frame, _) = clip_frame_and_circle();
+        app.select(vec![frame]);
+        app.edit_clip_frame();
+        assert!(app.editing_clip_contents());
+        let inner = app.selection.clone();
+        assert_eq!(inner.len(), 1);
+        app.align(crate::ops::Align::Left);
+        let b = app.doc().find_shape(inner[0]).expect("content").bounds();
+        assert!((b.x0 - 10.0).abs() < 1e-6, "{b:?}");
+        app.align(crate::ops::Align::CenterPage);
+        let b = app.doc().find_shape(inner[0]).expect("content").bounds();
+        assert!((b.center().x - 30.0).abs() < 1e-6 && (b.center().y - 30.0).abs() < 1e-6, "{b:?}");
+    }
+
     /// The clip frames on the page with what each holds.
     fn clip_frames(app: &App) -> Vec<(Shape, Vec<Shape>)> {
         app.doc()
@@ -3790,6 +4143,32 @@ mod curves_and_target_tests {
     }
 
     #[test]
+    fn trim_can_cut_the_object_picked_first() {
+        let blue = Fill::Solid(Color::rgb8(0, 0, 255));
+        let red = Fill::Solid(Color::rgb8(255, 0, 0));
+        // Off by default: the object picked last is cut.
+        let mut app = App::headless();
+        let (bottom, top) = two_rects(&mut app);
+        app.select(vec![bottom, top]);
+        app.shaping_with(Shaping::Trim, false, false);
+        assert_eq!(result_fill(&app, &[]), blue);
+        // On: the one picked last cuts the one picked first.
+        let mut app = App::headless();
+        app.settings.trim_last_cuts = true;
+        let (bottom, top) = two_rects(&mut app);
+        app.select(vec![bottom, top]);
+        app.shaping_with(Shaping::Trim, false, false);
+        assert_eq!(result_fill(&app, &[]), red);
+        // Weld keeps its rule.
+        let mut app = App::headless();
+        app.settings.trim_last_cuts = true;
+        let (bottom, top) = two_rects(&mut app);
+        app.select(vec![bottom, top]);
+        app.shaping_with(Shaping::Weld, false, false);
+        assert_eq!(result_fill(&app, &[]), blue);
+    }
+
+    #[test]
     fn shaping_targets_the_last_clicked_object_but_the_bottom_one_of_a_marquee() {
         let blue = Fill::Solid(Color::rgb8(0, 0, 255));
         let red = Fill::Solid(Color::rgb8(255, 0, 0));
@@ -3860,6 +4239,55 @@ mod curves_and_target_tests {
         assert_eq!(app.join_curves(), 1);
         assert_eq!(app.selection, vec![a]);
         assert!(app.doc().find_shape(b).is_none());
+    }
+
+    /// #4603: a filled curve marked open whose every part ends where it
+    /// starts welds as the closed area it draws, in either order: before,
+    /// as the target it stayed open with the other's parts stuck on, and
+    /// as the source nothing happened.
+    #[test]
+    fn a_filled_curve_marked_open_but_ending_where_it_starts_welds() {
+        let square = |x: f64, y: f64| {
+            let mut p = tracedraw_core::BezPath::new();
+            p.move_to((x, y));
+            p.line_to((x + 40.0, y));
+            p.line_to((x + 40.0, y + 40.0));
+            p.line_to((x, y + 40.0));
+            p.line_to((x, y));
+            p
+        };
+        for open_last in [false, true] {
+            let mut app = App::headless();
+            let layer = app.active_layer().expect("layer");
+            let a = app.engine.new_shape_id();
+            let mut green = Shape::new(
+                a,
+                ShapeKind::Path {
+                    path: square(100.0, 100.0),
+                    closed: false,
+                },
+            );
+            green.fill = Fill::Solid(Color::rgb8(0, 160, 0));
+            app.run(tracedraw_core::Command::AddShape {
+                layer,
+                shape: green,
+            });
+            let b = app
+                .new_shape(ShapeKind::Rect {
+                    rect: Rect::new(120.0, 120.0, 160.0, 160.0),
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("rect");
+            assert!(!crate::ops::open_curve(app.doc().find_shape(a).expect("a")));
+            app.select(if open_last { vec![b, a] } else { vec![a, b] });
+            app.shaping(Shaping::Weld);
+            let shapes: Vec<_> = app.doc().all_layers().flat_map(|l| l.shapes.clone()).collect();
+            assert_eq!(shapes.len(), 1, "open last {open_last}: {}", app.status);
+            let area = tracedraw_core::geometry::Shape::area(&shapes[0].page_path()).abs();
+            assert!((area - (3200.0 - 400.0)).abs() < 1.0, "open last {open_last}: {area}");
+            assert!(matches!(shapes[0].kind, ShapeKind::Path { closed: true, .. }));
+        }
     }
 
     /// #1934: Weld of open curves alone joins the ends that meet or
@@ -4069,4 +4497,48 @@ fn is_dropped_picture(path: &std::path::Path) -> bool {
         let _ = path;
         false
     }
+}
+
+/// Whether shaping treats `s` as an open curve: a curve not closed, unless
+/// it is filled and each of its parts ends where it starts, which draws
+/// and fills as closed shapes (a curve from another file can be marked
+/// open that way, #4603).
+pub(crate) fn open_curve(s: &Shape) -> bool {
+    use tracedraw_core::geometry::PathEl;
+    let ShapeKind::Path {
+        closed: false,
+        path,
+    } = &s.kind
+    else {
+        return false;
+    };
+    if matches!(s.fill, tracedraw_core::Fill::None) {
+        return true;
+    }
+    let mut start = None;
+    let mut last = None;
+    let mut ends_meet = true;
+    let mut check = |start: Option<tracedraw_core::geometry::Point>,
+                     last: Option<tracedraw_core::geometry::Point>| {
+        if let (Some(a), Some(b)) = (start, last) {
+            if a.distance(b) > 1e-3 {
+                ends_meet = false;
+            }
+        }
+    };
+    for el in path.elements() {
+        match el {
+            PathEl::MoveTo(p) => {
+                check(start, last);
+                start = Some(*p);
+                last = Some(*p);
+            }
+            PathEl::LineTo(p) => last = Some(*p),
+            PathEl::QuadTo(_, p) => last = Some(*p),
+            PathEl::CurveTo(_, _, p) => last = Some(*p),
+            PathEl::ClosePath => last = start,
+        }
+    }
+    check(start, last);
+    !ends_meet
 }

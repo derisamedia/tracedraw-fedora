@@ -211,8 +211,46 @@ pub fn parse_with_options(
     out.warnings.dedup();
     if options.text_as_paragraphs && !options.text_as_curves {
         crate::pdf_paragraphs::make_paragraphs(&mut out.pages, &line_widths, &char_xs);
+    } else if !options.text_as_curves {
+        for page in &mut out.pages {
+            narrow_wide_lines(&mut page.shapes, &line_widths);
+        }
     }
     Ok(out)
+}
+
+/// Each line of text that comes out wider than the file draws it (its
+/// font missing, or some of its letters, as the Hindi of a page mostly in
+/// English, drawn by another font) narrowed to the file's width with its
+/// character width (#4741): it ran on over the words after it on the
+/// line. A line as wide as the file's, or narrower, stays as it is.
+fn narrow_wide_lines(shapes: &mut [Shape], widths: &HashMap<ShapeId, f64>) {
+    for s in shapes {
+        match &mut s.kind {
+            ShapeKind::Group { children } => narrow_wide_lines(children, widths),
+            ShapeKind::ClipFrame { contents, .. } => narrow_wide_lines(contents, widths),
+            ShapeKind::Text { spans, frame: None, on_path: None, .. } if spans.len() == 1 => {
+                let Some(&want) = widths.get(&s.id) else {
+                    continue;
+                };
+                let span = &mut spans[0];
+                let text = span.text.trim_end().to_string();
+                let drawn = tracedraw_text::fonts().measure(span, &text);
+                if let Some(pct) = narrowed_width_pct(drawn, want) {
+                    span.width_pct = pct;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The character width that fits a line `drawn` mm wide into the `want`
+/// mm the file gives it: only when it is more than 4% too wide, and never
+/// below 40%.
+fn narrowed_width_pct(drawn: f64, want: f64) -> Option<f64> {
+    (drawn.is_finite() && want.is_finite() && want > 0.0 && drawn > want * 1.04)
+        .then(|| (want / drawn * 100.0).clamp(40.0, 100.0))
 }
 
 // ----- Protected files ---------------------------------------------------
@@ -499,6 +537,10 @@ fn pdf_string(b: &[u8]) -> String {
 #[derive(Clone)]
 struct GState {
     ctm: Affine,
+    /// The CTM the content stream started with (the page's, or a form's
+    /// at its `Do` with its own matrix): pattern space is placed from
+    /// it, not from the CTM at the time the pattern is chosen (8.7.2).
+    pattern_ctm: Affine,
     fill: Option<Color>,
     stroke: Option<Color>,
     fill_pattern: Option<Fill>,
@@ -528,6 +570,7 @@ impl Default for GState {
     fn default() -> Self {
         GState {
             ctm: Affine::IDENTITY,
+            pattern_ctm: Affine::IDENTITY,
             fill: Some(Color::BLACK),
             stroke: Some(Color::BLACK),
             fill_pattern: None,
@@ -728,6 +771,66 @@ enum ColorSpace {
     DeviceN(std::rc::Rc<[Colorant]>),
     /// An Indexed space: one index into a table of base colours.
     Indexed(std::rc::Rc<IndexedSpace>),
+    /// A CIE L*a*b* space: L* from 0 to 100, a* and b* within `range`
+    /// (amin, amax, bmin, bmax). Colours are read relative to the space's
+    /// white point, so it needs no keeping.
+    Lab(LabSpace),
+}
+
+/// The a*, b* range of a Lab colour space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LabSpace {
+    range: [f64; 4],
+}
+
+impl LabSpace {
+    /// The space with the default range.
+    const DEFAULT: LabSpace = LabSpace {
+        range: [-100.0, 100.0, -100.0, 100.0],
+    };
+
+    /// L*, a*, b* from samples of 0 to 1, as the default Decode array of
+    /// a picture or the bytes of an Indexed table read them.
+    fn decode_unit(&self, u: [f64; 3]) -> [f64; 3] {
+        let [amin, amax, bmin, bmax] = self.range;
+        [u[0] * 100.0, amin + u[1] * (amax - amin), bmin + u[2] * (bmax - bmin)]
+    }
+
+    /// The sRGB colour of L*, a*, b* (CIE 1976 to XYZ, relative to the
+    /// white point, then the D50-adapted sRGB primaries).
+    fn rgb(&self, lab: [f64; 3]) -> Color {
+        let [amin, amax, bmin, bmax] = self.range;
+        let l = lab[0].clamp(0.0, 100.0);
+        let a = lab[1].clamp(amin.min(amax), amin.max(amax));
+        let b = lab[2].clamp(bmin.min(bmax), bmin.max(bmax));
+        let fy = (l + 16.0) / 116.0;
+        let fx = fy + a / 500.0;
+        let fz = fy - b / 200.0;
+        let g = |t: f64| {
+            if t > 6.0 / 29.0 {
+                t * t * t
+            } else {
+                3.0 * (6.0f64 / 29.0).powi(2) * (t - 4.0 / 29.0)
+            }
+        };
+        // Relative to the white point, then placed on D50.
+        let (x, y, z) = (g(fx) * 0.9642, g(fy), g(fz) * 0.8249);
+        let lin = [
+            3.1338561 * x - 1.6168667 * y - 0.4906146 * z,
+            -0.9787684 * x + 1.9161415 * y + 0.0334540 * z,
+            0.0719453 * x - 0.2289914 * y + 1.4052427 * z,
+        ];
+        let [r, g, b] = lin.map(|c| {
+            let c = c.clamp(0.0, 1.0);
+            let v = if c <= 0.0031308 {
+                12.92 * c
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            v as f32
+        });
+        Color::Rgb { r, g, b }
+    }
 }
 
 /// The table of an Indexed colour space.
@@ -799,7 +902,7 @@ impl ColorSpace {
     fn components(&self) -> usize {
         match self {
             ColorSpace::Gray | ColorSpace::Separation(_) | ColorSpace::Indexed(_) => 1,
-            ColorSpace::Rgb => 3,
+            ColorSpace::Rgb | ColorSpace::Lab(_) => 3,
             ColorSpace::Cmyk => 4,
             ColorSpace::DeviceN(c) => c.len(),
             ColorSpace::Pattern => 0,
@@ -842,8 +945,14 @@ struct FontInfo {
     default_width: f64,
     type3_matrix: Option<Affine>,
     /// The embedded font program's outlines, read when text is imported
-    /// as curves.
+    /// as curves or when the file does not say what its glyphs stand for.
     glyphs: Option<crate::pdf_glyphs::GlyphSource>,
+    /// The file does not say which characters the glyphs are: a two-byte
+    /// font with no ToUnicode map, or a symbolic TrueType font with
+    /// neither a map nor an encoding. Its text is drawn as curves from
+    /// the embedded program; as text it came in empty or as wrong
+    /// letters, and Hebrew text of such a file was missing (#4645).
+    unmapped: bool,
 }
 
 impl FontInfo {
@@ -967,6 +1076,9 @@ struct TextRun {
     /// Advance along the baseline in text space, for appending.
     end_x: f64,
     fill: Option<Color>,
+    /// The pattern the text is filled with, when it is (#4283: a gold
+    /// gradient on titles came in as grey).
+    pattern: Option<Fill>,
     alpha: f64,
     clip: Clip,
     /// A gap the producer left for a space: a space goes in before the
@@ -1742,6 +1854,7 @@ impl<'a> Importer<'a> {
         let content = self.doc.get_page_content(page_id);
         let mut gs = GState {
             ctm: base,
+            pattern_ctm: base,
             ..GState::default()
         };
         self.shapes.clear();
@@ -2316,7 +2429,8 @@ impl<'a> Importer<'a> {
         match self.deref(o) {
             Object::Name(n) => match n.as_slice() {
                 b"DeviceGray" | b"G" | b"CalGray" => ColorSpace::Gray,
-                b"DeviceRGB" | b"RGB" | b"CalRGB" | b"Lab" => ColorSpace::Rgb,
+                b"DeviceRGB" | b"RGB" | b"CalRGB" => ColorSpace::Rgb,
+                b"Lab" => ColorSpace::Lab(LabSpace::DEFAULT),
                 b"DeviceCMYK" | b"CMYK" => ColorSpace::Cmyk,
                 b"Pattern" => ColorSpace::Pattern,
                 _ => ColorSpace::Gray,
@@ -2340,7 +2454,28 @@ impl<'a> Importer<'a> {
                             _ => ColorSpace::Rgb,
                         }
                     }
-                    b"CalRGB" | b"Lab" => ColorSpace::Rgb,
+                    b"CalRGB" => ColorSpace::Rgb,
+                    b"Lab" => {
+                        // [/Lab << /WhitePoint [X 1 Z] /Range [...] >>]:
+                        // the colours read relative to the white point.
+                        let d = a.get(1).and_then(|d| self.dict_of(d)).cloned();
+                        let nums = |key: &[u8], n: usize| -> Option<Vec<f64>> {
+                            let v: Vec<f64> = d
+                                .as_ref()
+                                .and_then(|d| self.get(d, key))
+                                .and_then(|o| self.deref(o).as_array().ok())?
+                                .iter()
+                                .filter_map(|x| Self::num(self.deref(x)))
+                                .filter(|x| x.is_finite())
+                                .collect();
+                            (v.len() == n).then_some(v)
+                        };
+                        let mut lab = LabSpace::DEFAULT;
+                        if let Some(r) = nums(b"Range", 4) {
+                            lab.range = [r[0], r[1], r[2], r[3]];
+                        }
+                        ColorSpace::Lab(lab)
+                    }
                     b"CalGray" => ColorSpace::Gray,
                     b"Indexed" | b"I" => {
                         // [/Indexed base hival lookup]
@@ -2823,6 +2958,7 @@ impl<'a> Importer<'a> {
         {
             gs.ctm *= m;
         }
+        gs.pattern_ctm = gs.ctm;
         if let Some(b) = self
             .get(&stream.dict, b"BBox")
             .and_then(|o| self.rect_of(o))
@@ -2883,6 +3019,75 @@ impl<'a> Importer<'a> {
     fn decode_image(&mut self, stream: &Stream) -> Option<(Vec<u8>, u32, u32)> {
         let (rgba, w, h) = self.decode_pixels(stream)?;
         Some((tracedraw_render_png(w, h, &rgba), w, h))
+    }
+
+    /// The samples of a fax-compressed (CCITTFaxDecode) picture, one bit
+    /// a pixel, rows padded to whole bytes, as the filter gives them: 0
+    /// black and 1 white unless `BlackIs1` says otherwise. Group 4 (`K`
+    /// below 0) and one-dimensional Group 3 (`K` 0) are read. Before, the
+    /// filter was not read at all and such a picture (a scanned black and
+    /// white page) was missing (#4644). Filters before it are undone first.
+    fn ccitt_samples(&self, stream: &Stream, filters: &[Vec<u8>], w: u32, h: u32) -> Option<Vec<u8>> {
+        let d = &stream.dict;
+        let data = if filters.len() > 1 {
+            let mut tmp = stream.clone();
+            tmp.dict.set(
+                "Filter",
+                Object::Array(
+                    filters[..filters.len() - 1]
+                        .iter()
+                        .map(|f| Object::Name(f.clone()))
+                        .collect(),
+                ),
+            );
+            tmp.dict.remove(b"DecodeParms");
+            tmp.decompressed_content().ok()?
+        } else {
+            stream.content.clone()
+        };
+        // The parameters of the last filter.
+        let parms = match self.get(d, b"DecodeParms") {
+            Some(Object::Dictionary(p)) => Some(p),
+            Some(Object::Array(a)) => a.last().and_then(|o| self.deref(o).as_dict().ok()),
+            _ => None,
+        };
+        let param = |key: &[u8]| parms.and_then(|p| self.get(p, key));
+        let k = param(b"K").and_then(Self::num).unwrap_or(0.0);
+        let black_is_1 = matches!(param(b"BlackIs1"), Some(Object::Boolean(true)));
+        let width = u16::try_from(w).ok()?;
+        let height = u16::try_from(h).ok()?;
+        let row = (w as usize).div_ceil(8);
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(row.checked_mul(h as usize)?).ok()?;
+        let mut lines = 0usize;
+        let mut put = |line: &[u16]| {
+            if lines >= h as usize {
+                return;
+            }
+            lines += 1;
+            let start = out.len();
+            out.resize(start + row, 0);
+            for (x, c) in fax::decoder::pels(line, width).enumerate() {
+                let white = c == fax::Color::White;
+                if white != black_is_1 {
+                    out[start + x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        };
+        let read = if k < 0.0 {
+            fax::decoder::decode_g4(data.iter().copied(), width, Some(height), &mut put)
+        } else if k == 0.0 {
+            fax::decoder::decode_g3(data.iter().copied(), &mut put)
+        } else {
+            None
+        };
+        // A picture cut short keeps the lines read, the rest white.
+        if read.is_none() && lines == 0 {
+            return None;
+        }
+        let white = if black_is_1 { 0 } else { 0xff };
+        out.resize(row * h as usize, white);
+        Some(out)
     }
 
     /// An image XObject's RGBA pixels and size, as [`Self::decode_image`]
@@ -3069,11 +3274,21 @@ impl<'a> Importer<'a> {
                             self.warn(format!("image of {w} x {h} pixels too large; skipped"));
                             return None;
                         }
-                        match stream.decompressed_content() {
-                            Ok(d) => d,
-                            Err(e) => {
-                                self.warn(format!("image data not decoded: {e}"));
-                                return None;
+                        if matches!(last, b"CCITTFaxDecode" | b"CCF") {
+                            match self.ccitt_samples(stream, &filters, w, h) {
+                                Some(d) => d,
+                                None => {
+                                    self.warn("fax-compressed (CCITT) image not decoded; skipped");
+                                    return None;
+                                }
+                            }
+                        } else {
+                            match stream.decompressed_content() {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    self.warn(format!("image data not decoded: {e}"));
+                                    return None;
+                                }
                             }
                         }
                     };
@@ -3173,6 +3388,12 @@ impl<'a> Importer<'a> {
                                     };
                                     let [r, g, b] =
                                         cmyk_screen.rgb([to8(c), to8(m), to8(yy), to8(k)]);
+                                    (r, g, b)
+                                }
+                                ColorSpace::Lab(lab) => {
+                                    let u = comps.map(|v| if inverted { 1.0 - v } else { v } as f64);
+                                    let [r, g, b] =
+                                        lab.rgb(lab.decode_unit([u[0], u[1], u[2]])).to_rgb8();
                                     (r, g, b)
                                 }
                                 ColorSpace::DeviceN(_) => {
@@ -3279,7 +3500,9 @@ impl<'a> Importer<'a> {
                 .get(&pd, b"Shading")
                 .and_then(|o| self.dict_of(o))
                 .cloned()?;
-            return self.shading_fill(&sh, gs.ctm * matrix).map(Fill::Fountain);
+            return self
+                .shading_fill(&sh, gs.pattern_ctm * matrix)
+                .map(Fill::Fountain);
         }
         // Tiling pattern: the tile content is rendered into a vector
         // pattern fill when it is small enough, else its average colour.
@@ -3303,12 +3526,37 @@ impl<'a> Importer<'a> {
             // the page's open clip frame set aside and taken up again after.
             let saved_open = self.open.take();
             let saved = std::mem::take(&mut self.shapes);
-            let m = gs.ctm * matrix;
-            let scale = Self::scale_of(m);
+            // Pattern space to the page: the pattern's matrix from the
+            // CTM its content stream started with, not the CTM of the
+            // moment (a fill chosen after a `cm` that scales the text
+            // would otherwise blow the tiles up by that scale).
+            let m = gs.pattern_ctm * matrix;
+            let [a, b, c, d, _, _] = m.as_coeffs();
+            // Tiles that stay upright (flipped or not) are drawn in their
+            // own mm with Y up, from the corner of the box nearest the
+            // origin, and placed where that corner falls on the page;
+            // turned ones keep the scale only.
+            let upright = b.abs() < 1e-9 && c.abs() < 1e-9;
+            let (sx, sy) = if upright {
+                (a, d)
+            } else {
+                let s = Self::scale_of(m);
+                (s, s)
+            };
+            let corner = Point::new(
+                if sx < 0.0 { bbox.x1 } else { bbox.x0 },
+                if sy < 0.0 { bbox.y1 } else { bbox.y0 },
+            );
             let mut inner = GState {
-                ctm: Affine::scale(scale) * Affine::translate((-bbox.x0, -bbox.y0)),
+                ctm: Affine::scale_non_uniform(sx, sy) * Affine::translate((-corner.x, -corner.y)),
                 ..GState::default()
             };
+            // The tile stream's `Matrix` is the pattern's, taken in `m`
+            // above: drawing the tile as a form must not apply it again,
+            // or a pattern placed away from the origin draws its content
+            // outside its own tile and fills with nothing (#4632).
+            let mut tile = tile.clone();
+            tile.dict.remove(b"Matrix");
             let before = self.ops;
             self.draw_form(&tile, &mut inner, depth + 1);
             self.ops = before + 1;
@@ -3319,13 +3567,19 @@ impl<'a> Importer<'a> {
                 return None;
             }
             let tile_size = Size::new(
-                (xstep.abs() * scale).max(tracedraw_core::Pattern::MIN_TILE_MM),
-                (ystep.abs() * scale).max(tracedraw_core::Pattern::MIN_TILE_MM),
+                (xstep * sx).abs().max(tracedraw_core::Pattern::MIN_TILE_MM),
+                (ystep * sy).abs().max(tracedraw_core::Pattern::MIN_TILE_MM),
             );
+            let at = m * corner;
+            let placement = tracedraw_core::style::PatternPlacement {
+                offset_x: if upright { at.x } else { 0.0 },
+                offset_y: if upright { at.y } else { 0.0 },
+                ..Default::default()
+            };
             return Some(Fill::Pattern(tracedraw_core::Pattern::Vector {
                 shapes,
                 tile: tile_size,
-                placement: Default::default(),
+                placement,
             }));
         }
         None
@@ -3624,10 +3878,27 @@ impl<'a> Importer<'a> {
                     })
                     .collect()
             }
-            _ => {
-                self.warn("PostScript calculator shading function approximated");
-                vec![t]
+            4 => {
+                // A PostScript calculator program (#4283).
+                let range = self
+                    .get(fd, b"Range")
+                    .map(|o| self.nums(o))
+                    .unwrap_or_default();
+                let out = match &obj {
+                    Object::Stream(s) => {
+                        let data = s
+                            .decompressed_content()
+                            .unwrap_or_else(|_| s.content.clone());
+                        crate::pdf_calc::eval(&data, &[x], &range)
+                    }
+                    _ => None,
+                };
+                out.unwrap_or_else(|| {
+                    self.warn("PostScript calculator function not readable; approximated");
+                    vec![t]
+                })
             }
+            _ => vec![t],
         }
     }
 
@@ -3690,9 +3961,39 @@ impl<'a> Importer<'a> {
             if flags & (1 << 6) != 0 {
                 italic = true;
             }
-            if let Some(w) = self.get(desc, b"StemV").and_then(Self::num) {
-                if w >= 120.0 {
-                    bold = true;
+            // The weight the font itself states (an embedded TrueType or
+            // OpenType font's own, else the descriptor's FontWeight) goes
+            // before the stem width, which some producers only estimate
+            // (#4212: a regular font with /StemV 131 came out bold).
+            let stated = self
+                .get(desc, b"FontFile2")
+                .or_else(|| self.get(desc, b"FontFile3"))
+                .and_then(|o| match o {
+                    Object::Stream(s) => {
+                        let data = s
+                            .decompressed_content()
+                            .unwrap_or_else(|_| s.content.clone());
+                        ttf_parser::Face::parse(&data, 0)
+                            .ok()
+                            .filter(|f| f.tables().os2.is_some())
+                            .map(|f| f.weight().to_number())
+                    }
+                    _ => None,
+                })
+                .map(f64::from)
+                .or_else(|| self.get(desc, b"FontWeight").and_then(Self::num));
+            match stated {
+                Some(w) => {
+                    if w >= 600.0 {
+                        bold = true;
+                    }
+                }
+                None => {
+                    if let Some(w) = self.get(desc, b"StemV").and_then(Self::num) {
+                        if w >= 120.0 {
+                            bold = true;
+                        }
+                    }
                 }
             }
             if let Some(mw) = self.get(desc, b"MissingWidth").and_then(Self::num) {
@@ -3812,7 +4113,19 @@ impl<'a> Importer<'a> {
                 default_width *= s;
             }
         }
-        let glyphs = if self.curves && type3_matrix.is_none() {
+        let symbolic = descriptor.as_ref().is_some_and(|d| {
+            let flags = self.get(d, b"Flags").and_then(Self::num).unwrap_or(0.0) as i64;
+            flags & (1 << 2) != 0 && self.get(d, b"FontFile2").is_some()
+        });
+        // Only the identity encodings give the glyph of a code directly.
+        let identity = matches!(
+            self.get(fd, b"Encoding").and_then(|o| o.as_name().ok()),
+            Some(b"Identity-H" | b"Identity-V")
+        );
+        let unmapped = to_unicode.as_ref().is_none_or(|m| m.is_empty())
+            && ((two_byte && identity)
+                || (subtype == b"TrueType" && symbolic && self.get(fd, b"Encoding").is_none()));
+        let glyphs = if (self.curves || unmapped) && type3_matrix.is_none() {
             self.glyph_source(fd, &desc_font, descriptor.as_ref(), two_byte, one_byte)
         } else {
             None
@@ -3829,6 +4142,7 @@ impl<'a> Importer<'a> {
             default_width,
             type3_matrix,
             glyphs,
+            unmapped,
         }
     }
 
@@ -4327,7 +4641,7 @@ impl<'a> Importer<'a> {
         let invisible = gs.render_mode == 3 || gs.render_mode == 7;
         // Text as curves: each glyph's outline from the embedded font, in
         // place, as one filled object per string.
-        if let Some(glyphs) = font.glyphs.as_ref().filter(|_| self.curves) {
+        if let Some(glyphs) = font.glyphs.as_ref().filter(|_| self.curves || font.unmapped) {
             if let Some(r) = run.take() {
                 self.flush_run(r);
             }
@@ -4364,7 +4678,10 @@ impl<'a> Importer<'a> {
                     shape.fill_rule = tracedraw_core::shaping::FillRule::NonZero;
                 }
                 shape.fill = if text_filled(gs) {
-                    Fill::Solid(gs.fill.unwrap_or(Color::BLACK))
+                    match &gs.fill_pattern {
+                        Some(p) => p.clone(),
+                        None => Fill::Solid(gs.fill.unwrap_or(Color::BLACK)),
+                    }
                 } else {
                     Fill::None
                 };
@@ -4448,6 +4765,7 @@ impl<'a> Importer<'a> {
                     && r.mask == gs.soft_mask
                     && (r.size_pt - size_pt).abs() < 1e-6
                     && r.fill == gs.fill
+                    && r.pattern == gs.fill_pattern
                     && (same_line(&r.matrix, &trm, r.end_x, gs.font_size)
                         || (joins
                             && near_line(
@@ -4500,6 +4818,7 @@ impl<'a> Importer<'a> {
                     matrix: trm,
                     end_x: 0.0,
                     fill: gs.fill,
+                    pattern: gs.fill_pattern.clone(),
                     alpha: gs.fill_alpha,
                     clip: gs.clip.clone(),
                     space_pending: false,
@@ -4701,6 +5020,7 @@ impl<'a> Importer<'a> {
         shape.transform = transform;
         shape.fill = match r.fill {
             _ if !r.filled => Fill::None,
+            _ if r.pattern.is_some() => r.pattern.clone().unwrap_or_default(),
             Some(c) => Fill::Solid(c),
             None => Fill::Solid(Color::BLACK),
         };
@@ -4919,6 +5239,11 @@ fn color_from_components(v: &[f64], cs: &ColorSpace) -> Option<Color> {
             g: c(1),
             b: c(2),
         }),
+        // L*, a*, b* as they are, not 0 to 1 (#5095).
+        (ColorSpace::Lab(lab), 3) => {
+            let raw = |i: usize| v.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+            Some(lab.rgb([raw(0), raw(1), raw(2)]))
+        }
         (ColorSpace::Cmyk, 4) => Some(Color::Cmyk {
             c: c(0),
             m: c(1),
@@ -4947,6 +5272,9 @@ fn color_from_components(v: &[f64], cs: &ColorSpace) -> Option<Color> {
             let n = table.base.components();
             let entry = table.lookup.get(index * n..(index + 1) * n)?;
             let comps: Vec<f64> = entry.iter().map(|b| *b as f64 / 255.0).collect();
+            if let (ColorSpace::Lab(lab), [l, a, b]) = (&table.base, comps.as_slice()) {
+                return Some(lab.rgb(lab.decode_unit([*l, *a, *b])));
+            }
             color_from_components(&comps, &table.base)
         }
         // A function giving another number of components than its
@@ -6361,6 +6689,50 @@ mod tests {
         assert_eq!(texts, vec!["\u{5E9}\u{5DC}\u{5D5}\u{5DD}".to_string()]);
     }
 
+    /// #4741: a line whose font is missing comes in no wider than the
+    /// file draws it, its character width narrowed, so it does not run
+    /// over the words after it; a line that fits stays at 100%.
+    #[test]
+    fn a_line_in_a_missing_font_keeps_the_file_s_width() {
+        assert_eq!(narrowed_width_pct(10.3, 10.0), None);
+        assert_eq!(narrowed_width_pct(9.0, 10.0), None);
+        assert_eq!(narrowed_width_pct(20.0, 10.0), Some(50.0));
+        assert_eq!(narrowed_width_pct(100.0, 10.0), Some(40.0));
+        assert_eq!(narrowed_width_pct(f64::NAN, 10.0), None);
+        assert_eq!(narrowed_width_pct(12.0, 0.0), None);
+        // A font no system has, its letters half an em wide: "WWWW" in
+        // any stand-in is wider.
+        let font = "<< /Type /Font /Subtype /TrueType /BaseFont /NoSuchFontAnywhere /FirstChar 87 /LastChar 87 /Widths [500] >>".to_string();
+        let bytes = one_page(
+            "BT /F1 12 Tf 20 50 Td (WWWWWWWW) Tj ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let span = imp.pages[0]
+            .shapes
+            .iter()
+            .find_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some(spans[0].clone()),
+                _ => None,
+            })
+            .expect("a text");
+        let plain = TextSpan {
+            width_pct: 100.0,
+            ..span.clone()
+        };
+        let wide = tracedraw_text::fonts().measure(&plain, &plain.text);
+        if wide <= 0.0 {
+            return; // no font to draw it with here
+        }
+        // 8 letters of half an em at 12 pt, in mm.
+        let file = 8.0 * 0.5 * 12.0 * 25.4 / 72.0;
+        assert!(span.width_pct < 100.0, "{}", span.width_pct);
+        let now = tracedraw_text::fonts().measure(&span, &span.text);
+        assert!(now <= file * 1.05, "{now} <= {file}");
+    }
+
     /// A simple font whose codes A to O stand for Devanagari glyphs the
     /// way real Hindi PDFs map them: some to a letter with its virama, one
     /// to a whole conjunct.
@@ -7054,6 +7426,47 @@ mod tests {
         assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
     }
 
+    /// A tiling pattern placed away from the origin by its matrix, and
+    /// chosen after a `cm` that scales the text, keeps its tiles at the
+    /// size and place its matrix gives from the page: the tile's content
+    /// was moved by the pattern's matrix a second time, out of its own
+    /// tile, and the tiles were scaled by the `cm`, so text filled with
+    /// a gradient picture came out with no gradient (#4632).
+    #[test]
+    fn a_tiling_pattern_keeps_its_place_and_size() {
+        let tile = stream(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 10] \
+             /XStep 20 /YStep 10 /Matrix [1 0 0 1 40 30]",
+            "0 0 1 rg 0 0 20 10 re f",
+        );
+        let bytes = one_page(
+            "q 3 0 0 3 0 0 cm /Pattern cs /P scn 10 5 10 5 re f Q",
+            "<< /Pattern << /P 5 0 R >> >>",
+            &[tile],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let p = &imp.pages[0];
+        assert_eq!(p.shapes.len(), 1, "{:?}", imp.warnings);
+        let Fill::Pattern(tracedraw_core::Pattern::Vector {
+            shapes,
+            tile,
+            placement,
+        }) = &p.shapes[0].fill
+        else {
+            panic!("{:?}", p.shapes[0].fill);
+        };
+        assert!((tile.width - 20.0 * PT_MM).abs() < 1e-6, "{tile:?}");
+        assert!((tile.height - 10.0 * PT_MM).abs() < 1e-6, "{tile:?}");
+        assert!((placement.offset_x - 40.0 * PT_MM).abs() < 1e-6);
+        assert!((placement.offset_y - 30.0 * PT_MM).abs() < 1e-6);
+        // The tile's square fills its own tile, not a place 40 pt away.
+        let b = shapes[0].bounds();
+        assert!(b.x0.abs() < 1e-6 && b.y0.abs() < 1e-6, "{b:?}");
+        assert!((b.x1 - 20.0 * PT_MM).abs() < 1e-6, "{b:?}");
+        assert!((b.y1 - 10.0 * PT_MM).abs() < 1e-6, "{b:?}");
+    }
+
     /// A PDF in RGB colours, clipped ones too, opens as an RGB document,
     /// and one in CMYK colours as a CMYK one, so a .cdr saved from it
     /// keeps its colour model (#3917).
@@ -7096,6 +7509,77 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A gradient whose function is a PostScript calculator program, and
+    /// one in a Separation space whose tint transform is one, keep their
+    /// colours (#4283: a yellow gradient came in as one grey).
+    #[test]
+    fn calculator_functions_keep_a_gradients_colours() {
+        let yellow = stream(
+            "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1 0 1]",
+            "{ 0 exch 0 exch 0 }",
+        );
+        let tint = stream(
+            "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1 0 1]",
+            "{ dup 0 mul exch dup 0.2 mul exch dup 1 mul exch 0 mul }",
+        );
+        let bytes = one_page(
+            "/Pattern cs /P1 scn 0 0 100 100 re f /Pattern cs /P2 scn 100 0 100 100 re f",
+            "<< /Pattern << /P1 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [0 0 100 0] /Function 5 0 R >> >> \
+             /P2 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace [/Separation /Gold /DeviceCMYK 6 0 R] /Coords [100 0 200 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >> >> >>",
+            &[yellow, tint],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        let Fill::Fountain(f) = &shapes[0].fill else {
+            panic!("{:?}", shapes[0].fill);
+        };
+        let last = f.stops.last().unwrap().color;
+        assert_eq!(
+            last,
+            Color::Cmyk {
+                c: 0.0,
+                m: 0.0,
+                y: 1.0,
+                k: 0.0
+            },
+            "{:?}",
+            f.stops
+        );
+        assert_eq!(imp.inks.len(), 1);
+        let cmyk = imp.inks[0].cmyk;
+        assert!(
+            cmyk[0].abs() < 1e-6 && (cmyk[1] - 0.2).abs() < 1e-6 && (cmyk[2] - 1.0).abs() < 1e-6,
+            "{cmyk:?}"
+        );
+    }
+
+    /// Text filled with a gradient pattern keeps the gradient, in a text
+    /// and as curves alike (#4283: gold titles came in grey).
+    #[test]
+    fn text_filled_with_a_gradient_keeps_it() {
+        let res = "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> \
+             /Pattern << /P1 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 40 0 60] /Function << /FunctionType 2 /Domain [0 1] /C0 [0.6 0.45 0.1] /C1 [1 0.85 0.4] /N 1 >> >> >> >> >>";
+        let bytes = one_page(
+            "/Pattern cs /P1 scn BT /F1 20 Tf 20 40 Td (Gold) Tj ET 0 g BT /F1 20 Tf 20 10 Td (Plain) Tj ET",
+            res,
+            &[],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<&tracedraw_core::Shape> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.kind, ShapeKind::Text { .. }))
+            .collect();
+        assert_eq!(texts.len(), 2, "{:?}", imp.warnings);
+        let Fill::Fountain(f) = &texts[0].fill else {
+            panic!("{:?}", texts[0].fill);
+        };
+        assert_eq!(f.stops.len(), 2);
+        assert_eq!(texts[1].fill, Fill::Solid(Color::Gray { v: 0.0 }));
     }
 
     /// A damaged file opens without taking the program down: a gradient
@@ -7227,6 +7711,36 @@ mod tests {
         assert_eq!(doc.inks[0].name, "Warm Red");
     }
 
+    /// A spot ink whose stand-in is given in a Lab space reads L* from 0
+    /// to 100 and a*, b* as they are, not as RGB: a dark red and a cream
+    /// came out white, and the artwork vanished on a white page (#5095).
+    #[test]
+    fn spot_ink_with_a_lab_stand_in() {
+        let content = "/CS0 cs 1 scn 0 0 10 10 re f /CS1 cs 1 scn 20 0 10 10 re f /CS2 cs 50 0 0 sc 40 0 10 10 re f";
+        let resources = "<< /ColorSpace << \
+             /CS0 [/Separation /PANTONE#201815#20C [/Lab << /WhitePoint [0.9642 1 0.8249] /Range [-128 127 -128 127] >>] << /FunctionType 2 /Domain [0 1] /C0 [100 0 0] /C1 [29.8 38 20] /N 1 >>] \
+             /CS1 [/Separation /Cream [/Lab << /WhitePoint [0.9642 1 0.8249] >>] << /FunctionType 2 /Domain [0 1] /C0 [100 0 0] /C1 [92.5 2 7] /N 1 >>] \
+             /CS2 [/Lab << /WhitePoint [0.9642 1 0.8249] >>] \
+             >> >>";
+        let bytes = one_page(content, resources, &[]);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        assert_eq!(imp.inks.len(), 2, "{:?}", imp.warnings);
+        let rgb = |cmyk: [f32; 4]| {
+            Color::Cmyk { c: cmyk[0], m: cmyk[1], y: cmyk[2], k: cmyk[3] }.to_rgb8()
+        };
+        let [r, g, b] = rgb(imp.inks[0].cmyk);
+        assert!(r > 80 && r < 180 && g < 70 && b < 80, "dark red: {r} {g} {b}");
+        let [r, g, b] = rgb(imp.inks[1].cmyk);
+        assert!(r > 200 && g > 200 && b > 180 && b < r, "cream: {r} {g} {b}");
+        // A plain Lab colour: L* 50 is a middle grey.
+        let Fill::Solid(c) = imp.pages[0].shapes[2].fill else {
+            panic!("solid fill");
+        };
+        let [r, g, b] = c.to_rgb8();
+        assert!((110..=125).contains(&r) && r == g && g.abs_diff(b) <= 2, "grey: {r} {g} {b}");
+    }
+
     /// A one-bit picture in a Separation space: 0 is no ink (white), 1
     /// full ink, not the other way round (#1703); its ink stays out of the
     /// drawing's inks, the picture keeping its pixels.
@@ -7255,6 +7769,45 @@ mod tests {
         }
         .to_rgb8();
         assert_eq!([px[1].red(), px[1].green(), px[1].blue()], gold);
+    }
+
+    /// A fax-compressed (CCITT Group 4) black and white picture, as a
+    /// scanned page is stored, was not read and went missing (#4644). The
+    /// picture: 8 x 2, the first row white then black, the second black.
+    #[test]
+    fn fax_compressed_pictures_are_read() {
+        let g4: &[u8] = &[0x36, 0xc9, 0xa8, 0xa0, 0x02, 0x00, 0x20];
+        let read = |parms: &str| {
+            let mut image = format!(
+                "<< /Type /XObject /Subtype /Image /Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 8 /Rows 2 {parms} >> /Length {} >>\nstream\n",
+                g4.len()
+            )
+            .into_bytes();
+            image.extend_from_slice(g4);
+            image.extend_from_slice(b"\nendstream");
+            let bytes = pdf_bin(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>".to_vec(),
+                stream("", "q 80 0 0 20 10 10 cm /Im1 Do Q").into_bytes(),
+                image,
+            ]);
+            let mut ids = IdSource::default();
+            let imp = parse(&bytes, &mut ids).expect("parse");
+            let ShapeKind::Bitmap { png, .. } = &imp.pages[0].shapes[0].kind else {
+                panic!("{:?} {:?}", imp.pages[0].shapes.first().map(|s| &s.kind), imp.warnings);
+            };
+            let pm = tiny_skia::Pixmap::decode_png(png).expect("png");
+            pm.pixels().iter().map(|p| p.red()).collect::<Vec<_>>()
+        };
+        let px = read("");
+        assert_eq!(px.len(), 16);
+        assert_eq!(&px[..8], &[255, 255, 255, 255, 0, 0, 0, 0]);
+        assert!(px[8..].iter().all(|v| *v == 0), "{px:?}");
+        // BlackIs1 turns the samples over.
+        let px = read("/BlackIs1 true");
+        assert_eq!(&px[..8], &[0, 0, 0, 0, 255, 255, 255, 255]);
+        assert!(px[8..].iter().all(|v| *v == 255), "{px:?}");
     }
 
     /// A one-page PDF drawing the CMYK JPEG `jpeg` (8 x 8 pixels) with
@@ -7795,6 +8348,69 @@ mod tests {
         // The space is 278 thousandths of an em wide, so the letters
         // start 30 points on, as the reference does.
         assert!((x("Pro") - refx).abs() < 1e-3, "{texts:?}");
+    }
+
+    /// An embedded font's own weight goes before a wide stem width in its
+    /// descriptor (#4212: a regular font whose producer wrote /StemV 131
+    /// came out bold, and so did its WMF export); without an embedded
+    /// font the stem width still tells.
+    #[test]
+    fn an_embedded_fonts_own_weight_decides_bold() {
+        use lopdf::{dictionary, Object, Stream};
+        let quicksand: &[u8] = include_bytes!("../../text/testdata/Quicksand-VF.ttf");
+        let bold_of = |embed: bool| {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut desc = dictionary! {
+                "Type" => "FontDescriptor", "FontName" => "ABCDEF+Sans", "Flags" => 131076,
+                "FontBBox" => vec![0.into(), (-15).into(), 875.into(), 750.into()],
+                "ItalicAngle" => 0, "Ascent" => 750, "Descent" => -15, "CapHeight" => 742,
+                "StemV" => 131,
+            };
+            if embed {
+                let file = doc.add_object(Stream::new(dictionary! {}, quicksand.to_vec()));
+                desc.set("FontFile2", file);
+            }
+            let desc = doc.add_object(desc);
+            let font = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => "ABCDEF+Sans",
+                "FirstChar" => 65, "LastChar" => 66,
+                "Widths" => vec![600.into(), 600.into()],
+                "Encoding" => "WinAnsiEncoding", "FontDescriptor" => desc,
+            });
+            let contents = doc.add_object(Stream::new(
+                dictionary! {},
+                b"BT /F1 12 Tf 20 20 Td (AB) Tj ET".to_vec(),
+            ));
+            let pages_id = doc.new_object_id();
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+                "Contents" => contents,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(
+                    dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 },
+                ),
+            );
+            let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", catalog);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).expect("writes");
+            let mut ids = IdSource::default();
+            let imp = parse(&out, &mut ids).expect("parse");
+            imp.pages[0]
+                .shapes
+                .iter()
+                .find_map(|s| match &s.kind {
+                    ShapeKind::Text { spans, .. } => Some(spans[0].bold),
+                    _ => None,
+                })
+                .expect("a text")
+        };
+        assert!(!bold_of(true));
+        assert!(bold_of(false));
     }
 
     /// Bold and italic a word processor makes up for a font with no such
@@ -8425,6 +9041,28 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["युक्ति", "मुश्किल", "स्कूल", "विश्वास", "उपयुक्त"]);
+    }
+
+    /// A two-byte font whose file says nothing of what its glyphs stand
+    /// for (no ToUnicode map, an identity encoding) came in as empty text,
+    /// and Hebrew text of such a PDF was missing (#4645): its glyphs are
+    /// drawn as curves from the embedded font, in place.
+    #[test]
+    fn glyphs_without_characters_come_in_as_curves() {
+        let bytes = glyph_pdf(&[&[1, 13, 14]], &[]);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 1, "{shapes:?}");
+        let ShapeKind::Path { path, .. } = &shapes[0].kind else {
+            panic!("{:?}", shapes[0].kind);
+        };
+        assert!(path.elements().len() > 3);
+        assert_eq!(shapes[0].fill, Fill::Solid(Color::BLACK));
+        // With a map the glyphs stay text.
+        let bytes = glyph_pdf(&[&[1, 13, 14]], &[(1, "\u{0915}"), (13, "\u{0932}"), (14, "\u{092E}")]);
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        assert!(matches!(imp.pages[0].shapes[0].kind, ShapeKind::Text { .. }));
     }
 
     /// A PDF whose text is in an embedded Type 1 font (`FontFile`) with
