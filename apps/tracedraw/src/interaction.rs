@@ -197,8 +197,39 @@ fn paste_event_modifiers(events: &[egui::Event], fallback: Modifiers) -> Modifie
 }
 
 /// The paste shortcuts: Ctrl+V (Cmd+V), Shift+Insert and the Paste key.
-fn is_paste_key(key: egui::Key, mods: Modifiers) -> bool {
+pub(crate) fn is_paste_key(key: egui::Key, mods: Modifiers) -> bool {
     key == Key::Paste || (mods.command && key == Key::V) || (mods.shift && key == Key::Insert)
+}
+
+/// The presses of the align and distribute keys (L, R, T, B, E, C, P,
+/// plain or with Shift, and Shift+A) that come after a press or release
+/// of a pointer button among `events` (see D#5149), with their releases.
+fn align_keys_after_click(events: &[egui::Event]) -> Vec<egui::Event> {
+    use egui::{Event, Key};
+    const KEYS: [Key; 8] = [Key::L, Key::R, Key::T, Key::B, Key::E, Key::C, Key::P, Key::A];
+    let mut clicked = false;
+    let mut late: Vec<egui::Event> = Vec::new();
+    for e in events {
+        match e {
+            Event::PointerButton { .. } => clicked = true,
+            Event::Key {
+                key, modifiers, ..
+            } if KEYS.contains(key)
+                && (modifiers.is_none() || *modifiers == egui::Modifiers::SHIFT) =>
+            {
+                // A release goes with its press, so the key is not left
+                // held in the next frame.
+                let pressed_late = matches!(e, Event::Key { pressed: true, .. }) && clicked;
+                let released_late = matches!(e, Event::Key { pressed: false, .. })
+                    && late.iter().any(|l| matches!(l, Event::Key { key: k, .. } if k == key));
+                if pressed_late || released_late {
+                    late.push(e.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    late
 }
 
 /// Whether a paste shortcut went up without a paste event or a press
@@ -1551,6 +1582,9 @@ impl App {
     /// The handles of one side stand at least [`HANDLE_GAP`] points
     /// apart, however thin the box is on screen.
     pub fn handle_positions(&self, b: Rect) -> [(Handle, egui::Pos2); 8] {
+        if let Some((f, lb)) = self.turned_frame() {
+            return self.turned_handle_positions(f, lb);
+        }
         let off = if self.rotate_mode {
             ROTATE_HANDLE_OFFSET
         } else {
@@ -1577,6 +1611,63 @@ impl App {
             (Handle::S, r.center_bottom()),
             (Handle::SE, r.right_bottom()),
         ]
+    }
+
+    /// With Options > Nodes and Handles > "Selection handles turn with a turned object"
+    /// on (#4535), one turned object picked with a Pick tool, outside
+    /// rotate mode: the map from its own space to the page, and its box
+    /// there. Its handles then stand on that turned box and scale it
+    /// along its own axes. `None` for an object square to the page (its
+    /// own box is the page box), several objects, texts (their frames
+    /// resize in their own way) and the other tools.
+    pub fn turned_frame(&self) -> Option<(Affine, Rect)> {
+        if !self.settings.handles_turn_with_object
+            || self.rotate_mode
+            || !matches!(self.tool, Tool::Pick | Tool::FreeformPick)
+            || self.selection.len() != 1
+        {
+            return None;
+        }
+        let shapes = self.selected_rc();
+        let shape = shapes.first()?;
+        if matches!(shape.kind, ShapeKind::Text { .. }) {
+            return None;
+        }
+        // The selected objects come with their groups' transforms.
+        let f = shape.transform;
+        let lb = shape.local_bounds();
+        turned_box(f, lb).then_some((f, lb))
+    }
+
+    /// The handles of a turned object's own box `lb` (in the space `f`
+    /// maps to the page), each pushed out from the box by the handle
+    /// offset along the box's own sides, on the screen (#4535).
+    fn turned_handle_positions(&self, f: Affine, lb: Rect) -> [(Handle, egui::Pos2); 8] {
+        let off = self.handle_offset();
+        let screen = |p: Point| self.view.to_screen(f * p);
+        let c = screen(lb.center());
+        let out = |h: Handle| {
+            let p = screen(handle_point(lb, h));
+            let d = p - c;
+            let len = d.length();
+            let reach = if h.is_corner() { off * std::f32::consts::SQRT_2 } else { off };
+            if len > 1e-3 {
+                p + d / len * reach
+            } else {
+                p
+            }
+        };
+        [
+            Handle::NW,
+            Handle::N,
+            Handle::NE,
+            Handle::W,
+            Handle::E,
+            Handle::SW,
+            Handle::S,
+            Handle::SE,
+        ]
+        .map(|h| (h, out(h)))
     }
 
     /// The centre of rotation of the selection: where it was moved to in
@@ -1720,8 +1811,13 @@ impl App {
     }
 
     pub(crate) fn start_move(&mut self, p: Point) {
-        // A text fitted to a path slides along it instead.
-        if self.fitted_text().is_some() {
+        // A text fitted to a path slides along it instead; one bent by
+        // Curve Text has no path object to slide along, so it moves as a
+        // whole (#5438).
+        if self
+            .fitted_text()
+            .is_some_and(|ft| ft.on_path.preset.is_none())
+        {
             self.drag = Drag::AlongPath {
                 start: p,
                 current: p,
@@ -2139,6 +2235,12 @@ impl App {
     /// A scale of the selection by handle `h` of its box `b`, pressed at
     /// `p`: the opposite side or corner stays put.
     fn start_handle_scale(&mut self, h: Handle, b: Rect, p: Point, mods: Modifiers) {
+        // One turned object: its own box, in its own space (#4535).
+        let frame = self.turned_frame();
+        let (b, p) = match frame {
+            Some((f, lb)) => (lb, f.inverse() * p),
+            None => (b, p),
+        };
         // The point of the box the handle stands for, and how far the
         // pointer is from it.
         let grab = p - handle_point(b, h);
@@ -2160,8 +2262,13 @@ impl App {
             grab,
             mods: crate::app::HandleMods::of(mods),
             snapped: (false, false),
-            flat: self.selection_flat_axes(),
+            flat: if frame.is_some() {
+                (b.width().abs() <= 1e-9, b.height().abs() <= 1e-9)
+            } else {
+                self.selection_flat_axes()
+            },
             start_geometry: None,
+            frame: frame.map(|(f, _)| f),
         };
     }
 
@@ -3003,7 +3110,11 @@ impl App {
             // not selected takes the press (#2640); over the selection the
             // press moves it. The rotation handles of a guideline in rotate
             // mode win over objects.
-            if self.guide_wins_press(p) && self.press_guide(p, mods.shift) {
+            // Shift with objects selected adds objects only: a guideline
+            // under the pointer is passed over, so a slip onto one does not
+            // drop the selection being built (#5168).
+            let guide_ok = !(mods.shift && !self.selection.is_empty());
+            if guide_ok && self.guide_wins_press(p) && self.press_guide(p, mods.shift) {
                 return;
             }
             // Ctrl takes the object inside a group, unless the press is on
@@ -3098,7 +3209,13 @@ impl App {
             }
             // A guideline over an object takes the click as it takes the
             // press, unless the object is selected (#3424).
-            if self.guide_wins_press(p) && self.click_guide(p, mods.shift) {
+            // Shift with objects selected passes guidelines over (#5168).
+            let guide_ok = !(mods.shift && !self.selection.is_empty());
+            if !guide_ok && self.pick_guide_at(p).is_some() && self.pick_at(p).is_none() {
+                // Nothing but the guideline there: the selection stays.
+                return;
+            }
+            if guide_ok && self.guide_wins_press(p) && self.click_guide(p, mods.shift) {
                 // The second click of a double click: the Guidelines panel
                 // on it. The click took the guideline and the double click
                 // further down was never reached, so it only selected the
@@ -3119,6 +3236,17 @@ impl App {
             // Alt+click on a clip frame: the object of its contents under
             // the pointer, without editing the frame (#4470); Alt+click
             // again digs on as below.
+            // Alt+click on one of several selected objects marks it as
+            // the key object, which stays put when aligning and spacing
+            // (#5033); a second Alt+click on it clears the mark.
+            if mods.alt && !mods.ctrl && !mods.shift && self.selection.len() >= 2 {
+                let top = self.pick_at(p);
+                if let Some(id) = top.filter(|id| self.selection.contains(id)) {
+                    if self.toggle_key_object(id) {
+                        return;
+                    }
+                }
+            }
             if mods.alt && !mods.ctrl && !mods.shift {
                 if let Some(id) = self.clip_content_at(p) {
                     self.select(vec![id]);
@@ -3301,6 +3429,12 @@ impl App {
                 if self.edit_bent_blend(id) {
                     return;
                 }
+                // A blend's steps, or the group of a blend and its path:
+                // the Blend tool on the whole blend, its acceleration
+                // guide showing (#5039).
+                if self.edit_blend_on_double_click(id, p) {
+                    return;
+                }
                 // A group or clip frame: into focus mode.
                 if self.focus_on_double_click(id) {
                     self.focus_on(id);
@@ -3414,6 +3548,7 @@ impl App {
                 start_bounds,
                 grab,
                 start_geometry: None,
+                frame: None,
                 ..
             } => {
                 self.snap_enabled()
@@ -3473,6 +3608,13 @@ impl App {
         // follows the axis that snapped (#2004).
         let mut scale_snapped = (false, false);
         let snapped_handle = match &self.drag {
+            // A turned object's own box: the pointer in its space, not
+            // snapped (#4535).
+            Drag::Scale {
+                grab,
+                frame: Some(f),
+                ..
+            } => f.inverse() * p - *grab,
             Drag::Scale { grab, .. } => {
                 let (q, axes) = self.snap_scale_handle(p - *grab);
                 scale_snapped = axes;
@@ -3627,6 +3769,22 @@ impl App {
     }
 
     fn text_input(&mut self, response: &Response, p: Point, mods: Modifiers) {
+        // A drag selecting the characters of a table cell (#5484).
+        if let Some(d) = self.table_ui.drag {
+            let primary_down = response.ctx.input(|i| i.pointer.primary_down());
+            let tf = self
+                .doc()
+                .shape(d.shape)
+                .map(|(_, s)| s.transform)
+                .unwrap_or(Affine::IDENTITY);
+            if response.dragged_by(PointerButton::Primary) || response.drag_stopped_by(PointerButton::Primary) {
+                self.table_drag_to(tf.inverse() * p);
+            }
+            if response.drag_stopped_by(PointerButton::Primary) || !primary_down {
+                self.table_drag_end();
+            }
+            return;
+        }
         // A frame's flow tabs link frames with the Text tool as with the
         // Pick tool: a click on one, then a click where the text flows,
         // or a drag from it there (#1914).
@@ -3663,6 +3821,9 @@ impl App {
                 let extend = mods.shift && self.table_edit.as_ref().is_some_and(|e| e.shape == id);
                 if extend {
                     self.table_range_to(id, local);
+                } else if response.drag_started_by(PointerButton::Primary) {
+                    // A drag selects the characters of the cell (#5484).
+                    self.table_text_drag_begin(id, local);
                 } else {
                     self.table_click(id, local, false);
                 }
@@ -3737,8 +3898,9 @@ impl App {
             if self.begin_text_edit_at(p) {
                 return;
             }
-            // On a path's outline the text starts on the path.
-            if !self.start_text_on_path_at(p) {
+            // On a path's outline the text starts on the path; inside a
+            // closed shape, with the option on, inside it (D#3238).
+            if !self.start_text_on_path_at(p) && !self.start_text_inside_shape_at(p) {
                 let p = self.snap_point(p);
                 self.start_text(p, None);
             }
@@ -3748,7 +3910,7 @@ impl App {
     /// With the Text tool, editing begins in the text at `p` (an
     /// artistic text or a paragraph frame, also inside a group, #2169),
     /// the caret where `p` is. False when no text lies there.
-    fn begin_text_edit_at(&mut self, p: Point) -> bool {
+    pub(crate) fn begin_text_edit_at(&mut self, p: Point) -> bool {
         let hit = self.hit_test(p);
         // A text inside a group or a grouped blend, warped by an
         // envelope or a perspective on the group or not (#2169).
@@ -3925,7 +4087,13 @@ impl App {
             // on from it (the curve stays selected for the join); else
             // the selection is dropped, as a new object is about to be
             // drawn.
-            if !(self.tool == Tool::ThreePointCurve && self.on_join_end(p)) {
+            // With "Join at either end" (#5342) the selected curve stays
+            // too: the chord may end on one of its end nodes instead.
+            let keep = self.tool == Tool::ThreePointCurve
+                && (self.on_join_end(p)
+                    || (self.settings.curves.three_point_join_any_end
+                        && self.join_candidate().is_some()));
+            if !keep {
                 self.select(Vec::new());
             }
             self.drag = Drag::ThreePointBase {
@@ -4243,6 +4411,30 @@ impl App {
             }
             return;
         }
+        // The B-Spline tool's first press on an end of an open B-spline
+        // takes it up again (#5332): its control points become the ones
+        // being placed, so the preview shows the whole curve going on,
+        // the next clicks add points after that end, and a click on its
+        // other end closes it; finished, it stays that one curve.
+        if self.tool == Tool::BSpline
+            && self.curve.is_none()
+            && (response.drag_started_by(PointerButton::Primary)
+                || response.clicked_by(PointerButton::Primary))
+        {
+            if let Some((id, points, fixed)) = self.open_spline_end_at(raw) {
+                if self.selection != [id] {
+                    self.select(vec![id]);
+                }
+                self.curve = Some(CurveInProgress {
+                    nodes: points.into_iter().map(|q| (q, None)).collect(),
+                    bspline: true,
+                    spline_fixed: fixed,
+                    continues: Some(id),
+                    ..Default::default()
+                });
+                return;
+            }
+        }
         // The Pen or Bezier tool's first press on an end node of an open
         // curve (selected or not) goes on from it as if it had never
         // stopped: the curve is selected, so the new line joins it, and
@@ -4470,6 +4662,10 @@ impl App {
     pub(crate) fn close_curve(&mut self, c: CurveInProgress) {
         let history = std::mem::take(&mut self.curve_steps.undo);
         self.curve_steps.clear();
+        if let Some(id) = c.continues {
+            self.end_continued_spline(id, &c, true);
+            return;
+        }
         let path = c.path_closed(None, true);
         // The anchors stay in the history, the closing last (#360).
         let prior = if c.bspline {
@@ -4866,6 +5062,17 @@ impl App {
                     }
                 }
             }
+            // Let go over another drawing's window: copies go there and
+            // the objects stay where they were (discussion #5215).
+            Drag::Move { .. } if self.window_drop_target().is_some() => {
+                self.drag_copy = false;
+                self.ctrl_copy = false;
+                self.drop_frame = None;
+                self.end_page_drag_group();
+                if let Some((i, at)) = self.window_drop_target() {
+                    self.copy_selection_to_drawing(i, at);
+                }
+            }
             // Objects let go on the Color Styles docker: a window makes
             // colour styles of their colours, and they stay where they
             // were (#2625).
@@ -5099,6 +5306,14 @@ impl App {
                         .map(|(pen, st)| pen.freehand_widths(st.width))
                         .unwrap_or_default();
                     let joined = self.join_candidate().map(|c| c.id);
+                    // From the selected curve back to it: the stroke
+                    // changes it (#4852).
+                    if self.tool == Tool::Freehand
+                        && joined.is_none()
+                        && self.reshape_selected_with(&path)
+                    {
+                        return;
+                    }
                     if let Some(id) = self.add_drawn_line_with_widths(path, widths) {
                         if joined != Some(id) {
                             self.add_parallel_lines(id);
@@ -5189,6 +5404,7 @@ impl App {
                 mods,
                 snapped,
                 flat,
+                frame,
                 ..
             } => {
                 let b = *start_bounds;
@@ -5273,11 +5489,15 @@ impl App {
                 if !(sx.is_finite() && sy.is_finite()) || sx.abs() < 1e-3 || sy.abs() < 1e-3 {
                     return None;
                 }
-                Some(
-                    Affine::translate(anchor.to_vec2())
-                        * Affine::scale_non_uniform(sx, sy)
-                        * Affine::translate(-anchor.to_vec2()),
-                )
+                let local = Affine::translate(anchor.to_vec2())
+                    * Affine::scale_non_uniform(sx, sy)
+                    * Affine::translate(-anchor.to_vec2());
+                // On a turned object's own box the scale is along its own
+                // axes, carried onto the page (#4535).
+                Some(match frame {
+                    Some(f) => *f * local * f.inverse(),
+                    None => local,
+                })
             }
             Drag::Rotate {
                 center,
@@ -5444,6 +5664,10 @@ impl App {
                     self.pending_command = Some(id);
                     return true;
                 }
+                if id.starts_with(crate::ui::propbar::BAR_COMMAND) {
+                    crate::ui::propbar::fire_bar_command(&id);
+                    return true;
+                }
                 if let Some(t) = Tool::ALL.iter().find(|t| t.id() == id) {
                     self.choose_tool(*t);
                     return true;
@@ -5530,8 +5754,8 @@ impl App {
                 .find(|(_, v)| crate::shortcuts::same(v, text))
                 .map(|(id, _)| id.clone())
         };
-        if self.tool == Tool::Shape {
-            if let Some(id) = find(&self.settings.node_shortcuts) {
+        if let Some(table) = self.settings.tool_shortcuts(self.tool) {
+            if let Some(id) = find(table) {
                 return Some(id);
             }
         }
@@ -5678,6 +5902,21 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        // An align or distribute key pressed right after a click, both
+        // in this frame: the click (Shift+click adding an object) is
+        // handled with the drawing, after the keys, so the key would
+        // align what was selected before it, one object to the page.
+        // It waits for the next frame, when the click has selected
+        // (D#5149: two objects selected quickly and C pressed at once
+        // sent one to the page's centre).
+        if self.text_edit.is_none() && !dialog_open && self.curve.is_none() {
+            let late = ctx.input(|i| align_keys_after_click(&i.events));
+            if !late.is_empty() {
+                ctx.input_mut(|i| i.events.retain(|e| !late.contains(e)));
+                self.deferred_keys.extend(late);
+                ctx.request_repaint();
+            }
+        }
         // Q held with no modifier while the drawing has the keyboard (no
         // text being typed, no dialog): snapping is off until it is let
         // go, for one move or node drag placed freely without turning
@@ -5705,6 +5944,12 @@ impl App {
             self.text_view_keys(ctx);
             if self.text_command_keys(ctx) {
                 return;
+            }
+            // Ctrl+V let go with no paste event and no press before it
+            // (the windowing layer could not read the clipboard, #5526):
+            // the text is read from the system here, as on the page.
+            if pasted_without_text.is_some() {
+                self.text_paste(None);
             }
             self.text_keyboard(ctx);
             return;
@@ -5864,6 +6109,14 @@ impl App {
         // Customization > Commands) come first: they may take a built-in
         // shortcut over (#1595).
         for (key, mods) in &presses {
+            // Space given to a command (D#5056) still finishes the curve
+            // being drawn and drops a copy during a move.
+            if *key == Key::Space
+                && !(mods.command || mods.ctrl || mods.alt)
+                && (pointer_busy || self.curve.is_some())
+            {
+                continue;
+            }
             let text = crate::shortcuts::format(*mods, *key);
             let Some(id) = self.own_shortcut(&text) else {
                 continue;
@@ -5874,6 +6127,11 @@ impl App {
             }
             if id.starts_with("menu.") {
                 self.pending_command = Some(id);
+                return;
+            }
+            // A property bar button (#5040).
+            if id.starts_with(crate::ui::propbar::BAR_COMMAND) {
+                crate::ui::propbar::fire_bar_command(&id);
                 return;
             }
             if let Some(t) = Tool::ALL.iter().find(|t| t.id() == id) {
@@ -6018,7 +6276,15 @@ impl App {
             self.export();
         }
         // File > Export with Options: the options whatever the setting.
-        if pressed(Key::E, cmd | Modifiers::SHIFT) {
+        // Unless the user gave the key to something else, such as the
+        // Color Eyedropper for quick colour capture (#5049).
+        if pressed(Key::E, cmd | Modifiers::SHIFT)
+            && !crate::shortcuts::taken_by_other(
+                &self.settings.shortcuts,
+                "Ctrl+Shift+E",
+                "menu.file.export_with_options",
+            )
+        {
             self.export_with_options();
         }
         if pressed(Key::I, cmd) {
@@ -6101,7 +6367,8 @@ impl App {
         // Selection groups 0 to 9: Ctrl+number stores the selection under
         // the number, Alt+number adds the selection to it, the number
         // selects the group again (a second time also zooms to it). With
-        // text selected Ctrl+8 and Ctrl+2 keep changing the text size.
+        // text selected Ctrl+8 and Ctrl+2 (and Ctrl+4 and Ctrl+6, #5203)
+        // keep changing the text size.
         let text_selected = self
             .selected_rc()
             .iter()
@@ -6124,7 +6391,7 @@ impl App {
             let n = n as u8;
             if pressed(k, cmd)
                 && !self.selection.is_empty()
-                && !(text_selected && (n == 2 || n == 8))
+                && !(text_selected && matches!(n, 2 | 4 | 6 | 8))
             {
                 self.set_selection_group(n, self.selection.clone());
             }
@@ -6340,6 +6607,14 @@ impl App {
             }
             if pressed(Key::Num2, cmd) {
                 self.step_text_size(false);
+            }
+            // Ctrl+6 and Ctrl+4 (keypad right and left): the next or
+            // previous size of the font size list (#5203).
+            if pressed(Key::Num6, cmd) {
+                self.step_text_size_list(true);
+            }
+            if pressed(Key::Num4, cmd) {
+                self.step_text_size_list(false);
             }
             // Ctrl+Shift+> and Ctrl+Shift+<: the letters further apart
             // or closer (#193).
@@ -6991,6 +7266,27 @@ mod paste_shortcut_tests {
         }
     }
 
+    /// D#5056: Space given to a command runs it, and the tool stays.
+    #[test]
+    fn space_given_to_a_command_runs_it() {
+        let ctx = egui::Context::default();
+        let mut app = App::headless();
+        app.canvas_rect = egui::Rect::from_min_max(egui::pos2(50.0, 50.0), egui::pos2(850.0, 650.0));
+        app.settings.space_shortcut = true;
+        app.settings.shortcuts = vec![("menu.view.zoom_selected".into(), "Space".into())];
+        app.set_tool(Tool::Rectangle);
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_event(Key::Space, true, Modifiers::NONE),
+                key_event(Key::Space, false, Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.pending_command.as_deref(), Some("menu.view.zoom_selected"));
+        assert_eq!(app.tool, Tool::Rectangle, "Space did not pick the Pick tool");
+    }
+
     #[test]
     fn paste_in_view_uses_the_event_modifiers_and_pastes_only_once() {
         let mods = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -7319,3 +7615,102 @@ fn letters_path(app: &App, s: &tracedraw_core::Shape) -> tracedraw_core::geometr
     out
 }
 
+/// Whether the box `lb`, mapped to the page by `f`, stands turned: its
+/// sides not along the page's (a turn other than a whole number of
+/// quarter turns, or a slant). A box square to the page keeps the usual
+/// handles (#4535).
+pub fn turned_box(f: Affine, lb: Rect) -> bool {
+    if lb.width() <= 1e-9 && lb.height() <= 1e-9 {
+        return false;
+    }
+    let [a, b, c, d, ..] = f.as_coeffs();
+    let off = |x: f64, y: f64| x.abs().min(y.abs()) / x.hypot(y).max(1e-12);
+    // Each axis lies along the page when one of its parts is (nearly) 0.
+    off(a, b) > 1e-6 || off(c, d) > 1e-6
+}
+
+#[cfg(test)]
+mod turned_handle_tests {
+    use super::*;
+
+    /// A 40 x 20 rectangle turned 30 degrees about its centre, picked.
+    fn turned_rect(app: &mut App) -> ShapeId {
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 40.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a rectangle");
+        app.select(vec![id]);
+        let c = Point::new(20.0, 10.0);
+        app.finish_transform(
+            Affine::translate(c.to_vec2())
+                * Affine::rotate(30f64.to_radians())
+                * Affine::translate(-c.to_vec2()),
+        );
+        app.select(vec![id]);
+        id
+    }
+
+    /// #4535: with the option on, a turned object's side handle widens it
+    /// along its own axis: it stays a rectangle turned 30 degrees, 60
+    /// wide and 20 high, its left side where it was. Off at first, and
+    /// then the handles stand on the page box.
+    #[test]
+    fn a_turned_objects_handles_scale_it_along_its_own_axes() {
+        let mut app = App::headless();
+        assert!(!app.settings.handles_turn_with_object);
+        let id = turned_rect(&mut app);
+        assert!(app.turned_frame().is_none(), "off at first");
+        app.settings.handles_turn_with_object = true;
+        let (f, lb) = app.turned_frame().expect("a turned box");
+        assert!((lb.width() - 40.0).abs() < 1e-6 && (lb.height() - 20.0).abs() < 1e-6);
+        // The E handle stands beyond the turned box's right side, along
+        // its own x axis.
+        let e = app
+            .handle_positions(app.selection_bounds().unwrap())
+            .into_iter()
+            .find(|(h, _)| *h == Handle::E)
+            .unwrap()
+            .1;
+        let side = app.view.to_screen(f * Point::new(40.0, 10.0));
+        let centre = app.view.to_screen(f * Point::new(20.0, 10.0));
+        let (a, b) = (e - centre, side - centre);
+        assert!((a.angle() - b.angle()).abs() < 1e-3, "{a:?} {b:?}");
+        assert!(a.length() > b.length());
+        // Drag the E side 20 further along the object's own axis.
+        let grab_at = f * Point::new(40.0, 10.0);
+        app.start_handle_scale(Handle::E, lb, grab_at, Modifiers::NONE);
+        if let Drag::Scale { current, .. } = &mut app.drag {
+            *current = Point::new(60.0, 10.0);
+        }
+        let t = app.preview_transform_of(&app.drag).expect("a scale");
+        app.drag = Drag::None;
+        app.finish_transform(t);
+        let shape = app.doc().find_shape(id).expect("the rectangle").clone();
+        let m = shape.transform.as_coeffs();
+        // Still a rectangle turned 30 degrees: its axes stay square.
+        let (x, y) = ((m[0], m[1]), (m[2], m[3]));
+        assert!((x.0 * y.0 + x.1 * y.1).abs() < 1e-6, "no slant: {m:?}");
+        let w = x.0.hypot(x.1) * shape.local_bounds().width();
+        let h = y.0.hypot(y.1) * shape.local_bounds().height();
+        assert!((w - 60.0).abs() < 1e-6 && (h - 20.0).abs() < 1e-6, "{w} x {h}");
+        assert!((x.1.atan2(x.0).to_degrees() - 30.0).abs() < 1e-6);
+        // Its left side stayed.
+        let left = shape.transform * Point::new(0.0, 10.0);
+        assert!((left - f * Point::new(0.0, 10.0)).hypot() < 1e-6, "{left:?}");
+    }
+
+    /// A box square to the page, or turned by a quarter turn, keeps the
+    /// usual handles.
+    #[test]
+    fn a_box_square_to_the_page_is_not_turned() {
+        let r = Rect::new(0.0, 0.0, 10.0, 5.0);
+        assert!(!turned_box(Affine::IDENTITY, r));
+        assert!(!turned_box(Affine::rotate(std::f64::consts::FRAC_PI_2), r));
+        assert!(!turned_box(Affine::scale_non_uniform(-2.0, 3.0), r));
+        assert!(turned_box(Affine::rotate(0.3), r));
+        assert!(turned_box(Affine::skew(0.2, 0.0), r));
+    }
+}

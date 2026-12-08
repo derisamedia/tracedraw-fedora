@@ -488,21 +488,71 @@ pub fn eyedropper(ui: &mut Ui, id: Id, c: &mut Color) -> bool {
     changed
 }
 
+/// A colour box: the colour framed by the controls' border, or by the
+/// dim text colour when the colour is close to the bar behind it (black
+/// on the dark theme, white on the light one; the text colour where the
+/// dim one is close too), so the box always shows (#5542).
+pub fn paint_swatch(painter: &egui::Painter, swatch: egui::Rect, rgb: [u8; 3]) {
+    painter.rect_filled(swatch.shrink(1.0), 2.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    painter.rect_stroke(
+        swatch,
+        2.0,
+        Stroke::new(1.0, swatch_border(rgb, Tokens::panel())),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// The frame of a colour box of `rgb` on a bar of colour `bar`.
+fn swatch_border(rgb: [u8; 3], bar: Color32) -> Color32 {
+    let light = |c: [u8; 3]| {
+        (0.2126 * f32::from(c[0]) + 0.7152 * f32::from(c[1]) + 0.0722 * f32::from(c[2])) / 255.0
+    };
+    let border = Tokens::control_border();
+    let near = |a: [u8; 3]| (light(a) - light(rgb)).abs() < 0.2;
+    let rgb_of = |c: Color32| [c.r(), c.g(), c.b()];
+    if !near(rgb_of(bar)) && !near(rgb_of(border)) {
+        return border;
+    }
+    let dim = Tokens::text_dim();
+    if near(rgb_of(dim)) {
+        Tokens::text()
+    } else {
+        dim
+    }
+}
+
 /// A colour swatch that opens the picker. True when the colour changed.
 pub fn color_button(ui: &mut Ui, c: &mut Color) -> bool {
     let (swatch, resp) = ui.allocate_exact_size(Vec2::new(40.0, 18.0), Sense::click());
     let resp = resp.rich_tip(crate::ui::tips::keyed("color_picker.button"));
     let id = resp.id.with("color_picker");
-    let [r, g, b] = c.to_rgb8();
-    ui.painter()
-        .rect_filled(swatch.shrink(1.0), 2.0, Color32::from_rgb(r, g, b));
-    ui.painter().rect_stroke(
-        swatch,
-        2.0,
-        Stroke::new(1.0, Tokens::control_border()),
-        egui::StrokeKind::Inside,
-    );
+    paint_swatch(ui.painter(), swatch, c.to_rgb8());
     picker_popup(ui, id, swatch, c, resp.clicked())
+}
+
+/// [`color_button`] whose picker also holds a transparency slider at its
+/// bottom (0 % opaque, 100 % clear), so a gradient node's colour and
+/// transparency are set in one panel (D#4098). Returns whether the
+/// colour changed and whether the transparency did.
+pub fn color_button_with_transparency(
+    ui: &mut Ui,
+    c: &mut Color,
+    transparency: &mut f64,
+) -> (bool, bool) {
+    let (swatch, resp) = ui.allocate_exact_size(Vec2::new(40.0, 18.0), Sense::click());
+    let resp = resp.rich_tip(crate::ui::tips::keyed("color_picker.button"));
+    let id = resp.id.with("color_picker");
+    paint_swatch(ui.painter(), swatch, c.to_rgb8());
+    let mut alpha_changed = false;
+    let changed = picker_popup_with(
+        ui,
+        id,
+        swatch,
+        c,
+        resp.clicked(),
+        Some((transparency, &mut alpha_changed)),
+    );
+    (changed, alpha_changed)
 }
 
 /// Open picker `id` for `c` (it shows where [`picker_beside`] draws it).
@@ -536,6 +586,19 @@ pub fn picker_beside(ui: &mut Ui, id: Id, anchor: Rect, c: &mut Color) -> bool {
 
 /// The popup of picker `id` beside `swatch`; `clicked` opens or closes it.
 fn picker_popup(ui: &mut Ui, id: Id, swatch: Rect, c: &mut Color, clicked: bool) -> bool {
+    picker_popup_with(ui, id, swatch, c, clicked, None)
+}
+
+/// [`picker_popup`], with a transparency slider under the colour when
+/// `alpha` holds one (its value and whether it changed).
+fn picker_popup_with(
+    ui: &mut Ui,
+    id: Id,
+    swatch: Rect,
+    c: &mut Color,
+    clicked: bool,
+    mut alpha: Option<(&mut f64, &mut bool)>,
+) -> bool {
     let mut open = ui.data(|d| d.get_temp::<Open>(id));
     // A colour its eyedropper asked for, picked from the drawing.
     let mut changed = false;
@@ -613,6 +676,30 @@ fn picker_popup(ui: &mut Ui, id: Id, swatch: Rect, c: &mut Color, clicked: bool)
                     if harmony_row(ui, id, c, &mut st.harmony) {
                         st.hue = viewer_point(*c).0;
                         changed = true;
+                    }
+                    if let Some((t, t_changed)) = alpha.as_mut() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr("toolbar.node_transparency"))
+                                    .color(Tokens::text_dim())
+                                    .size(11.0),
+                            );
+                            if ui
+                                .add(
+                                    crate::ui::Slider::new(&mut **t, 0.0..=100.0)
+                                        .suffix(" %")
+                                        .fixed_decimals(0),
+                                )
+                                .rich_tip(crate::ui::tips::pair(
+                                    "toolbar.node_transparency",
+                                    "toolbar.node_transparency_desc",
+                                ))
+                                .changed()
+                            {
+                                **t_changed = true;
+                            }
+                        });
                     }
                 });
             });
@@ -702,6 +789,31 @@ pub fn hex_field(ui: &mut Ui, id: Id, c: &mut Color) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5542: a black box on the dark theme, a white one on the light
+    /// theme, has a frame that stands out from it and from the bar.
+    #[test]
+    fn colour_boxes_keep_a_frame_that_shows_in_every_theme() {
+        use crate::theme::{set_theme, Theme};
+        let light = |c: Color32| {
+            (0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b()))
+                / 255.0
+        };
+        for theme in [Theme::Light, Theme::MediumLight, Theme::MediumDark, Theme::Dark] {
+            set_theme(theme);
+            for rgb in [[0u8, 0, 0], [255, 255, 255], [128, 128, 128]] {
+                let frame = swatch_border(rgb, Tokens::panel());
+                let swatch = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                let bar = Tokens::panel();
+                let shows = (light(frame) - light(swatch)).abs() >= 0.2
+                    || (light(bar) - light(swatch)).abs() >= 0.2;
+                assert!(shows, "{theme:?} {rgb:?}: frame {frame:?} on bar {bar:?}");
+            }
+        }
+        set_theme(Theme::Dark);
+        assert_eq!(swatch_border([0, 0, 0], Tokens::panel()), Tokens::text_dim());
+        set_theme(Theme::Light);
+    }
 
     fn screen() -> Rect {
         Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))

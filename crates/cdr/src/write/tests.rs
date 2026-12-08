@@ -1,6 +1,6 @@
 use super::*;
 use tracedraw_core::{
-    document::{Layer, Page, ParagraphStyle},
+    document::{Layer, LeadingUnit, Page, ParagraphStyle},
     geometry::Size,
 };
 
@@ -1077,11 +1077,84 @@ fn paragraph_line_spacing_round_trips_from_version_16() {
         else {
             panic!("{v}");
         };
-        let leading: Vec<f64> = tracedraw_core::paragraphs::paragraph_styles(spans, *align, para)
-            .iter()
-            .map(|(_, p)| (p.leading_pct * 1000.0).round() / 1000.0)
-            .collect();
-        assert_eq!(leading, vec![100.0, 150.0, 100.0], "{v}");
+        // As the distance between baselines (Arial has no font file here:
+        // its lines are 1.2 times the 12 point size).
+        let leading: Vec<(LeadingUnit, f64)> =
+            tracedraw_core::paragraphs::paragraph_styles(spans, *align, para)
+                .iter()
+                .map(|(_, p)| (p.leading_unit, (p.leading_pct * 1000.0).round() / 1000.0))
+                .collect();
+        assert_eq!(
+            leading,
+            vec![
+                (LeadingUnit::Points, 14.4),
+                (LeadingUnit::Points, 21.6),
+                (LeadingUnit::Points, 14.4)
+            ],
+            "{v}"
+        );
+    }
+}
+
+/// Line spacing in percent of the character height goes out as the
+/// distance between baselines TraceDraw lays the lines at, on the face's
+/// own line height, with the space before a paragraph at that distance:
+/// as a share of the character height, text in a legacy Hindi face
+/// opened in the other program with its lines about 1.7 times as far
+/// apart (#5308).
+#[test]
+fn line_spacing_goes_out_as_the_distance_between_baselines() {
+    const FONT: &[u8] =
+        include_bytes!("../../../../apps/tracedraw/assets/fonts/Selawik-Regular.ttf");
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut t = text_shape(
+        &mut ids,
+        vec![TextSpan::new("one\ntwo", "Selawik", 24.0)],
+        TextAlign::Left,
+    );
+    if let ShapeKind::Text { para, .. } = &mut t.kind {
+        para.leading_unit = LeadingUnit::PercentCharHeight;
+        para.leading_pct = 88.0;
+    }
+    doc.pages[0].layers[0].shapes = vec![t];
+    doc.set_ids(ids);
+    let previews = Previews {
+        fonts: vec![FontFace {
+            family: "Selawik".into(),
+            bold: false,
+            italic: false,
+            data: Some(std::sync::Arc::new(FONT.to_vec())),
+        }],
+        ..Default::default()
+    };
+    // Selawik's lines: ascent 2026 and descent 431 of 2048 units.
+    let step_mm: f64 = 24.0 * 25.4 / 72.0 * (2026.0 + 431.0) / 2048.0 * 0.88;
+    let units = (step_mm * 10_000.0).round() as i64;
+    let bytes = document_to_cdr_version_with(&doc, NEWEST_VERSION, &previews);
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+    let mut page = Vec::new();
+    std::io::Read::read_to_end(&mut z.by_name("content/data/page1.dat").expect("page"), &mut page)
+        .expect("read");
+    let text = String::from_utf8_lossy(&page).replace('\0', "");
+    for member in [
+        format!(r#""interLineSpacing":"{units}""#),
+        format!(r#""beforeParaSpacing":"{units}""#),
+        r#""spacingMethod":"1""#.to_string(),
+    ] {
+        assert!(text.contains(&member), "{member}");
+    }
+    let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+    let ShapeKind::Text {
+        spans, align, para, ..
+    } = &back.pages[0].layers[0].shapes[0].kind
+    else {
+        panic!("text");
+    };
+    for (_, p) in tracedraw_core::paragraphs::paragraph_styles(spans, *align, para) {
+        assert_eq!(p.leading_unit, LeadingUnit::Points);
+        assert!((p.leading_pct * 25.4 / 72.0 - step_mm).abs() < 0.01, "{}", p.leading_pct);
+        assert!(p.space_before.abs() < 0.01, "no extra room: {}", p.space_before);
     }
 }
 
@@ -2679,7 +2752,7 @@ fn version_21_text_records_are_numbered_and_complete() {
         assert_eq!(&t[45..49], &n.to_le_bytes(), "frame number");
         let s = String::from_utf8_lossy(t);
         assert!(
-            s.contains(r#""interLineSpacing":"1000000""#),
+            s.contains(r#""interLineSpacing":"50800""#),
             "complete style"
         );
         assert!(s.contains(r#"{"character":{}}"#), "empty run style");
@@ -3895,8 +3968,9 @@ fn version_15_objects_carry_the_arguments_its_files_have() {
             }
         });
         let has = |kind: u32, arg: u32| seen.iter().any(|(k, a)| *k == kind && a.contains(&arg));
-        // No bare transparency value where these versions keep a record.
-        assert_eq!(has(3, 8000) || has(1, 8000), v < 13, "{v}");
+        // No bare transparency value where versions 13 to 15 keep a
+        // record; from 16 the record the files hold (#5125).
+        assert_eq!(has(3, 8000) || has(1, 8000), !(13..16).contains(&v), "{v}");
         // Text: 16015 in every version but 14 (its files, which open, were
         // written without it and stay so).
         assert_eq!(has(4, 16015), v != 14, "{v}");
@@ -6842,13 +6916,17 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// that program saves do, and no longer lose their weight and slant
 /// there (#1139). Before: 0x6f15b56f9563faf2 for 14, 0x0128bfeccf21449c
 /// for 15.
+///
+/// And again: a group's own `trfd` holds the group's matrix, as the
+/// files hold it, so a turned group keeps its angle (#5505). Before:
+/// 0x4580a81671c98638 for 14, 0xad05770f3873d5db for 15.
 #[test]
 fn versions_14_and_15_are_written_as_before() {
     use std::io::Read as _;
     let doc = interop_document();
     for (v, want) in [
-        (14u16, 0x4580_a816_71c9_8638u64),
-        (15, 0xad05_770f_3873_d5db),
+        (14u16, 0xfab9_8028_f2c8_08abu64),
+        (15, 0xf2b5_ae1e_be5c_543b),
     ] {
         let bytes = document_to_cdr_version(&doc, v);
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
@@ -7477,9 +7555,10 @@ fn a_kept_effect_in_a_group_comes_back_and_a_moved_one_stays_drawn() {
         children[0].kind
     );
     assert_eq!(children[0].effects, vec![push]);
-    // The group's move went into the rectangle when it was written.
+    // The rectangle lies where it was on the page; the group keeps its
+    // move (#5505).
     assert!(near(
-        children[0].bounds(),
+        (read[0].transform * children[0].transform * children[0].local_path()).bounding_box(),
         Rect::new(25.0, 25.0, 65.0, 55.0),
         0.05
     ));
@@ -7963,6 +8042,33 @@ fn paragraph_text_holds_one_tabs_member_with_its_own_stops() {
             }
         }
     }
+}
+
+/// #5347: a stop with a leader goes out with its leader turned on (1
+/// before its kind, as the files give an index's dotted stop) and the
+/// leader's character in `tabLeaderChar`, and reads back so.
+#[test]
+fn tab_leaders_are_written_and_read_back() {
+    use tracedraw_core::{TabKind, TabStop};
+    let tabs = vec![
+        TabStop {
+            pos: 60.0,
+            kind: TabKind::Right,
+            leader: Some('-'),
+        },
+        TabStop::left(70.0),
+    ];
+    assert_eq!(tab_list(&tabs).as_deref(), Some("1,1,600000|0,0,700000"));
+    assert_eq!(leader_char_code(&tabs), "2d000000");
+    assert_eq!(leader_char_code(&[TabStop::left(5.0)]), "2e000000");
+    let m = tabs_members(&tabs);
+    let back = crate::text::parse_style_string(&format!(
+        r#"{{"paragraph":{{{}"justify":"0"}}}}"#,
+        m
+    ));
+    let t = back.tabs.expect("stops");
+    assert_eq!(t[0].leader, Some('-'));
+    assert_eq!(t[1].leader, None);
 }
 
 /// Artistic text has the text record every artistic text of the files
@@ -10866,4 +10972,187 @@ fn a_subpath_back_at_its_start_is_written_closed() {
         let findings = crate::check::check_bytes(&bytes).expect("checks");
         assert!(findings.is_empty(), "{v}: {findings:?}");
     }
+}
+
+/// #5125: a version 16+ object's transparency goes into argument 8000
+/// too (the 117-byte record tagged 1300 the files hold, with a `ttil`
+/// beside the `ftil`), and a fountain fill's clear colours into the
+/// style string's fill alphas, so the program that reads the files shows
+/// them: saved as version 17 and 23 the objects opened opaque there. The
+/// package without TraceDraw's own members reads back with each.
+#[test]
+fn transparencies_go_into_the_record_and_fill_alphas_from_16() {
+    use tracedraw_core::live::{Effect, MergeMode};
+    use tracedraw_core::style::{FountainHandles, FountainKind};
+    let mut doc = Document::new("w", Size::new(200.0, 200.0));
+    let mut ids = doc.ids().clone();
+    let rect = |ids: &mut tracedraw_core::id::IdSource, y: f64| {
+        Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(10.0, y, 60.0, y + 40.0),
+                radius: 0.0,
+                corners: None,
+            },
+        )
+    };
+    // A blue rectangle fading out downwards (a linear mask, white to black).
+    let mut graded = rect(&mut ids, 10.0);
+    graded.fill = Fill::Solid(Color::rgb8(0, 170, 240));
+    graded.effects.push(Effect::Transparency {
+        mask: Fill::linear(Color::WHITE, Color::BLACK, -90.0),
+        merge: MergeMode::Normal,
+        target: 2,
+    });
+    // A half see-through one.
+    let mut half = rect(&mut ids, 60.0);
+    half.fill = Fill::Solid(Color::rgb8(200, 0, 0));
+    half.opacity = 0.5;
+    // A yellow one whose fountain runs to a clear white over its lower
+    // half (placed by its nodes).
+    let mut faded = rect(&mut ids, 110.0);
+    let mut f = tracedraw_core::Fountain::two(FountainKind::Linear, Color::rgb8(255, 255, 0), Color::WHITE, -90.0);
+    f.stops[1].opacity = 0.0;
+    let b = faded.page_path().bounding_box();
+    f.set_handles(
+        b,
+        FountainHandles {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(0.0, 1.0),
+            skew: Point::new(1.0, 0.0),
+        },
+    );
+    faded.fill = Fill::Fountain(f);
+    doc.pages[0].layers[0].shapes = vec![graded, half, faded];
+    doc.set_ids(ids);
+    for v in [16u16, 17, 23, 27] {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (stripped, _) = package_with_bytes_replaced(&bytes, b"loda", b"loda");
+        let (_, tree, riff) = chunk_ids(&stripped);
+        let mut records = Vec::new();
+        let mut ttils = 0;
+        tree.root.walk(&mut |c, _| {
+            if c.is(b"loda") {
+                for (ty, body) in loda_args(tree.data(&riff, c)) {
+                    if ty == 8000 {
+                        records.push(body);
+                    }
+                }
+            }
+            if c.is(b"ttil") {
+                ttils += 1;
+            }
+        });
+        assert_eq!(records.len(), 2, "{v}: one record each for the graded and the half");
+        assert_eq!(ttils, 2, "{v}");
+        for r in &records {
+            assert_eq!(r.len(), 8 + 117, "{v}");
+            assert_eq!(&r[..9], &[0x14, 5, 0, 0, 117, 0, 0, 0, 5], "{v}");
+        }
+        let kinds: Vec<u16> = records
+            .iter()
+            .map(|r| u16::from_le_bytes([r[8 + 37], r[8 + 38]]))
+            .collect();
+        let mut sorted = kinds.clone();
+        sorted.sort();
+        assert_eq!(sorted, [0, 1], "{v}: a uniform and a linear one");
+        let uniform = &records[kinds.iter().position(|k| *k == 0).expect("uniform")];
+        let percent = f64::from_le_bytes(uniform[8 + 61..8 + 69].try_into().expect("f64"));
+        assert!((percent - 50.0).abs() < 1e-9, "{v}: {percent}");
+        let (back, _) = crate::open_bytes(&stripped, "back").expect("reads back");
+        let shapes = &back.pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 3, "{v}");
+        let mask = shapes[0].effects.iter().find_map(|e| match e {
+            Effect::Transparency {
+                mask: Fill::Fountain(f),
+                ..
+            } => Some(f.clone()),
+            _ => None,
+        });
+        let mask = mask.unwrap_or_else(|| panic!("{v}: no mask"));
+        let top = shapes[0].page_path().bounding_box();
+        // White (opaque) at the top edge, black at the bottom one.
+        let at = |y: f64| {
+            let t = mask
+                .param_at(top, Point::new(top.center().x, y))
+                .unwrap_or(f64::NAN);
+            mask.color_at(t.clamp(0.0, 1.0)).luminance()
+        };
+        assert!(at(top.y1) > 0.9 && at(top.y0) < 0.1, "{v}: {} {}", at(top.y1), at(top.y0));
+        assert!((shapes[1].opacity - 0.5).abs() < 0.01, "{v}: {}", shapes[1].opacity);
+        let Fill::Fountain(f) = &shapes[2].fill else {
+            panic!("{v}: {:?}", shapes[2].fill);
+        };
+        let clear: Vec<f32> = f.stops.iter().map(|s| s.opacity).collect();
+        assert!(clear.iter().any(|o| *o < 0.01) && clear.iter().any(|o| *o > 0.99), "{v}: {clear:?}");
+        // The run covers the lower half only: a padded edge.
+        assert!(f.edge_pad > 0.2, "{v}: {}", f.edge_pad);
+    }
+}
+
+/// #5138: a text whose characters have a dashed outline of their own
+/// goes out with that outline as the object's (whose record holds the
+/// dashes; the character outline of the style string has none that is
+/// read or written), and opens dashed.
+#[test]
+fn a_dashed_character_outline_stays_dashed() {
+    let mut ids = tracedraw_core::id::IdSource::default();
+    let mut sp = TextSpan::new("SAMPLE", "Arial", 60.0);
+    let mut pen = Stroke::new(Color::rgb8(61, 190, 160), 2.0);
+    pen.dash = vec![4.0, 2.0];
+    sp.outline = Some(pen.clone());
+    let t = text_shape(&mut ids, vec![sp], TextAlign::Left);
+    let doc = doc_with(vec![t]);
+    for v in [17u16, 27] {
+        let bytes = document_to_cdr_version(&doc, v);
+        let (stripped, _) = package_with_bytes_replaced(&bytes, b"loda", b"loda");
+        let (back, _) = crate::open_bytes(&stripped, "back").expect("reads back");
+        let s = &back.pages[0].layers[0].shapes[0];
+        let ShapeKind::Text { spans, .. } = &s.kind else {
+            panic!("{v}: {:?}", s.kind);
+        };
+        let drawn = spans[0].outline.clone().or_else(|| s.stroke.clone()).expect("an outline");
+        assert_eq!(drawn.dash, pen.dash, "{v}");
+        assert!((drawn.width - 2.0).abs() < 0.01, "{v}: {}", drawn.width);
+    }
+    // #5430: the characters' outline in the style string keeps the pen
+    // (width), with the dashes in the object's record: written with
+    // width 0, the program that reads the file drew no outline.
+    let widths = character_outline_widths(&document_to_cdr_version(&doc, 27));
+    assert!(!widths.is_empty() && widths.iter().all(|w| *w > 0), "{widths:?}");
+    // The same for a text whose dashed outline is the object's only.
+    let mut ids = tracedraw_core::id::IdSource::default();
+    let mut t = text_shape(&mut ids, vec![TextSpan::new("SAMPLE", "Arial", 60.0)], TextAlign::Left);
+    t.stroke = Some(pen.clone());
+    let widths = character_outline_widths(&document_to_cdr_version(&doc_with(vec![t]), 27));
+    assert!(!widths.is_empty() && widths.iter().all(|w| *w > 0), "{widths:?}");
+}
+
+/// The widths of the character outlines of a version 19+ package's
+/// style strings (the members ending `"variableAttributes":"0|0","width"`).
+fn character_outline_widths(bytes: &[u8]) -> Vec<u64> {
+    use std::io::Read;
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a package");
+    let mut out = Vec::new();
+    let key = br#""variableAttributes":"0|0","width":""#;
+    for i in 0..z.len() {
+        let mut e = z.by_index(i).expect("entry");
+        if e.name().expect("name").starts_with("tracedraw/") {
+            continue;
+        }
+        let mut data = Vec::new();
+        e.read_to_end(&mut data).expect("read");
+        let mut at = 0;
+        while let Some(p) = data[at..].windows(key.len()).position(|w| w == key) {
+            let from = at + p + key.len();
+            let digits: String = data[from..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .map(|c| *c as char)
+                .collect();
+            out.push(digits.parse().unwrap_or(0));
+            at = from;
+        }
+    }
+    out
 }

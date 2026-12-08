@@ -1335,6 +1335,14 @@ fn general_page(app: &mut App, ui: &mut Ui) {
             tr("options.system_save_dialog"),
         )
         .rich_tip(crate::ui::tips::keyed("options.system_save_dialog"));
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        ui.add_enabled_ui(app.settings.system_save_dialog, |ui| {
+            ui.checkbox(
+                &mut app.settings.system_save_options,
+                tr("options.system_save_options"),
+            )
+            .rich_tip(crate::ui::tips::keyed("options.system_save_options"));
+        });
         // Minimize, Maximize and Close on the menu bar, for a window
         // without a title bar (#2574).
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -1343,6 +1351,14 @@ fn general_page(app: &mut App, ui: &mut Ui) {
             tr("options.window_buttons"),
         )
         .rich_tip(crate::ui::tips::keyed("options.window_buttons"));
+        // Only one TraceDraw at a time: a later start goes to the running
+        // window (#5188); off by default.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        ui.checkbox(
+            &mut app.settings.single_instance,
+            tr("options.single_instance"),
+        )
+        .rich_tip(crate::ui::tips::keyed("options.single_instance"));
     });
     chrome::section(ui, &tr("options.undo_levels"));
     ui.indent("undo", |ui| {
@@ -1479,6 +1495,14 @@ fn display_page(app: &mut App, ui: &mut Ui) {
             "options.hover_opens_lists_tip",
         ));
         ui.checkbox(
+            &mut app.settings.arrowhead_list_preview,
+            tr("options.arrowhead_list_preview"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.arrowhead_list_preview",
+            "options.arrowhead_list_preview_tip",
+        ));
+        ui.checkbox(
             &mut app.settings.hide_bbox_curve_tools,
             tr("options.hide_bbox_curve_tools"),
         )
@@ -1540,6 +1564,12 @@ fn display_page(app: &mut App, ui: &mut Ui) {
                 "options.transform_outline_over_objects_tip",
             ));
         });
+        // Enlarged pictures with square pixels for tracing (#4989).
+        ui.checkbox(&mut app.settings.smooth_bitmaps, tr("options.smooth_bitmaps"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.smooth_bitmaps",
+                "options.smooth_bitmaps_tip",
+            ));
         ui.checkbox(
             &mut app.settings.clip_contents_outline,
             tr("options.clip_contents_outline"),
@@ -1585,6 +1615,27 @@ fn display_page(app: &mut App, ui: &mut Ui) {
                 "options.selection_bar_mouse_tip",
             ));
         }
+        ui.horizontal(|ui| {
+            ui.label(tr("options.touch_bar_place"))
+                .rich_tip(crate::ui::tips::pair(
+                    "options.touch_bar_place",
+                    "options.touch_bar_place_tip",
+                ));
+            let place = &mut app.settings.touch_bar_place;
+            crate::ui::keynav::ComboBox::from_id_salt("touch_bar_place")
+                .selected_text(place.label())
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    for o in crate::touch_bars::BarPlace::ALL {
+                        ui.selectable_value(place, o, o.label());
+                    }
+                })
+                .response
+                .rich_tip(crate::ui::tips::pair(
+                    "options.touch_bar_place",
+                    "options.touch_bar_place_tip",
+                ));
+        });
     });
     chrome::section(ui, &tr("options.full_screen_preview"));
     ui.indent("fsp", |ui| {
@@ -1824,6 +1875,80 @@ fn edit_page(app: &mut App, ui: &mut Ui) {
                 "options.trim_last_cuts_tip",
             ));
         ui.end_row();
+        // Area Fill with Live: each area an object of its own, the lines
+        // left ungrouped (#5064).
+        ui.label("");
+        ui.checkbox(
+            &mut app.settings.live_fills_as_objects,
+            tr("options.live_fills_as_objects"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.live_fills_as_objects",
+            "options.live_fills_as_objects_tip",
+        ));
+        ui.end_row();
+        // Fit Text to Path groups the text with its path (#4826).
+        ui.label("");
+        ui.checkbox(
+            &mut app.settings.group_text_on_path,
+            tr("options.group_text_on_path"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.group_text_on_path",
+            "options.group_text_on_path_tip",
+        ));
+        ui.end_row();
+        // The OpenType button beside selected characters (#5127).
+        ui.label("");
+        ui.checkbox(
+            &mut app.settings.opentype_near_selection,
+            tr("options.opentype_near_selection"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.opentype_near_selection",
+            "options.opentype_near_selection_tip",
+        ));
+        ui.end_row();
+        // The target arrow while picking the object to copy from (#5174).
+        ui.label("");
+        ui.checkbox(
+            &mut app.settings.copy_target_pointer,
+            tr("options.copy_target_pointer"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.copy_target_pointer",
+            "options.copy_target_pointer_tip",
+        ));
+        ui.end_row();
+        // A shorter property bar (#4868).
+        ui.label("");
+        ui.checkbox(
+            &mut app.settings.lean_property_bar,
+            tr("options.lean_property_bar"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.lean_property_bar",
+            "options.lean_property_bar_tip",
+        ));
+        ui.end_row();
+        // Pattern Along Path works as the stretched, scattered and tiled
+        // brushes too (#5233).
+        ui.label("");
+        ui.checkbox(&mut app.settings.pattern_brush, tr("options.pattern_brush"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.pattern_brush",
+                "options.pattern_brush_tip",
+            ));
+        ui.end_row();
+        // Convert to Curves takes a Grid's and a Transform's copies too
+        // (#5373).
+        ui.label("");
+        ui.checkbox(&mut app.settings.curves_with_copies, tr("options.curves_with_copies"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.curves_with_copies",
+                "options.curves_with_copies_tip",
+            ));
+        ui.end_row();
     });
     // Focus mode.
     crate::ui::chrome::section(ui, &tr("options.focus_inactive"));
@@ -1928,6 +2053,15 @@ fn nodes_page(app: &mut App, ui: &mut Ui) {
 
         ui.end_row();
     });
+    // One turned object's handles on its own turned box (#4535).
+    ui.checkbox(
+        &mut app.settings.handles_turn_with_object,
+        tr("options.handles_turn_with_object"),
+    )
+    .rich_tip(crate::ui::tips::pair(
+        "options.handles_turn_with_object",
+        "options.handles_turn_with_object_tip",
+    ));
     chrome::section(ui, &tr("options.node_shape"));
     grid("node_shapes").show(ui, |ui| {
         row_label(ui, &tr("options.node_cusp"));
@@ -2137,6 +2271,12 @@ fn clip_frame_page(app: &mut App, ui: &mut Ui) {
         .rich_tip(crate::ui::tips::pair(
             "options.empty_frame_lines",
             "options.empty_frame_lines_tip",
+        ));
+    // Objects docker: drop onto an object inside a group (#5391).
+    ui.checkbox(&mut p.grouped_frames, tr("options.clip_grouped_frames"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.clip_grouped_frames",
+            "options.clip_grouped_frames_tip",
         ));
     // Shaping a picture makes a new picture, not a clip frame (#4493).
     ui.checkbox(
@@ -2830,6 +2970,22 @@ fn paragraph_text_tab(app: &mut App, ui: &mut Ui) {
             "menu.text.use_hyphenation",
             "menu.text.use_hyphenation_tip",
         ));
+    // A Text tool click inside a closed shape types inside it (D#3238,
+    // off at first).
+    ui.checkbox(
+        &mut app.settings.text_click_inside_shape,
+        tr("options.text_click_inside_shape"),
+    )
+    .rich_tip(crate::ui::tips::pair(
+        "options.text_click_inside_shape",
+        "options.text_click_inside_shape_tip",
+    ));
+    // Frames grow with their text (#5339, off at first).
+    ui.checkbox(&mut app.settings.text_frames_grow, tr("options.text_frames_grow"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.text_frames_grow",
+            "options.text_frames_grow_tip",
+        ));
     // Where a tab goes in a paragraph with no stops of its own (#1852).
     grid("default_tab_spacing").show(ui, |ui| {
         row_label(ui, &tr("options.default_tab_spacing"));
@@ -2909,6 +3065,17 @@ fn paragraph_text_tab(app: &mut App, ui: &mut Ui) {
     if let Some(f) = found {
         ui.data_mut(|d| d.insert_temp(cache, f));
     }
+    // Character and paragraph styles (#5050), at the end so the rows
+    // above keep their places.
+    ui.add_space(6.0);
+    ui.checkbox(
+        &mut app.settings.styles_on_text_ranges,
+        tr("options.styles_on_text_ranges"),
+    )
+    .rich_tip(crate::ui::tips::pair(
+        "options.styles_on_text_ranges",
+        "options.styles_on_text_ranges_tip",
+    ));
 }
 
 fn fonts_tab(app: &mut App, ui: &mut Ui) {
@@ -3059,6 +3226,14 @@ fn spelling_tab(app: &mut App, ui: &mut Ui) {
             "options.add_to_autocorrect",
             "options.add_to_autocorrect_tip",
         ));
+    ui.checkbox(
+        &mut p.underline_misspelled,
+        tr("options.underline_misspelled"),
+    )
+    .rich_tip(crate::ui::tips::pair(
+        "options.underline_misspelled",
+        "options.underline_misspelled_tip",
+    ));
     ui.add_space(4.0);
     ui.label(egui::RichText::new(tr("options.spelling_note")).color(Tokens::text_dim()));
     chrome::section(ui, &tr("options.dictionaries"));
@@ -3528,6 +3703,19 @@ fn autocorrect_tab(app: &mut App, ui: &mut Ui) {
 /// The interface sizes the Appearance slider offers, in percent.
 const UI_SIZE_RANGE: std::ops::RangeInclusive<f32> = 75.0..=250.0;
 
+/// The interface size `size` (1 is 100 %) as the window is drawn at, in
+/// percent: with the sharp interface on a monitor of `native` pixels per
+/// point, the nearest size of whole screen pixels per point (#5551),
+/// else `size` itself.
+fn shown_ui_size(size: f32, sharp: bool, native: Option<f32>) -> f32 {
+    let size = crate::ui::interface_size(size);
+    let size = match native {
+        Some(native) if sharp => crate::ui::sharp_zoom(size, native),
+        _ => size,
+    };
+    (size * 100.0).round()
+}
+
 /// Customization > Appearance: where dialogs open, the interface size
 /// and the desktop colour.
 fn appearance_page(app: &mut App, ui: &mut Ui) {
@@ -3578,7 +3766,13 @@ fn appearance_page(app: &mut App, ui: &mut Ui) {
     // The size takes effect when the slider is let go or the field is
     // left, so the page does not grow under the pointer.
     let pending = ui.id().with("ui_size_pending");
-    let current = crate::ui::interface_size(app.settings.ui_size) * 100.0;
+    // With the sharp interface on, the size shown is the one the window
+    // is drawn at: whole screen pixels per point give only some sizes
+    // (100 % and 200 % on a monitor the system does not scale), and the
+    // field said 150 % while the window was drawn at 100 % (#5551).
+    let native = ui.ctx().native_pixels_per_point();
+    let sharp = app.settings.sharp_ui;
+    let current = shown_ui_size(app.settings.ui_size, sharp, native);
     let mut pct: f32 = ui.data(|d| d.get_temp(pending)).unwrap_or(current);
     let mut reset = false;
     let busy = ui
@@ -3625,10 +3819,44 @@ fn appearance_page(app: &mut App, ui: &mut Ui) {
     } else {
         ui.data_mut(|d| d.remove::<f32>(pending));
         if (pct - current).abs() > 0.5 {
-            app.settings.ui_size = pct.round() / 100.0;
+            app.settings.ui_size = shown_ui_size(pct.round() / 100.0, sharp, native) / 100.0;
         }
     }
     ui.label(egui::RichText::new(tr("options.ui_scale_hint")).color(Tokens::text_dim()));
+    ui.checkbox(&mut app.settings.sharp_ui, tr("options.sharp_ui"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.sharp_ui",
+            "options.sharp_ui_tip",
+        ));
+    ui.checkbox(&mut app.settings.effect_rows_alike, tr("options.effect_rows_alike"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.effect_rows_alike",
+            "options.effect_rows_alike_tip",
+        ));
+    ui.checkbox(&mut app.settings.symbol_handles_blue, tr("options.symbol_handles_blue"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.symbol_handles_blue",
+            "options.symbol_handles_blue_tip",
+        ));
+    ui.checkbox(&mut app.settings.arrowheads_drawn, tr("options.arrowheads_drawn"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.arrowheads_drawn",
+            "options.arrowheads_drawn_tip",
+        ));
+    ui.checkbox(&mut app.settings.tall_number_boxes, tr("options.tall_number_boxes"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.tall_number_boxes",
+            "options.tall_number_boxes_tip",
+        ));
+    ui.checkbox(&mut app.settings.alt_node_icons, tr("options.alt_node_icons"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.alt_node_icons",
+            "options.alt_node_icons_tip",
+        ));
+    // Other ways to lay out panels and bars, each off at first so the
+    // program stays as it is for whoever leaves them (#3497 #4531 #4983
+    // #5135 #4477 #4750).
+    layout_choices(app, ui);
     let sys = crate::system_prefs::get();
     // Greyed with the reason where the system's text size cannot be read
     // (#1412): macOS has none for programs of this kind.
@@ -3926,6 +4154,9 @@ pub struct ShortcutEditor {
     /// keys that hold only with the Shape tool) instead of the main one
     /// (#3243).
     pub node_table: bool,
+    /// Which tool table `node_table` shows (#5343): 1 Node editing, 2
+    /// Text editing, 3 Effects.
+    pub table: u8,
     /// The list scrolls to the command picked once, next frame (a bar's
     /// button clicked while the Customization pages are open, #3890).
     pub scroll_to_selected: bool,
@@ -3966,6 +4197,9 @@ pub const MACROS: &str = "macros";
 /// The commands category of the Standard and Zoom toolbars' own buttons
 /// (#836).
 pub const BUTTONS: &str = "toolbar_buttons";
+
+/// The commands category of the property bar's buttons (#5040).
+pub const PROPERTY_BAR: &str = "property_bar_buttons";
 
 /// The user's shortcut for `id` (a menu key or a tool id).
 fn user_shortcut(app: &App, id: &str) -> Option<String> {
@@ -4104,6 +4338,9 @@ fn command_label(e: &crate::ui::menus::invoke::Entry) -> String {
 }
 
 fn menu_or_tool_name(app: &App, id: &str) -> String {
+    if id.starts_with(crate::ui::propbar::BAR_COMMAND) {
+        return crate::ui::propbar::bar_command_name(id);
+    }
     if let Some(e) = app.shortcut_editor.entries.iter().find(|e| e.key == id) {
         return command_label(e);
     }
@@ -4128,7 +4365,7 @@ struct CommandItem {
 /// The rows of `category`, filtered by `filter` (lower case).
 fn command_items(app: &App, category: Option<&str>, filter: &str) -> Vec<CommandItem> {
     let mut out = Vec::new();
-    if category.is_none_or(|c| c != TOOLBOX && c != BUTTONS) {
+    if category.is_none_or(|c| c != TOOLBOX && c != BUTTONS && c != PROPERTY_BAR) {
         for e in &app.shortcut_editor.entries {
             let top = e.path.first().map(String::as_str);
             let is_macro = e.key.starts_with("menu.macro.");
@@ -4182,6 +4419,28 @@ fn command_items(app: &App, category: Option<&str>, filter: &str) -> Vec<Command
             });
         }
     }
+    // The property bar's buttons (#5040): those it showed this run, and
+    // those given a shortcut before.
+    if category.is_none_or(|c| c == PROPERTY_BAR) {
+        let mut ids: Vec<String> = crate::ui::propbar::seen_bar_commands()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for (id, _) in app.settings.shortcuts.iter().chain(&app.settings.node_shortcuts) {
+            if id.starts_with(crate::ui::propbar::BAR_COMMAND) && !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        for id in ids {
+            out.push(CommandItem {
+                name: crate::ui::propbar::bar_command_name(&id),
+                id,
+                place: tr("options.property_bar_buttons"),
+                built_in: String::new(),
+                tool: None,
+            });
+        }
+    }
     if !filter.is_empty() {
         out.retain(|c| {
             c.name.to_lowercase().contains(filter) || c.place.to_lowercase().contains(filter)
@@ -4203,6 +4462,28 @@ const LIST_W: f32 = 240.0;
 const LIST_H: f32 = 330.0;
 const ROW_H: f32 = 24.0;
 
+/// The tool shortcut table that holds with `tool` (#3243 #5343): 1 Node
+/// editing (the Shape tool), 2 Text editing (the Text tool), 3 Effects
+/// (the interactive effect tools), 0 none (the main table alone).
+pub fn shortcut_table_of(tool: crate::tools::Tool) -> u8 {
+    use crate::tools::Tool;
+    match tool {
+        Tool::Shape => 1,
+        Tool::Text => 2,
+        Tool::DropShadow
+        | Tool::InnerShadow
+        | Tool::Contour
+        | Tool::Blend
+        | Tool::Distort
+        | Tool::Envelope
+        | Tool::Extrude
+        | Tool::BlockShadow
+        | Tool::Transparency
+        | Tool::UniformTransparency => 3,
+        _ => 0,
+    }
+}
+
 /// Options > Customization > Commands: a category and a search above the
 /// list of commands (with their pictures); beside it the picked
 /// command's General and Shortcut Keys tabs.
@@ -4210,44 +4491,62 @@ fn commands_page(app: &mut App, ui: &mut Ui) {
     // The shortcut table shown (#3243): Main, or Node editing, whose keys
     // hold only while the Shape tool is chosen. The page edits the table
     // shown as `Settings::shortcuts` while it draws.
+    // Text editing and Effects (#5343) hold with the Text tool and the
+    // effect tools as Node editing does with the Shape tool.
     ui.horizontal(|ui| {
         ui.label(tr("options.shortcut_table"));
-        let mut node = app.shortcut_editor.node_table;
-        let name = |n: bool| {
-            tr(if n {
-                "options.shortcut_table_node"
-            } else {
-                "options.shortcut_table_main"
+        let shown = if app.shortcut_editor.node_table {
+            app.shortcut_editor.table.clamp(1, 3)
+        } else {
+            0
+        };
+        let mut pick = shown;
+        let name = |n: u8| {
+            tr(match n {
+                1 => "options.shortcut_table_node",
+                2 => "options.shortcut_table_text",
+                3 => "options.shortcut_table_effects",
+                _ => "options.shortcut_table_main",
             })
         };
         crate::ui::keynav::ComboBox::from_id_salt("shortcut_table")
-            .selected_text(name(node))
+            .selected_text(name(shown))
             .width(200.0)
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut node, false, name(false));
-                ui.selectable_value(&mut node, true, name(true));
+                for n in 0..=3u8 {
+                    ui.selectable_value(&mut pick, n, name(n));
+                }
             })
             .response
             .rich_tip(crate::ui::tips::pair(
                 "options.shortcut_table",
                 "options.shortcut_table_tip",
             ));
-        if node != app.shortcut_editor.node_table {
-            app.shortcut_editor.node_table = node;
+        if pick != shown {
+            app.shortcut_editor.node_table = pick != 0;
+            app.shortcut_editor.table = pick.max(1);
             app.shortcut_editor.capture = None;
             app.shortcut_editor.note = None;
             app.shortcut_editor.confirm_reset_all = false;
         }
     });
     if app.shortcut_editor.node_table {
+        let table = app.shortcut_editor.table.clamp(1, 3);
+        let hint = match table {
+            2 => "options.shortcut_table_text_hint",
+            3 => "options.shortcut_table_effects_hint",
+            _ => "options.shortcut_table_node_hint",
+        };
         ui.label(
-            egui::RichText::new(tr("options.shortcut_table_node_hint"))
+            egui::RichText::new(tr(hint))
                 .color(Tokens::text_dim())
                 .size(11.0),
         );
-        std::mem::swap(&mut app.settings.shortcuts, &mut app.settings.node_shortcuts);
+        let mut own = std::mem::take(app.settings.shortcut_table_mut(table));
+        std::mem::swap(&mut app.settings.shortcuts, &mut own);
         commands_page_body(app, ui);
-        std::mem::swap(&mut app.settings.shortcuts, &mut app.settings.node_shortcuts);
+        std::mem::swap(&mut app.settings.shortcuts, &mut own);
+        *app.settings.shortcut_table_mut(table) = own;
     } else {
         commands_page_body(app, ui);
     }
@@ -4283,6 +4582,7 @@ fn commands_page_body(app: &mut App, ui: &mut Ui) {
         Some(TOOLBOX) => tr("menu.window.toolbar_toolbox"),
         Some(MACROS) => tr("options.macros_category"),
         Some(BUTTONS) => tr("options.toolbar_buttons"),
+        Some(PROPERTY_BAR) => tr("options.property_bar_buttons"),
         Some(k) => tr(k),
     };
     ui.horizontal(|ui| {
@@ -4310,6 +4610,11 @@ fn commands_page_body(app: &mut App, ui: &mut Ui) {
                     &mut pick,
                     Some(BUTTONS.to_string()),
                     category_name(Some(BUTTONS)),
+                );
+                ui.selectable_value(
+                    &mut pick,
+                    Some(PROPERTY_BAR.to_string()),
+                    category_name(Some(PROPERTY_BAR)),
                 );
                 app.shortcut_editor.category = pick;
             })
@@ -4715,6 +5020,13 @@ fn current_keys(app: &App, c: &CommandItem) -> Vec<String> {
 /// Shortcut Keys: the key waiting for a press, the current keys with
 /// Delete, and Reset All.
 fn command_keys(app: &mut App, ui: &mut Ui, c: &CommandItem) {
+    // Plain Space as a shortcut (D#5056, off at first): it then runs
+    // its command instead of switching to the Pick tool.
+    ui.checkbox(&mut app.settings.space_shortcut, tr("options.space_shortcut"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.space_shortcut",
+            "options.space_shortcut_tip",
+        ));
     ui.label(tr("options.new_shortcut"));
     let capturing = app.shortcut_editor.capture.as_deref() == Some(c.id.as_str());
     let text = if capturing {
@@ -4952,7 +5264,7 @@ fn capture_keys(app: &mut App, ui: &mut Ui) {
         app.shortcut_editor.capture = None;
         return;
     }
-    if crate::shortcuts::allowed(mods, key) {
+    if crate::shortcuts::allowed_with(mods, key, app.settings.space_shortcut) {
         let text = crate::shortcuts::format(mods, key);
         // Keys another command has: which one is said, and they are
         // given only on Assign Anyway (#4974).
@@ -5046,6 +5358,13 @@ fn command_bars_page(app: &mut App, ui: &mut Ui) {
             {
                 app.settings.bars.property_scroll = !wrap;
             }
+            ui.add_enabled_ui(wrap, |ui| {
+                ui.checkbox(&mut app.settings.bars.property_two_rows, tr("bars.property_two_rows"))
+                    .rich_tip(crate::ui::tips::pair(
+                        "bars.property_two_rows",
+                        "bars.property_two_rows_tip",
+                    ));
+            });
             ui.checkbox(&mut app.settings.bars.property_icons, tr("bars.property_icons"))
                 .rich_tip(crate::ui::tips::pair(
                     "bars.property_icons",
@@ -5332,11 +5651,26 @@ fn zoom_pan_page(app: &mut App, ui: &mut Ui) {
             "options.smooth_zoom",
             "options.smooth_zoom_tip",
         ));
+    // The glide eased in and out, its speed kept from notch to notch
+    // (#5178, off at first).
+    ui.add_enabled_ui(app.settings.smooth_zoom && !app.settings.light_zoom, |ui| {
+        ui.checkbox(&mut app.settings.eased_zoom, tr("options.eased_zoom"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.eased_zoom",
+                "options.eased_zoom_tip",
+            ));
+    });
     // Slow computers: one jump a notch, one render once the zoom stops.
     ui.checkbox(&mut app.settings.light_zoom, tr("options.light_zoom"))
         .rich_tip(crate::ui::tips::pair(
             "options.light_zoom",
             "options.light_zoom_tip",
+        ));
+    // A pan at one zoom draws only the edge it uncovers (#5458).
+    ui.checkbox(&mut app.settings.pan_reuse, tr("options.pan_reuse"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.pan_reuse",
+            "options.pan_reuse_tip",
         ));
     // Small print in pictures shown smaller kept legible (#4923).
     ui.checkbox(&mut app.settings.sharpen_reduced, tr("options.sharpen_reduced"))
@@ -5349,6 +5683,12 @@ fn zoom_pan_page(app: &mut App, ui: &mut Ui) {
         .rich_tip(crate::ui::tips::pair(
             "options.tiny_text_strips",
             "options.tiny_text_strips_tip",
+        ));
+    // Long curves simplified while the view moves (#4925).
+    ui.checkbox(&mut app.settings.quick_curves, tr("options.quick_curves"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.quick_curves",
+            "options.quick_curves_tip",
         ));
     ui.horizontal(|ui| {
         ui.label(tr("options.wheel_zoom_step"));
@@ -6094,6 +6434,14 @@ fn curves_page(app: &mut App, ui: &mut Ui) {
                 "options.freehand_click_ends_tip",
             ));
         ui.end_row();
+        // Change selected curve on rectangles and ellipses too (#5368).
+        ui.label("");
+        ui.checkbox(&mut c.freehand_edit_shapes, tr("options.freehand_edit_shapes"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.freehand_edit_shapes",
+                "options.freehand_edit_shapes_tip",
+            ));
+        ui.end_row();
         row_label(ui, &tr("options.pen"));
         ui.checkbox(&mut c.pen_preview, tr("options.pen_preview"))
             .rich_tip(crate::ui::tips::pair(
@@ -6110,6 +6458,21 @@ fn curves_page(app: &mut App, ui: &mut Ui) {
             "options.pen_auto_add_delete",
             "options.pen_auto_add_delete_tip",
         ));
+        ui.end_row();
+        // The 3-Point Curve's joins and handles (#5342 #5381).
+        row_label(ui, &tr("options.three_point_curve"));
+        ui.checkbox(&mut c.three_point_join_any_end, tr("options.three_point_join_any_end"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.three_point_join_any_end",
+                "options.three_point_join_any_end_tip",
+            ));
+        ui.end_row();
+        ui.label("");
+        ui.checkbox(&mut c.three_point_round, tr("options.three_point_round"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.three_point_round",
+                "options.three_point_round_tip",
+            ));
         ui.end_row();
         // A mitre limit of the user's for new outlines (#3907).
         ui.label("");
@@ -7010,6 +7373,21 @@ fn bleed_page(app: &mut App, ui: &mut Ui) {
 mod tests {
     use super::*;
 
+    /// #5551: with the sharp interface on, the size shown is the one the
+    /// window is drawn at: on a monitor the system does not scale, 150 %
+    /// is drawn at 100 % and 151 % at 200 %, and the field says so; off,
+    /// or with no monitor scale known, the chosen size stays.
+    #[test]
+    fn the_sharp_interface_shows_the_size_it_draws_at() {
+        assert_eq!(shown_ui_size(1.5, true, Some(1.0)), 100.0);
+        assert_eq!(shown_ui_size(1.51, true, Some(1.0)), 200.0);
+        assert_eq!(shown_ui_size(1.0, true, Some(1.25)), 80.0);
+        assert_eq!(shown_ui_size(1.5, true, Some(1.25)), 160.0);
+        assert_eq!(shown_ui_size(1.5, false, Some(1.0)), 150.0);
+        assert_eq!(shown_ui_size(1.5, true, None), 150.0);
+        assert_eq!(shown_ui_size(0.0, false, Some(1.0)), 100.0);
+    }
+
     /// A typed letter on the Commands page jumps to the next command
     /// starting with it, any case, from the top again past the end; a
     /// letter no name starts with stays put (#4217).
@@ -7549,6 +7927,37 @@ mod tests {
         assert!(current_keys(&app, &ellipse).is_empty());
         std::mem::swap(&mut app.settings.shortcuts, &mut app.settings.node_shortcuts);
         assert!(app.settings.node_shortcuts.is_empty());
+    }
+
+    /// The Text editing and Effects tables (#5343): a key set there holds
+    /// with the Text tool or with an effect tool alone, over the main
+    /// table, and goes with the workspace's shortcuts.
+    #[test]
+    fn text_and_effects_tables_hold_with_their_tools() {
+        use crate::tools::Tool;
+        let mut app = app_with_commands();
+        app.settings.text_shortcuts = vec![("ellipse".into(), "Ctrl+D".into())];
+        app.settings.effect_shortcuts = vec![("rectangle".into(), "Ctrl+D".into())];
+        assert_eq!(shortcut_table_of(Tool::Text), 2);
+        assert_eq!(shortcut_table_of(Tool::Contour), 3);
+        assert_eq!(shortcut_table_of(Tool::Pick), 0);
+        let held = |app: &App, tool: Tool| {
+            app.settings
+                .tool_shortcuts(tool)
+                .and_then(|t| t.iter().find(|(_, v)| v == "Ctrl+D").map(|(k, _)| k.clone()))
+        };
+        assert_eq!(held(&app, Tool::Text).as_deref(), Some("ellipse"));
+        assert_eq!(held(&app, Tool::Blend).as_deref(), Some("rectangle"));
+        assert_eq!(held(&app, Tool::Pick), None);
+        assert_eq!(held(&app, Tool::Shape), None);
+        let file = app.export_workspace(Default::default());
+        let mut to = App::headless();
+        to.import_workspace(&file, Default::default());
+        assert_eq!(to.settings.text_shortcuts, app.settings.text_shortcuts);
+        assert_eq!(to.settings.effect_shortcuts, app.settings.effect_shortcuts);
+        // The page's table swap leaves each table where it was.
+        assert_eq!(app.settings.shortcut_table_mut(2).len(), 1);
+        assert!(app.settings.shortcut_table_mut(0).is_empty());
     }
 
     /// A shortcut given to a command is taken from the command or tool
@@ -8596,5 +9005,25 @@ mod tests {
         assert!(app.options_highlight.is_some());
         let left: String = ctx.data(|d| d.get_temp(search_text_id())).unwrap_or_default();
         assert!(left.is_empty(), "the field is emptied: {left:?}");
+    }
+}
+
+/// Customization > Appearance: the panel and bar layouts offered as
+/// options (#3497 #4531 #4983 #5135 #4477 #4750), all off by default.
+fn layout_choices(app: &mut App, ui: &mut Ui) {
+    let s = &mut app.settings;
+    for (on, key) in [
+        (&mut s.symbols_four_lines, "options.symbols_four_lines"),
+        (&mut s.print_preview_tabs, "options.print_preview_tabs"),
+        (&mut s.effects_one_list, "options.effects_one_list"),
+        (&mut s.properties_text_everyday, "options.properties_text_everyday"),
+        (&mut s.properties_compact, "options.properties_compact"),
+        (&mut s.propbar_names_above, "options.propbar_names_above"),
+        (&mut s.value_bars, "options.value_bars"),
+        (&mut s.drawing_bar_compact, "options.drawing_bar_compact"),
+        (&mut s.node_bar_one_transparency, "options.node_bar_one_transparency"),
+    ] {
+        ui.checkbox(on, tr(key))
+            .rich_tip(crate::ui::tips::pair(key, &format!("{key}_tip")));
     }
 }

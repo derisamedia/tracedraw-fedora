@@ -57,6 +57,11 @@ pub const LIGHT_SETTLE_SECONDS: f64 = 0.3;
 #[cfg(not(target_arch = "wasm32"))]
 const FINE_REST: f64 = 0.25;
 
+/// A page turned to is drawn at once when the last picture took no
+/// longer than this, seconds; else on its thread (#5113).
+#[cfg(not(target_arch = "wasm32"))]
+const PAGE_TURN_AT_ONCE: f64 = 0.05;
+
 /// In tests, a render that took longer than this, seconds, makes the
 /// next ones run on a thread of their own; the program draws every
 /// picture after the first on its thread (#3440).
@@ -282,18 +287,92 @@ struct Level {
     key: Key,
     texture: TextureHandle,
     page_rect: tracedraw_core::geometry::Rect,
+    bytes: usize,
 }
 
+impl Level {
+    fn new(key: Key, texture: TextureHandle, page_rect: tracedraw_core::geometry::Rect) -> Self {
+        let bytes = Self::texture_bytes(&texture);
+        Self {
+            key,
+            texture,
+            page_rect,
+            bytes,
+        }
+    }
+
+    fn texture_bytes(texture: &TextureHandle) -> usize {
+        let [w, h] = texture.size();
+        w.saturating_mul(h).saturating_mul(4)
+    }
+}
 /// The longest a part of a live drag frame may be expected to take on
 /// the window's thread (#4483).
 #[cfg(not(target_arch = "wasm32"))]
 const DRAG_PART_SECONDS: f64 = 0.008;
 
-/// At most this many pictures of earlier zooms are kept (#3894)...
-const MAX_LEVELS: usize = 6;
-/// ...and at most this many bytes of them (a 1600 x 1000 canvas is
-/// 6.4 MB a picture).
-const MAX_LEVEL_BYTES: usize = 96 << 20;
+/// Estimated RGBA bytes of retained zooms, not a reading of free video
+/// memory. Keep a separate hard texture cap even with plenty of RAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum LevelCapacity {
+    Empty,
+    Reduced,
+    #[default]
+    Standard,
+    Expanded,
+}
+
+impl LevelCapacity {
+    fn limits(self) -> (usize, usize) {
+        match self {
+            Self::Empty => (0, 0),
+            Self::Reduced => (3, 48 << 20),
+            Self::Standard => (6, 96 << 20),
+            Self::Expanded => (12, 192 << 20),
+        }
+    }
+}
+
+#[derive(Default)]
+struct LevelBudget {
+    capacity: LevelCapacity,
+    recovery: Option<(LevelCapacity, u8)>,
+    last_sample: Option<web_time::Instant>,
+}
+
+impl LevelBudget {
+    /// Lower the budget immediately when the system is short of memory.
+    /// Increase it only after consecutive samples agree. Unknown memory
+    /// never grants extra retention or reverses a recent reduction.
+    fn sample(&mut self, headroom: Option<usize>, expand: bool) -> bool {
+        use LevelCapacity::{Empty, Expanded, Reduced, Standard};
+        let next = match headroom {
+            None => self.capacity.min(Standard),
+            Some(bytes) if bytes < 256 << 20 => Empty,
+            Some(bytes) if bytes < 512 << 20 => self.capacity.min(Reduced),
+            Some(bytes) if bytes < 1 << 30 => self.capacity.min(Standard),
+            Some(bytes) if expand && (bytes >= 2 << 30 || self.capacity == Expanded) => Expanded,
+            Some(_) => Standard,
+        };
+        let previous = self.capacity;
+        if next <= previous {
+            self.capacity = next;
+            self.recovery = None;
+        } else {
+            let count = match self.recovery {
+                Some((target, count)) if target == next => count + 1,
+                _ => 1,
+            };
+            if count >= 3 {
+                self.capacity = next;
+                self.recovery = None;
+            } else {
+                self.recovery = Some((next, count));
+            }
+        }
+        self.capacity != previous
+    }
+}
 
 /// Which of the pictures (their zoom and the part of the page they show,
 /// page mm) to show for a view at `zoom` showing `visible`: among those
@@ -324,6 +403,10 @@ fn nearest_level(
 
 #[derive(Default)]
 pub struct Raster {
+    picture_page: Option<PageId>,
+    // A page switch must not fall back to the synchronous first render.
+    #[cfg(not(target_arch = "wasm32"))]
+    awaiting_page: bool,
     texture: Option<TextureHandle>,
     key: Option<Key>,
     /// The part of the page the texture shows, page mm.
@@ -333,6 +416,7 @@ pub struct Raster {
     /// is drawn, sharper than the last picture scaled, and coming back to
     /// one of them shows it at once.
     levels: Vec<Level>,
+    level_budget: LevelBudget,
     /// While the view moves: the view last asked for and when (egui
     /// time) it will be rendered if it stays.
     settle: Option<(Key, f64)>,
@@ -354,6 +438,8 @@ pub struct Raster {
     /// The render running on its own thread, if any.
     #[cfg(not(target_arch = "wasm32"))]
     job: Option<Job>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker_retry_until: Option<f64>,
     /// A picture whose canvas follows the zoom (a page beside the current
     /// one in the Multipage View): the last render stays moved and scaled
     /// into place while the view moves even though the canvas changed
@@ -370,6 +456,19 @@ pub struct Raster {
     /// is drawn anew once, when the view has rested
     /// [`LIGHT_SETTLE_SECONDS`], instead of at every step of the zoom.
     pub light_zoom: bool,
+    /// Reuse pixels when panning (Options > Tools > Zoom/Pan, off at
+    /// first, #5458): a pan that rests at the zoom of the picture shown
+    /// keeps that picture's pixels still in view, moved by whole device
+    /// pixels, and draws only the edge it uncovers.
+    pub pan_reuse: bool,
+    /// The picture shown as pixels, with its key, while [`Self::pan_reuse`]
+    /// is on: what a pan at the same zoom takes its pixels from. Only a
+    /// whole picture is kept; one changed in parts since has another key.
+    #[cfg(not(target_arch = "wasm32"))]
+    pan_pixels: Option<(Key, std::sync::Arc<ColorImage>)>,
+    /// Pictures made from kept pixels by a pan, for tests.
+    #[cfg(test)]
+    pan_reused: u64,
     /// The view the wheel's glide lands at, set by the canvas every
     /// frame while the glide goes: the picture is drawn for it while the
     /// view is still on its way, and the glide puts the view at it when
@@ -542,22 +641,66 @@ impl ProofLut {
     }
 }
 
+fn display_pixels(size: [usize; 2]) -> Option<Vec<egui::Color32>> {
+    let len = size[0].checked_mul(size[1])?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    Some(pixels)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn transparent_picture(size: [usize; 2]) -> Option<ColorImage> {
+    let mut pixels = display_pixels(size)?;
+    pixels.resize(size[0].checked_mul(size[1])?, egui::Color32::TRANSPARENT);
+    Some(ColorImage {
+        size,
+        source_size: egui::vec2(size[0] as f32, size[1] as f32),
+        pixels,
+    })
+}
+
 /// A rendered pixmap as an egui image, proofed through `lut` when given.
-fn to_image(pixmap: &tiny_skia::Pixmap, lut: Option<&ProofLut>) -> ColorImage {
+fn try_to_image(pixmap: &tiny_skia::Pixmap, lut: Option<&ProofLut>) -> Option<ColorImage> {
     let (w, h) = (pixmap.width(), pixmap.height());
-    let pixels: Vec<egui::Color32> = pixmap
-        .pixels()
-        .iter()
-        .map(|p| match lut {
-            Some(lut) => lut.pixel(p.red(), p.green(), p.blue(), p.alpha()),
-            None => egui::Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha()),
-        })
-        .collect();
-    ColorImage {
-        size: [w as usize, h as usize],
+    let size = [w as usize, h as usize];
+    let mut pixels = display_pixels(size)?;
+    pixels.extend(pixmap.pixels().iter().map(|p| match lut {
+        Some(lut) => lut.pixel(p.red(), p.green(), p.blue(), p.alpha()),
+        None => egui::Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha()),
+    }));
+    Some(ColorImage {
+        size,
         source_size: egui::vec2(w as f32, h as f32),
         pixels,
+    })
+}
+
+#[cfg(test)]
+fn to_image(pixmap: &tiny_skia::Pixmap, lut: Option<&ProofLut>) -> ColorImage {
+    try_to_image(pixmap, lut).expect("display pixels")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const WORKER_RETRY: f64 = 0.25;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static FAIL_NEXT_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A failed start discards the closure and releases what it owns.
+/// Never do the render on the window's thread as a fallback.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_worker(
+    name: &str,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_WORKER.with(|fail| fail.replace(false)) {
+        return Err(std::io::Error::other("test worker unavailable"));
     }
+    drop(std::thread::Builder::new().name(name.into()).spawn(work)?);
+    Ok(())
 }
 
 /// A picture put together from its bands as they arrive, already
@@ -584,14 +727,27 @@ impl Converted {
     fn put(&mut self, y0: u32, part: &ColorImage) {
         let (w, h) = self.size;
         let (y0, [pw, ph]) = (y0 as usize, part.size);
-        if pw != w || y0 + ph > h {
+        if self.rows == usize::MAX {
+            return;
+        }
+        let Some(end) = y0.checked_add(ph).filter(|&end| end <= h) else {
+            self.rows = usize::MAX;
+            return;
+        };
+        if pw != w || w.checked_mul(ph) != Some(part.pixels.len()) {
             self.rows = usize::MAX;
             return;
         }
         if self.pixels.is_empty() {
-            self.pixels = vec![egui::Color32::TRANSPARENT; w * h];
+            let Some(mut pixels) = display_pixels([w, h]) else {
+                self.rows = usize::MAX;
+                return;
+            };
+            // display_pixels checked the full image's product.
+            pixels.resize(w * h, egui::Color32::TRANSPARENT);
+            self.pixels = pixels;
         }
-        self.pixels[y0 * w..(y0 + ph) * w].copy_from_slice(&part.pixels);
+        self.pixels[y0 * w..end * w].copy_from_slice(&part.pixels);
         self.rows = self.rows.saturating_add(ph);
     }
 
@@ -719,6 +875,7 @@ impl Raster {
             draft: true,
             focus: None,
             paper: true,
+            smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
         };
         let lut = key.proof.then(|| {
             self.proof
@@ -727,7 +884,7 @@ impl Raster {
         });
         let t = web_time::Instant::now();
         let pixmap = render_page(doc, page, &opts)?;
-        let image = to_image(&pixmap, lut.as_deref());
+        let image = try_to_image(&pixmap, lut.as_deref())?;
         self.last_seconds = t.elapsed().as_secs_f64();
         self.renders += 1;
         let texture = self.texture.as_mut()?;
@@ -736,6 +893,141 @@ impl Raster {
         self.shown_fine = false;
         self.settle = None;
         Some((texture.id(), screen))
+    }
+
+    /// The picture of `key` made from the picture shown when `key` only
+    /// pans it by whole device pixels at the same zoom ([`Self::pan_reuse`]
+    /// on, #5458): the pixels still in view are copied, moved, and only
+    /// the rows and columns the pan uncovered are drawn, on the window's
+    /// thread. `None` (the usual render follows) unless the picture shown
+    /// was kept whole for it, the page draws the same in parts
+    /// ([`tracedraw_render::page_redraws_in_parts`]) so the edge meets the
+    /// kept pixels exactly, and the edge is at most a quarter of the
+    /// picture.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pan_from_kept(
+        &mut self,
+        doc: &Document,
+        page: PageId,
+        key: &Key,
+        vt: ViewTransform,
+        ppp: f32,
+        screen: Rect,
+    ) -> Option<(TextureId, Rect)> {
+        if !self.pan_reuse {
+            self.pan_pixels = None;
+            return None;
+        }
+        if self.follows_zoom || key.preview.is_some() || key.focus.is_some() {
+            return None;
+        }
+        let (kept_key, kept) = self.pan_pixels.as_ref()?;
+        let shown = self.key.as_ref()?;
+        if kept_key != shown || !shown.same_but_view(key, false) || shown.zoom != key.zoom {
+            return None;
+        }
+        let (w, h) = key.size;
+        let d = (key.offset - shown.offset) * ppp;
+        let (dx, dy) = (d.x.round(), d.y.round());
+        if (d.x - dx).abs() > 0.01 || (d.y - dy).abs() > 0.01 {
+            return None;
+        }
+        let (dx, dy) = (dx as i64, dy as i64);
+        if (dx == 0 && dy == 0) || dx.unsigned_abs() >= u64::from(w) || dy.unsigned_abs() >= u64::from(h) {
+            return None;
+        }
+        let parts = pan_edges(w, h, dx, dy);
+        let edge: u64 = parts.iter().map(|&(_, _, pw, ph)| u64::from(pw) * u64::from(ph)).sum();
+        if edge * 4 > u64::from(w) * u64::from(h) {
+            return None;
+        }
+        let ok = match self.parts_ok {
+            Some((r, p, ok)) if r == key.revision && p == key.page => ok,
+            _ => {
+                let ok = tracedraw_render::page_redraws_in_parts(doc, key.page);
+                self.parts_ok = Some((key.revision, key.page, ok));
+                ok
+            }
+        };
+        if !ok || kept.size != [w as usize, h as usize] {
+            return None;
+        }
+        let lut = key.proof.then(|| {
+            self.proof
+                .get_or_insert_with(|| std::sync::Arc::new(ProofLut::new()))
+                .clone()
+        });
+        let t = web_time::Instant::now();
+        let mut image = shifted_image(kept, dx, dy);
+        let views: Vec<RenderOptions> = parts
+            .iter()
+            .map(|&(x0, y0, pw, ph)| RenderOptions {
+                width: pw,
+                height: ph,
+                view: ViewTransform {
+                    zoom: vt.zoom,
+                    origin_x: vt.origin_x - f64::from(x0),
+                    origin_y: vt.origin_y - f64::from(y0),
+                    stretch_y: vt.stretch_y,
+                },
+                preview: None,
+                wireframe: key.wireframe,
+                simulate_overprints: key.simulate_overprints,
+                complex_effects: key.complex_effects,
+                anti_alias: true,
+                draft: true,
+                focus: None,
+                paper: true,
+                smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
+            })
+            .collect();
+        // The edge drawn as parts of the one view, the page's boxes shared,
+        // so what cannot reach a strip, a shadowed polygon included, is
+        // passed over (#5460); a strip as large as a picture drawn in bands
+        // on all the cores is drawn so, the bands passing over it alike.
+        let large = |o: &RenderOptions| u64::from(o.width) * u64::from(o.height) >= PAN_EDGE_IN_BANDS;
+        let small: Vec<RenderOptions> = views.iter().filter(|o| !large(o)).cloned().collect();
+        let mut small = tracedraw_render::render_page_parts(doc, page, &small)?.into_iter();
+        for (&(x0, y0, pw, ph), opts) in parts.iter().zip(&views) {
+            let pixmap = if large(opts) {
+                render_page(doc, page, opts)?
+            } else {
+                small.next()?
+            };
+            let part = try_to_image(&pixmap, lut.as_deref())?;
+            for row in 0..ph as usize {
+                let to = (y0 as usize + row) * w as usize + x0 as usize;
+                let from = row * pw as usize;
+                image.pixels[to..to + pw as usize]
+                    .copy_from_slice(&part.pixels[from..from + pw as usize]);
+            }
+        }
+        self.last_seconds = t.elapsed().as_secs_f64();
+        self.renders += 1;
+        let picture_rect = tracedraw_core::geometry::Rect::new(
+            -vt.origin_x / vt.zoom,
+            (vt.origin_y - h as f64) / vt.zoom,
+            (w as f64 - vt.origin_x) / vt.zoom,
+            vt.origin_y / vt.zoom,
+        );
+        let image = std::sync::Arc::new(image);
+        let texture = self.texture.as_mut()?;
+        texture.set(image.as_ref().clone(), TextureOptions::LINEAR);
+        let id = texture.id();
+        self.pan_pixels = Some((key.clone(), image));
+        #[cfg(test)]
+        {
+            self.pan_reused += 1;
+        }
+        self.key = Some(key.clone());
+        self.page_rect = Some(picture_rect);
+        self.shown_fine = false;
+        self.settle = None;
+        self.zoom_step = None;
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some((id, screen))
     }
 
     /// The part of the page (page mm, grown by two device pixels) to draw
@@ -872,6 +1164,26 @@ impl Raster {
         ))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn worker_ready(&self, ctx: &Context) -> bool {
+        let Some(until) = self.worker_retry_until else {
+            return true;
+        };
+        let now = ctx.input(|i| i.time);
+        if now >= until {
+            return true;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn worker_failed(&mut self, ctx: &Context, error: std::io::Error) {
+        log::warn!("Cannot start a canvas worker: {error}");
+        self.worker_retry_until = Some(ctx.input(|i| i.time) + WORKER_RETRY);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(WORKER_RETRY));
+    }
+
     /// The margin the picture is drawn with: [`Self::margin`] for the
     /// main canvas, none for the Pixels view (`window`) or a page beside
     /// the current one.
@@ -917,7 +1229,9 @@ impl Raster {
             self.shown_doc = None;
             // Freed on a thread of its own, as a render frees its copy.
             if let Some((_, d)) = self.kept.take() {
-                std::thread::spawn(move || drop(d));
+                if let Err(error) = start_worker("tracedraw-canvas-release", move || drop(d)) {
+                    log::debug!("Cannot start a canvas release worker: {error}");
+                }
             }
         }
     }
@@ -947,6 +1261,12 @@ impl Raster {
             return true;
         }
         self.settle.is_some()
+    }
+
+    /// True when the picture shown was rendered at `zoom`: false while it
+    /// is shown scaled after a zoom, until the new one comes (#5346).
+    pub fn picture_at_zoom(&self, zoom: f32) -> bool {
+        self.texture.is_some() && self.key.as_ref().is_some_and(|k| k.zoom == zoom)
     }
 
     /// The zoom the picture shown was rendered at, for tests.
@@ -1026,6 +1346,29 @@ impl Raster {
         focus: Option<(Vec<ShapeId>, f32)>,
         pixel_dpi: Option<f64>,
     ) -> Option<(TextureId, Rect)> {
+        // A previous picture can bridge an edit or view change, but not a
+        // page change: its paper and objects would flash on the new page.
+        // Leave only the canvas paper until the new page is ready.
+        if self.picture_page != Some(page) {
+            if self.picture_page.is_some() {
+                // A page that drew quickly is drawn at once, in this
+                // frame, so PgUp/PgDn between quick pages shows no frame
+                // of bare paper either (#5113); a slow one is drawn on its
+                // thread, the window answering meanwhile.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    #[cfg(test)]
+                    let slow = self.always_slow || self.last_seconds > PAGE_TURN_AT_ONCE;
+                    #[cfg(not(test))]
+                    let slow = self.last_seconds > PAGE_TURN_AT_ONCE;
+                    self.awaiting_page = slow;
+                }
+                self.invalidate();
+                self.texture = None;
+                self.page_rect = None;
+            }
+            self.picture_page = Some(page);
+        }
         let ppp = ctx.pixels_per_point();
         let rect = whole_device_pixels(rect, ppp);
         // The picture is drawn for the view the wheel's glide lands at,
@@ -1172,6 +1515,14 @@ impl Raster {
         // A render on its thread: taken when ready; while it runs for the
         // view asked for (or the drawing changes faster than it draws), the
         // last picture shows, moved into place.
+        // While there is nothing to show but the paper, do not adopt
+        // even a completed picture if the requested view has changed.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.awaiting_page {
+            if let Some(job) = self.job.as_ref().filter(|job| job.key != key) {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.poll_job(ctx) {
             // A full-quality picture of a view or drawing left behind:
@@ -1186,10 +1537,12 @@ impl Raster {
             // would give up before any of them is done, and the one for
             // the zoom the wheel stopped at would start over from nothing.
             // Each step re-arms the wait, so a wheel that goes on never
-            // rests it.
+            // rests it. The size it was started for does not matter: a
+            // canvas resized while the wheel turns leaves that render just
+            // as unwanted, and it held the render turn to the end (#5467).
             let stale_zoom = self.job.as_ref().is_some_and(|job| {
                 job.key != key
-                    && job.key.same_but_view(&key, self.follows_zoom)
+                    && job.key.same_but_view(&key, true)
                     && self.zooms_at_once(&job.key, &key)
             });
             // A render for an earlier revision of the main canvas is
@@ -1263,6 +1616,7 @@ impl Raster {
             && self.key.as_ref() != Some(&key)
             && self.back_to_level(&key)
         {
+            self.refresh_level_budget();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(job) = self.job.take() {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1274,7 +1628,7 @@ impl Raster {
         // showing until then (#4902). Pictures of a moving view, of a
         // drag and of the pages beside the current one stay quick.
         #[cfg(not(target_arch = "wasm32"))]
-        let mut fine_pass = false;
+        let mut fine_pass = self.awaiting_page;
         #[cfg(not(target_arch = "wasm32"))]
         if self.key.as_ref() == Some(&key)
             && self.texture.is_some()
@@ -1363,11 +1717,23 @@ impl Raster {
         // program draws on a thread whatever the zoom (#3440).
         #[cfg(any(target_arch = "wasm32", not(test)))]
         let _ = zoom_now;
+        // A pan rested at the zoom shown: the pixels still in view are
+        // kept, moved by whole device pixels, and only the edge the pan
+        // uncovered is drawn (#5458).
+        #[cfg(not(target_arch = "wasm32"))]
+        if window.is_none() && !fine_pass && !zoom_now && !self.defer {
+            if let Some(out) = self.pan_from_kept(doc, page, &key, vt, ppp, screen) {
+                return Some(out);
+            }
+        }
         if self.defer {
             ctx.request_repaint();
             let t = self.texture.as_ref()?;
             let page_rect = self.page_rect?;
             return Some((t.id(), view.rect_to_screen(page_rect)));
+        }
+        if !self.levels.is_empty() {
+            self.refresh_level_budget();
         }
         self.settle = None;
         self.zoom_step = None;
@@ -1389,6 +1755,7 @@ impl Raster {
             draft: !fine_pass,
             focus,
             paper: true,
+            smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
         };
         let lut = proof.then(|| {
             self.proof
@@ -1426,7 +1793,10 @@ impl Raster {
         #[cfg(not(test))]
         let threaded = true;
         #[cfg(not(target_arch = "wasm32"))]
-        if threaded && self.texture.is_some() {
+        if self.awaiting_page || (threaded && self.texture.is_some()) {
+            if !self.worker_ready(ctx) {
+                return self.shown_meanwhile(view, screen);
+            }
             // The Pixels view's picture shows where its document pixels
             // now are while the next one is drawn.
             let page_rect = Some(picture_rect);
@@ -1479,7 +1849,7 @@ impl Raster {
             let first = ctx.input(|i| i.pointer.hover_pos())
                 .filter(|p| !self.follows_zoom && rect.contains(*p))
                 .map_or(h / 2, |p| ((p.y - rect.top()) * ppp).clamp(0.0, h as f32) as u32);
-            std::thread::spawn(move || {
+            if let Err(error) = start_worker("tracedraw-canvas", move || {
                 #[cfg(test)]
                 let _held = hold.as_ref().map(|m| m.lock());
                 let t = web_time::Instant::now();
@@ -1492,7 +1862,9 @@ impl Raster {
                         // converted again from the whole page (#4597).
                         let whole = std::sync::Mutex::new(Converted::new(w, h));
                         let band = |y0: u32, rows: &tiny_skia::Pixmap| {
-                            let part = to_image(rows, lut);
+                            let Some(part) = try_to_image(rows, lut) else {
+                                return;
+                            };
                             if let Ok(mut whole) = whole.lock() {
                                 whole.put(y0, &part);
                             }
@@ -1502,17 +1874,21 @@ impl Raster {
                         };
                         let pm = render_page_progressive_prepared(&doc, page, &opts, &gives_up, first, &band, prepared.as_deref());
                         let whole = whole.into_inner().ok().and_then(Converted::finished);
-                        pm.map(|pm| whole.unwrap_or_else(|| to_image(&pm, lut)))
+                        pm.and_then(|pm| whole.or_else(|| try_to_image(&pm, lut)))
                     }
                     None => render_page_cancellable(&doc, page, &opts, &gives_up)
-                        .map(|pm| to_image(&pm, lut.as_deref())),
+                        .and_then(|pm| try_to_image(&pm, lut.as_deref())),
                 };
                 let _ = tx.send(image.map(|i| (i, t.elapsed().as_secs_f64())));
                 drop(doc);
                 drop(stale);
                 drop(turn);
                 wake.request_repaint();
-            });
+            }) {
+                self.worker_failed(ctx, error);
+                return self.shown_meanwhile(view, screen);
+            }
+            self.worker_retry_until = None;
             self.renders += 1;
             self.job = Some(Job {
                 key,
@@ -1531,7 +1907,7 @@ impl Raster {
         let t = web_time::Instant::now();
         self.renders += 1;
         let pixmap = render_page(doc, page, &opts)?;
-        let image = to_image(&pixmap, lut.as_deref());
+        let image = try_to_image(&pixmap, lut.as_deref())?;
         self.last_seconds = t.elapsed().as_secs_f64();
         self.take_picture(ctx, image, filter, key, page_rect);
         self.shown_fine = fine_pass;
@@ -1631,7 +2007,7 @@ impl Raster {
             proof,
         };
         let have = self.backdrop.as_ref().is_some_and(|b| b.key == key);
-        if !have && self.backdrop_job.is_none() {
+        if !have && self.backdrop_job.is_none() && self.worker_ready(ctx) {
             let now = ctx.input(|i| i.time);
             // Not in a frame the hand is moving in: the copy of the
             // drawing made below may take that frame's time. (The
@@ -1665,6 +2041,7 @@ impl Raster {
                         draft: true,
                         focus: None,
                         paper: true,
+                        smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
                     };
                     let page_rect = tracedraw_core::geometry::Rect::new(
                         area.x0,
@@ -1688,14 +2065,18 @@ impl Raster {
                     let wake = ctx.clone();
                     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let gives_up = cancel.clone();
-                    std::thread::spawn(move || {
+                    if let Err(error) = start_worker("tracedraw-backdrop", move || {
                         let image = render_page_on_one_thread_cancellable(&doc, page, &opts, &gives_up)
-                            .map(|pm| to_image(&pm, lut.as_deref()));
+                            .and_then(|pm| try_to_image(&pm, lut.as_deref()));
                         let _ = tx.send(image);
                         drop(doc);
                         drop(stale);
                         wake.request_repaint();
-                    });
+                    }) {
+                        self.worker_failed(ctx, error);
+                        return None;
+                    }
+                    self.worker_retry_until = None;
                     self.backdrops += 1;
                     self.backdrop_job = Some(BackJob {
                         key,
@@ -1846,9 +2227,60 @@ impl Raster {
         ))
     }
 
+    /// Check at cache changes or before a new render, never on an
+    /// unchanged frame. The render crate also shares its short-lived
+    /// system memory sample with the decoded picture cache.
+    fn refresh_level_budget(&mut self) {
+        if cfg!(any(test, target_arch = "wasm32")) {
+            return;
+        }
+        let now = web_time::Instant::now();
+        if self
+            .level_budget
+            .last_sample
+            .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.level_budget.last_sample = Some(now);
+        #[cfg(not(target_arch = "wasm32"))]
+        let expand = cfg!(target_pointer_width = "64")
+            && matches!(
+                crate::gpu::mode_in_use(),
+                Some(crate::gpu::Mode::Hardware | crate::gpu::Mode::Gl)
+            )
+            && !crate::gpu::software();
+        #[cfg(target_arch = "wasm32")]
+        let expand = false;
+        if self.level_budget.sample(tracedraw_render::render_memory_headroom(), expand) {
+            self.trim_levels();
+        }
+    }
+
+    /// Delete only old, retained pictures. Keep the displayed texture
+    /// and the next frame's render separate from this cache.
+    fn trim_levels(&mut self) {
+        let (count, budget) = self.level_budget.capacity.limits();
+        let mut bytes = 0_usize;
+        let retain = self
+            .levels
+            .iter()
+            .rev()
+            .take(count)
+            .take_while(|level| {
+                bytes = bytes.saturating_add(level.bytes);
+                bytes <= budget
+            })
+            .count();
+        if retain < self.levels.len() {
+            drop(self.levels.drain(..self.levels.len() - retain));
+        }
+    }
+
     /// Take `image`, the picture of `key`: the picture it replaces is
     /// kept as a level when it is of another zoom of the drawing as it
-    /// stands, and levels of anything else go (#3894).
+    /// stands. Its backing size can differ, but a return still needs an
+    /// exact match in `back_to_level` (#3894).
     fn take_picture(
         &mut self,
         ctx: &Context,
@@ -1857,6 +2289,10 @@ impl Raster {
         key: Key,
         page_rect: Option<tracedraw_core::geometry::Rect>,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.awaiting_page = false;
+        }
         self.shown_fine = false;
         let keep = cfg!(not(target_arch = "wasm32"))
             && !self.follows_zoom
@@ -1864,15 +2300,24 @@ impl Raster {
             && self
                 .key
                 .as_ref()
-                .is_some_and(|old| old.zoom != key.zoom && old.same_but_view(&key, false));
-        if keep && self.texture.is_some() {
-            let old = self.texture.take().expect("texture");
-            if let (Some(k), Some(r)) = (self.key.take(), self.page_rect) {
-                self.levels.push(Level {
-                    key: k,
-                    texture: old,
-                    page_rect: r,
-                });
+                .is_some_and(|old| old.zoom != key.zoom && old.same_but_view(&key, true));
+        if keep || !self.levels.is_empty() {
+            self.refresh_level_budget();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pan_pixels = (self.pan_reuse && page_rect.is_some() && !self.follows_zoom)
+                .then(|| (key.clone(), std::sync::Arc::new(image.clone())));
+        }
+        let (_, budget) = self.level_budget.capacity.limits();
+        if keep
+            && budget != 0
+            && self.texture.as_ref().is_some_and(|t| Level::texture_bytes(t) <= budget)
+        {
+            if let (Some(k), Some(old), Some(r)) =
+                (self.key.take(), self.texture.take(), self.page_rect)
+            {
+                self.levels.push(Level::new(k, old, r));
             }
             self.texture = Some(ctx.load_texture("page", image, filter));
         } else if let Some(t) = &mut self.texture {
@@ -1881,17 +2326,8 @@ impl Raster {
             self.texture = Some(ctx.load_texture("page", image, filter));
         }
         self.levels
-            .retain(|l| l.key.zoom != key.zoom && l.key.same_but_view(&key, false));
-        // The oldest go first, past the count or the bytes.
-        let bytes = |l: &Level| {
-            let [w, h] = l.texture.size();
-            w * h * 4
-        };
-        while self.levels.len() > MAX_LEVELS
-            || self.levels.iter().map(bytes).sum::<usize>() > MAX_LEVEL_BYTES
-        {
-            self.levels.remove(0);
-        }
+            .retain(|l| l.key.zoom != key.zoom && l.key.same_but_view(&key, true));
+        self.trim_levels();
         self.key = Some(key);
         self.page_rect = page_rect;
     }
@@ -1933,18 +2369,18 @@ impl Raster {
         let level = self.levels.remove(i);
         if let (Some(t), Some(k), Some(r)) = (self.texture.take(), self.key.take(), self.page_rect)
         {
-            if k.same_but_view(key, false) {
-                self.levels.push(Level {
-                    key: k,
-                    texture: t,
-                    page_rect: r,
-                });
+            if k.same_but_view(key, true) {
+                let (_, budget) = self.level_budget.capacity.limits();
+                if budget != 0 && Level::texture_bytes(&t) <= budget {
+                    self.levels.push(Level::new(k, t, r));
+                }
             }
         }
         self.texture = Some(level.texture);
         self.page_rect = Some(level.page_rect);
         self.key = Some(key.clone());
         self.shown_fine = false;
+        self.trim_levels();
         true
     }
 
@@ -1969,7 +2405,6 @@ impl Raster {
         let Some(job) = &mut self.job else {
             return false;
         };
-        job.take_bands(ctx);
         match job.rx.try_recv() {
             Ok(result) => {
                 let job = self.job.take().expect("job");
@@ -1987,7 +2422,12 @@ impl Raster {
                 }
                 false
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if !job.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    job.take_bands(ctx);
+                }
+                true
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.job = None;
                 false
@@ -2018,13 +2458,18 @@ impl Job {
                 continue;
             }
             let filter = self.filter;
-            let t = self.incoming.get_or_insert_with(|| {
-                ctx.load_texture(
-                    "page-bands",
-                    ColorImage::filled([w, h], egui::Color32::TRANSPARENT),
-                    filter,
-                )
-            });
+            if self.incoming.is_none() {
+                let Some(pixels) = transparent_picture([w, h]) else {
+                    // Only the preview failed. The final picture still
+                    // goes through its own channel.
+                    self.bands = None;
+                    return;
+                };
+                self.incoming = Some(ctx.load_texture("page-bands", pixels, filter));
+            }
+            let Some(t) = self.incoming.as_mut() else {
+                return;
+            };
             let y1 = y0 + rows.size[1];
             t.set_partial([0, y0], rows, filter);
             self.arrived.push((y0 as u32, y1 as u32));
@@ -2073,6 +2518,53 @@ fn whole_device_pixels(rect: Rect, ppp: f32) -> Rect {
         egui::pos2(snap(rect.min.x, false), snap(rect.min.y, false)),
         egui::pos2(snap(rect.max.x, true), snap(rect.max.y, true)),
     )
+}
+
+/// An edge a pan uncovered this large (device pixels) is drawn as a
+/// picture is, in bands on all the cores; a smaller one on the window's
+/// thread with the other parts of the edge (#5460).
+#[cfg(not(target_arch = "wasm32"))]
+const PAN_EDGE_IN_BANDS: u64 = 250_000;
+
+/// The parts of a `w` x `h` picture a pan by `dx`, `dy` device pixels
+/// (the drawing moving right and down) uncovers, as `(x, y, width,
+/// height)`: the rows above or below the pixels kept, the whole width,
+/// then the columns beside them in the rows between (#5458).
+#[cfg(not(target_arch = "wasm32"))]
+fn pan_edges(w: u32, h: u32, dx: i64, dy: i64) -> Vec<(u32, u32, u32, u32)> {
+    let (ax, ay) = (dx.unsigned_abs() as u32, dy.unsigned_abs() as u32);
+    let mut out = Vec::new();
+    if ay > 0 {
+        let y = if dy > 0 { 0 } else { h - ay };
+        out.push((0, y, w, ay));
+    }
+    if ax > 0 && ay < h {
+        let (y, rows) = (if dy > 0 { ay } else { 0 }, h - ay);
+        let x = if dx > 0 { 0 } else { w - ax };
+        out.push((x, y, ax, rows));
+    }
+    out
+}
+
+/// `image` moved by `dx`, `dy` pixels (right and down), the parts it
+/// leaves transparent (#5458).
+#[cfg(not(target_arch = "wasm32"))]
+fn shifted_image(image: &ColorImage, dx: i64, dy: i64) -> ColorImage {
+    let [w, h] = image.size;
+    let mut out = ColorImage::new([w, h], vec![egui::Color32::TRANSPARENT; w * h]);
+    let (w, h) = (w as i64, h as i64);
+    let (x0, x1) = (dx.max(0), (w + dx).min(w));
+    if x1 <= x0 {
+        return out;
+    }
+    for y in dy.max(0)..(h + dy).min(h) {
+        let sy = y - dy;
+        let to = (y * w + x0) as usize;
+        let from = (sy * w + x0 - dx) as usize;
+        let n = (x1 - x0) as usize;
+        out.pixels[to..to + n].copy_from_slice(&image.pixels[from..from + n]);
+    }
+    out
 }
 
 /// The pixels of a `w` by `h` picture rendered with `vt` that the page
@@ -2158,6 +2650,139 @@ impl Key {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn the_zoom_budget_waits_to_expand_and_gives_space_back_at_once() {
+        let mut budget = LevelBudget::default();
+        let plenty = Some(3 << 30);
+        assert_eq!(budget.capacity.limits(), (6, 96 << 20));
+        assert!(!budget.sample(plenty, true));
+        assert!(!budget.sample(plenty, true));
+        assert!(budget.sample(plenty, true));
+        assert_eq!(budget.capacity.limits(), (12, 192 << 20));
+        assert!(!budget.sample(Some(1536 << 20), true));
+
+        assert!(budget.sample(Some(400 << 20), true));
+        assert_eq!(budget.capacity.limits(), (3, 48 << 20));
+        assert!(budget.sample(Some(100 << 20), true));
+        assert_eq!(budget.capacity.limits(), (0, 0));
+        assert!(!budget.sample(plenty, true));
+        assert!(!budget.sample(None, true));
+        assert!(!budget.sample(plenty, true));
+        assert!(!budget.sample(plenty, true));
+        assert!(budget.sample(plenty, true));
+    }
+
+    #[test]
+    fn an_unknown_or_software_renderer_never_expands_the_zoom_budget() {
+        let mut budget = LevelBudget::default();
+        for _ in 0..4 {
+            assert!(!budget.sample(None, true));
+            assert!(!budget.sample(Some(3 << 30), false));
+        }
+        assert_eq!(budget.capacity, LevelCapacity::Standard);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shrinking_the_zoom_cache_keeps_the_newest_levels_and_the_active_picture() {
+        let ctx = Context::default();
+        let doc = Document::new("zoom", tracedraw_core::geometry::Size::new(10.0, 10.0));
+        let key = Key {
+            page: doc.pages[0].id,
+            revision: 1,
+            zoom: 1.0,
+            offset: egui::Vec2::ZERO,
+            size: (16, 16),
+            preview: None,
+            wireframe: false,
+            simulate_overprints: false,
+            complex_effects: false,
+            proof: false,
+            focus: None,
+            pixels: None,
+        };
+        let area = tracedraw_core::geometry::Rect::new(0.0, 0.0, 16.0, 16.0);
+        let mut raster = Raster::default();
+        for zoom in 1..=7 {
+            raster.take_picture(
+                &ctx,
+                ColorImage::filled([16, 16], egui::Color32::WHITE),
+                TextureOptions::LINEAR,
+                Key { zoom: zoom as f32, ..key.clone() },
+                Some(area),
+            );
+        }
+        assert_eq!(raster.levels.len(), 6);
+        let current = raster.texture.as_ref().map(TextureHandle::id);
+        assert!(current.is_some());
+
+        assert!(raster.level_budget.sample(Some(400 << 20), true));
+        raster.trim_levels();
+        let zooms: Vec<_> = raster.levels.iter().map(|level| level.key.zoom).collect();
+        assert_eq!(zooms, [4.0, 5.0, 6.0]);
+
+        assert!(raster.level_budget.sample(Some(100 << 20), true));
+        raster.trim_levels();
+        assert!(raster.levels.is_empty());
+        assert_eq!(raster.texture.as_ref().map(TextureHandle::id), current);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_zoom_level_survives_a_different_backing_size() {
+        let ctx = Context::default();
+        let doc = Document::new("zoom", tracedraw_core::geometry::Size::new(32.0, 24.0));
+        let wide = Key {
+            page: doc.pages[0].id,
+            revision: 1,
+            zoom: 2.0,
+            offset: egui::Vec2::ZERO,
+            size: (32, 24),
+            preview: None,
+            wireframe: false,
+            simulate_overprints: false,
+            complex_effects: false,
+            proof: false,
+            focus: None,
+            pixels: None,
+        };
+        let compact = Key {
+            zoom: 1.0,
+            offset: egui::vec2(4.0, 0.0),
+            size: (16, 12),
+            ..wide.clone()
+        };
+        let resized = Key { size: (24, 16), ..compact.clone() };
+        let wide_area = tracedraw_core::geometry::Rect::new(0.0, 0.0, 16.0, 12.0);
+        let compact_area = tracedraw_core::geometry::Rect::new(-4.0, 0.0, 12.0, 12.0);
+        let resized_area = tracedraw_core::geometry::Rect::new(-4.0, 0.0, 20.0, 16.0);
+        let draw = |raster: &mut Raster, key: &Key, area| {
+            raster.take_picture(
+                &ctx,
+                ColorImage::filled([key.size.0 as usize, key.size.1 as usize], egui::Color32::WHITE),
+                TextureOptions::LINEAR,
+                key.clone(),
+                Some(area),
+            );
+            raster.texture.as_ref().map(TextureHandle::id)
+        };
+        let mut raster = Raster::default();
+        let wide_texture = draw(&mut raster, &wide, wide_area);
+        assert!(wide_texture.is_some());
+        let _ = draw(&mut raster, &compact, compact_area);
+        let resized_texture = draw(&mut raster, &resized, resized_area);
+        assert_ne!(wide_texture, resized_texture);
+
+        assert!(!raster.back_to_level(&Key { size: resized.size, ..wide.clone() }));
+        assert!(!raster.back_to_level(&Key { revision: 2, ..wide.clone() }));
+        assert!(raster.back_to_level(&wide));
+        assert_eq!(raster.texture.as_ref().map(TextureHandle::id), wide_texture);
+        assert_eq!(raster.page_rect, Some(wide_area));
+        assert!(raster.back_to_level(&resized));
+        assert_eq!(raster.texture.as_ref().map(TextureHandle::id), resized_texture);
+        assert_eq!(raster.page_rect, Some(resized_area));
+    }
 
     /// The bands so far cover the rows they hold on screen, runs that
     /// touch as one, so the last picture is left out just there (#3639).
@@ -2287,6 +2912,48 @@ mod tests {
     /// a job of another test holding its turn leaves this test's pages
     /// free to start theirs, while the pages of one test (one window)
     /// still take turns.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn failed_worker_start_keeps_the_picture_and_gives_the_turn_back() {
+        static TURNS: Turns = Turns::new();
+        let ctx = Context::default();
+        let doc = Document::new("t", Size::new(100.0, 50.0));
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0));
+        let mut view = View::default();
+        let mut raster = Raster {
+            turns: Some(&TURNS),
+            threaded: true,
+            ..Raster::default()
+        };
+        let (first, _) = pass(&ctx, &mut raster, &doc, &view, rect, 0.0);
+        let renders = raster.render_count();
+        view.zoom_at(rect.center(), 1.15);
+        FAIL_NEXT_WORKER.with(|fail| fail.set(true));
+        let (shown, _) = pass(&ctx, &mut raster, &doc, &view, rect, 0.5);
+        assert!(!FAIL_NEXT_WORKER.with(std::cell::Cell::get));
+        assert_eq!(shown, first);
+        assert_eq!(raster.render_count(), renders);
+        assert!(raster.job.is_none());
+        assert!(TURNS.take(true).is_some(), "failed worker kept the render turn");
+
+        pass(&ctx, &mut raster, &doc, &view, rect, 0.6);
+        assert_eq!(raster.render_count(), renders, "retry is delayed");
+        pass(&ctx, &mut raster, &doc, &view, rect, 0.8);
+        assert!(raster.job.is_some(), "the next request can start after backoff");
+    }
+
+    #[test]
+    fn display_buffers_refuse_unrepresentable_sizes_and_incomplete_data() {
+        assert!(display_pixels([usize::MAX, 2]).is_none());
+        assert!(display_pixels([usize::MAX, 1]).is_none());
+        let mut assembled = Converted::new(4, 4);
+        let mut incomplete = ColorImage::filled([4, 4], egui::Color32::WHITE);
+        assert!(incomplete.pixels.pop().is_some());
+        assembled.put(0, &incomplete);
+        assembled.put(0, &ColorImage::filled([4, 4], egui::Color32::BLACK));
+        assert!(assembled.finished().is_none());
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_test_has_render_turns_of_its_own() {
@@ -2508,6 +3175,7 @@ mod tests {
             draft: true,
             focus: None,
             paper: false,
+            smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
         };
         let full = render_page(&doc, page, &opts(320, 200, vt)).expect("rendered");
         // A region part of it covered by a shape, part of it bare page.
@@ -2526,6 +3194,113 @@ mod tests {
         // Off the picture: nothing to render.
         let off = tracedraw_core::geometry::Rect::new(1000.0, 1000.0, 1010.0, 1010.0);
         assert!(sub_view(vt, 320, 200, off).is_none());
+    }
+
+    /// #5458: with Reuse pixels when panning on, a pan that rests at the
+    /// same zoom keeps the pixels still in view and draws only the edge
+    /// it uncovered, in one render on the window's thread; the picture
+    /// is the one a whole render of the new view gives, pixel for pixel.
+    /// Off, no pixels are kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pan_at_one_zoom_draws_only_the_uncovered_edge() {
+        use tracedraw_core::document::ShapeKind;
+        use tracedraw_core::{Color, Fill, Shape};
+        static TURNS: Turns = Turns::new();
+        let mut doc = Document::new("t", Size::new(100.0, 50.0));
+        let page = doc.pages[0].id;
+        let layer = doc.pages[0].layers[0].id;
+        for (i, (r, c)) in [
+            (tracedraw_core::geometry::Rect::new(5.0, 3.0, 40.0, 30.0), Color::rgb8(200, 30, 30)),
+            (tracedraw_core::geometry::Rect::new(30.0, 20.0, 60.0, 45.0), Color::rgb8(30, 30, 200)),
+            (tracedraw_core::geometry::Rect::new(62.0, 4.0, 95.0, 41.0), Color::rgb8(30, 160, 60)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut sh = Shape::new(
+                ShapeId(i as u64 + 1),
+                ShapeKind::Path {
+                    path: tracedraw_core::geometry::rect_path(r, 0.0),
+                    closed: true,
+                },
+            );
+            sh.fill = Fill::Solid(c);
+            sh.stroke = None;
+            doc.layer_mut(layer).unwrap().shapes.push(sh);
+        }
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 200.0));
+        let mut raster = Raster {
+            turns: Some(&TURNS),
+            pan_reuse: true,
+            ..Default::default()
+        };
+        let mut view = View::default();
+        view.zoom = 3.0;
+        pass(&ctx, &mut raster, &doc, &view, rect, 0.0);
+        assert!(raster.pan_pixels.is_some(), "the whole picture kept");
+        let renders = raster.render_count();
+        // A pan of whole pixels, left and down, then rested.
+        view.origin += egui::vec2(-23.0, 9.0);
+        pass(&ctx, &mut raster, &doc, &view, rect, 1.0);
+        assert_eq!(raster.render_count(), renders, "moved meanwhile");
+        let (_, screen) = pass(&ctx, &mut raster, &doc, &view, rect, 1.0 + SETTLE_SECONDS + 0.01);
+        assert_eq!(screen, rect);
+        assert_eq!(raster.render_count(), renders + 1, "one render, of the edge");
+        assert_eq!(raster.pan_reused, 1, "made from the kept pixels");
+        assert!(raster.job.is_none(), "on the window's thread");
+        let (key, kept) = raster.pan_pixels.clone().expect("kept");
+        assert_eq!(raster.key.as_ref(), Some(&key));
+        // The same as a whole render of the new view.
+        let vt = ViewTransform {
+            zoom: view.zoom as f64,
+            origin_x: (view.origin.x - rect.min.x) as f64,
+            origin_y: (view.origin.y - rect.min.y) as f64,
+            stretch_y: 1.0,
+        };
+        let opts = RenderOptions {
+            width: 320,
+            height: 200,
+            view: vt,
+            preview: None,
+            wireframe: false,
+            simulate_overprints: false,
+            complex_effects: false,
+            anti_alias: true,
+            draft: true,
+            focus: None,
+            paper: true,
+            smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
+        };
+        let whole = to_image(&render_page(&doc, page, &opts).expect("rendered"), None);
+        assert_eq!(kept.size, whole.size);
+        let differ = kept.pixels.iter().zip(&whole.pixels).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "pixels that differ from a whole render");
+        // Off: nothing kept, the usual render.
+        raster.pan_reuse = false;
+        view.origin += egui::vec2(5.0, 0.0);
+        pass(&ctx, &mut raster, &doc, &view, rect, 3.0);
+        pass(&ctx, &mut raster, &doc, &view, rect, 3.0 + SETTLE_SECONDS + 0.01);
+        assert!(raster.pan_pixels.is_none());
+        assert_eq!(raster.pan_reused, 1);
+    }
+
+    /// The parts a pan uncovers, and the picture moved (#5458).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pan_uncovers_rows_then_columns() {
+        assert_eq!(pan_edges(10, 8, 3, 2), vec![(0, 0, 10, 2), (0, 2, 3, 6)]);
+        assert_eq!(pan_edges(10, 8, -3, -2), vec![(0, 6, 10, 2), (7, 0, 3, 6)]);
+        assert_eq!(pan_edges(10, 8, 0, -2), vec![(0, 6, 10, 2)]);
+        assert_eq!(pan_edges(10, 8, 4, 0), vec![(0, 0, 4, 8)]);
+        let px = |i: usize| egui::Color32::from_gray(i as u8);
+        let img = ColorImage::new([3, 2], (0..6).map(px).collect());
+        let moved = shifted_image(&img, 1, 1);
+        let t = egui::Color32::TRANSPARENT;
+        assert_eq!(moved.pixels, vec![t, t, t, t, px(0), px(1)]);
+        let moved = shifted_image(&img, -2, 0);
+        assert_eq!(moved.pixels, vec![px(2), t, t, px(5), t, t]);
     }
 
     /// A colour dragged in a picker: every move renders only the
@@ -2850,6 +3625,127 @@ mod tests {
         assert_eq!(raster.render_count(), renders + 1);
         assert_eq!(raster.picture_zoom(), Some(view.zoom));
         assert_eq!(screen, rect);
+    }
+
+    /// PgUp/PgDn between quick pages of different sizes: the new page's
+    /// picture comes in the same frame, with no frame of the last page
+    /// moved into place nor of bare paper (#5113).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_quick_page_turned_to_is_drawn_in_the_same_frame() {
+        let ctx = Context::default();
+        let mut app = crate::app::App::headless();
+        app.add_page();
+        app.settings.page_size_all = false;
+        let size = app.page_size();
+        crate::ui::propbar::turn_pages(&mut app, size);
+        app.canvas_rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0));
+        static TURNS: Turns = Turns::new();
+        let mut raster = Raster {
+            turns: Some(&TURNS),
+            ..Default::default()
+        };
+        let draw = |app: &crate::app::App, raster: &mut Raster| {
+            let mut picture = None;
+            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+                picture = raster.texture(
+                    ui.ctx(),
+                    app.doc(),
+                    app.page,
+                    &app.view,
+                    app.canvas_rect,
+                    None,
+                    app.engine.revision(),
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+            });
+            full.textures_delta.clear();
+            picture.map(|(texture, _)| texture)
+        };
+        app.goto_page(0);
+        assert!(draw(&app, &mut raster).is_some());
+        for page_index in [1, 0, 1] {
+            raster.last_seconds = 0.0;
+            app.goto_page(page_index);
+            assert!(draw(&app, &mut raster).is_some(), "page {page_index} at once");
+            assert_eq!(raster.key.as_ref().map(|key| key.page), Some(app.page));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_page_switch_leaves_the_canvas_free_while_the_new_page_renders() {
+        let ctx = Context::default();
+        let mut app = crate::app::App::headless();
+        app.add_page();
+        app.settings.page_size_all = false;
+        let size = app.page_size();
+        crate::ui::propbar::turn_pages(&mut app, size);
+        assert_ne!(app.doc().pages[0].size, app.doc().pages[1].size);
+        app.canvas_rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0));
+
+        static TURNS: Turns = Turns::new();
+        let mut raster = Raster {
+            turns: Some(&TURNS),
+            always_slow: true,
+            ..Default::default()
+        };
+        let draw = |app: &crate::app::App, raster: &mut Raster| {
+            let mut picture = None;
+            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+                picture = raster.texture(
+                    ui.ctx(),
+                    app.doc(),
+                    app.page,
+                    &app.view,
+                    app.canvas_rect,
+                    None,
+                    app.engine.revision(),
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+            });
+            full.textures_delta.clear();
+            picture.map(|(texture, _)| texture)
+        };
+        app.goto_page(0);
+        let mut previous = draw(&app, &mut raster).expect("initial page picture");
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(()));
+        raster.hold_renders(hold.clone());
+
+        for page_index in [1, 0] {
+            let held = hold.lock().expect("render lock");
+            app.goto_page(page_index);
+            for _ in 0..2 {
+                assert_eq!(draw(&app, &mut raster), None, "paper only while waiting");
+            }
+            let job = raster.job.as_ref().expect("background render");
+            assert_eq!(job.key.page, app.page);
+            assert!(job.fine);
+            assert!(job.bands.is_none());
+            drop(held);
+
+            let deadline = web_time::Instant::now() + std::time::Duration::from_secs(5);
+            let current = loop {
+                if let Some(texture) = draw(&app, &mut raster) {
+                    break texture;
+                }
+                assert!(web_time::Instant::now() < deadline, "render did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            assert_ne!(previous, current);
+            assert_eq!(raster.key.as_ref().map(|key| key.page), Some(app.page));
+            previous = current;
+        }
     }
 
     /// A slow page is drawn on a thread of its own: the frame that asks
@@ -3270,6 +4166,50 @@ mod tests {
         assert_eq!(raster.levels.len(), 1, "the zoomed-out picture kept in turn");
         raster.invalidate();
         assert!(raster.levels.is_empty());
+    }
+
+    /// #5467: a zoom step while a render runs, and the canvas resized
+    /// before the wheel settles: the render, for a zoom the view has
+    /// left, still gives up once the view has settled; the size it was
+    /// started for does not keep it alive.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_left_zoom_gives_up_also_when_the_canvas_was_resized() {
+        static TURNS: Turns = Turns::new();
+        let ctx = Context::default();
+        let doc = Document::new("t", Size::new(100.0, 50.0));
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 200.0));
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let mut raster = Raster {
+            turns: Some(&TURNS),
+            hold: Some(hold.clone()),
+            ..Default::default()
+        };
+        let mut view = View::default();
+        pass(&ctx, &mut raster, &doc, &view, rect, 0.0);
+        let renders = raster.render_count();
+        let held = hold.lock().expect("lock");
+        let at = egui::pos2(160.0, 100.0);
+        view.zoom_at(at, 1.15);
+        let first_step = view.zoom;
+        pass(&ctx, &mut raster, &doc, &view, rect, 0.01);
+        assert_eq!(raster.render_count(), renders + 1);
+        // Another step, and the canvas grows (a panel closed).
+        view.zoom_at(at, 1.15);
+        let wider = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 200.0));
+        pass(&ctx, &mut raster, &doc, &view, wider, 0.03);
+        let mut told = false;
+        for i in 0..400 {
+            pass(&ctx, &mut raster, &doc, &view, wider, 0.4 + 0.001 * i as f64);
+            told = raster.job.as_ref().is_some_and(|j| {
+                j.key.zoom == first_step && j.cancel.load(std::sync::atomic::Ordering::Relaxed)
+            });
+            if told {
+                break;
+            }
+        }
+        drop(held);
+        assert!(told, "the render for the left zoom was never told to give up");
     }
 
     /// A burst of zoom steps while a render runs: no render is started

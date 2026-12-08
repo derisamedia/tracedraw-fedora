@@ -431,6 +431,11 @@ pub enum Drag {
         /// handle then snaps to the selection's own nodes and edges as
         /// they were, as a move does (#3074, #1765).
         start_geometry: Option<std::rc::Rc<crate::snap::StillGeometry>>,
+        /// One turned object scaled on its own turned box (#4535): the
+        /// map from that box's space to the page. `anchor`,
+        /// `start_bounds`, `current` and `grab` are then in the box's
+        /// space, and the scale is carried back onto the page by it.
+        frame: Option<Affine>,
     },
     /// Skewing the selection with a side handle in rotate mode: the
     /// opposite side stays (the centre line with Shift).
@@ -808,6 +813,11 @@ pub struct CurveInProgress {
     /// Alt held while a handle is pulled moves the node instead: the last
     /// pointer position of that move.
     pub alt_from: Option<Point>,
+    /// B-Spline tool: the open B-spline taken up again from one of its
+    /// ends (#5332). The nodes are its control points (page space), the
+    /// end clicked last; finished or closed, they become that curve's
+    /// control points instead of a curve of their own.
+    pub continues: Option<ShapeId>,
 }
 
 impl CurveInProgress {
@@ -1233,6 +1243,8 @@ pub struct App {
     /// The trace of the selected bitmaps running off the interface
     /// thread, shown in its progress window (`trace_job.rs`).
     pub trace_job: Option<crate::trace_job::TraceJob>,
+    /// Text > Curves to Text reading off the interface thread.
+    pub(crate) curves_job: Option<crate::curves_to_text::CurvesJob>,
     /// The Workflow window's steps, wires and results, kept while it is
     /// closed (`ui/workflow.rs`).
     pub workflow: Box<crate::ui::workflow::WorkflowState>,
@@ -1364,6 +1376,9 @@ pub struct App {
     /// they go into the drawing or open in tabs of their own is asked
     /// (#1142).
     pub drop_question: Vec<PathBuf>,
+    /// The point the last files were dropped at and where the next file
+    /// of that drop starts, when Options lines dropped files up (#5261).
+    pub drop_row: Option<(Point, f64)>,
     /// A file drag over the window, to tell a drop or a leave that never
     /// reached the program on Windows (#2686).
     pub file_drag: crate::drop_files::FileDrag,
@@ -1482,6 +1497,10 @@ pub struct App {
     /// The Shape Generator tool's preview, kept between the frames of a
     /// drag.
     pub shape_gen_tool_cache: std::cell::RefCell<Option<crate::shape_gen_tool::ToolPreview>>,
+    /// Pattern fills made in this session without becoming the default
+    /// fill (the Shape Generator's Make Pattern Fill, #4901), newest
+    /// last: the pattern lists offer them after the default fill.
+    pub made_patterns: Vec<tracedraw_core::Fill>,
     /// Speech Balloon tool (#2179): the style, the tail's width (percent
     /// of the body's smaller side) and bend for new balloons, and the
     /// balloon whose tail tip is being dragged.
@@ -1516,6 +1535,8 @@ pub struct App {
     pub last_collage: crate::ui::collage::Collage,
     /// The Serial Numbers settings used last.
     pub last_serials: crate::ui::serials::Serials,
+    /// Text > Number in Sequence's last settings (D#4344).
+    pub last_number_texts: crate::number_texts::NumberTexts,
     /// The settings of the chart inserted last.
     pub last_chart: Option<crate::chart::ChartSpec>,
     pub blend_steps: u32,
@@ -1658,6 +1679,8 @@ pub struct App {
     pub outline_preview: bool,
     /// The Recolor dialog shows its change on the drawing.
     pub recolor_preview: bool,
+    /// Bend with Pins shows its bend on the drawing (#5184).
+    pub pins_preview: bool,
     /// A bitmap effect dialog's effect shown on the selection while it is
     /// open, made off the interface thread (see `fx::preview`).
     pub fx_preview: crate::fx::preview::FxPreview,
@@ -1720,6 +1743,8 @@ pub struct App {
     /// The carried CMYK profile the colour engine was installed with
     /// (its data's address), see `App::sync_document_colors`.
     pub color_profile_key: Option<usize>,
+    /// The grey dot gain installed with the colour settings (#4561).
+    pub gray_gain_key: f32,
     /// The Transformations docker's page and fields.
     pub transform: crate::ui::transform_docker::TransformForm,
     /// Selected nodes: (shape, element index).
@@ -1876,6 +1901,9 @@ pub struct App {
     /// preview off), kept for the revision it was made at.
     pub symmetry_doc:
         std::cell::RefCell<Option<(u64, ShapeId, std::rc::Rc<tracedraw_core::Document>)>>,
+    /// The drawing with the symbol edited in place as its objects stand,
+    /// kept for the revision it was made at (#5088).
+    pub symbol_live_doc: std::cell::RefCell<Option<(u64, std::rc::Rc<tracedraw_core::Document>)>>,
     /// Bitmaps > Edit Inside: the picture whose pixels are being edited
     /// in place (see pixel_edit_app.rs).
     pub pixel_edit: Option<Box<crate::pixel_edit_app::PixelEdit>>,
@@ -2147,6 +2175,13 @@ pub struct App {
     pub import_grid: (u32, u32),
     /// The grid cells the files still to come in go to, in order.
     pub import_cells: std::collections::VecDeque<tracedraw_core::geometry::Rect>,
+    /// Beside each of `import_cells`: its page and Rasterize (#5063).
+    pub import_cell_jobs: std::collections::VecDeque<crate::import_place::CellJob>,
+    /// The Rasterize of the cell being placed (#5063).
+    pub import_rasterize: Option<crate::bitmap_modes::ConvertOptions>,
+    /// The page of a PDF the contact sheet read that the next placed
+    /// import brings, instead of reading the file (#5511).
+    pub import_pdf_page: Option<(std::sync::Arc<tracedraw_io::pdf_import::ImportedPdf>, usize)>,
     /// Weld, Trim or Intersect waiting for a click on the target, with
     /// what it leaves of the source and the target (#562).
     pub pending_shaping: Option<(crate::ops::Shaping, bool, bool)>,
@@ -2274,6 +2309,14 @@ pub struct App {
     /// of the drawing (Zoom To Fit #4020, a dimension style #4026), each
     /// after the number of commands recorded before it.
     pub recorded_lines: Vec<(usize, String)>,
+    /// The characters of a linked text's frames before the frame being
+    /// edited, as they were before the edit's flow: the caret set next
+    /// counts from the chain's start, so it follows its characters into
+    /// the frame they flowed to (#5139).
+    pub(crate) text_flow_prefix: Option<usize>,
+    /// The pages of a PDF opened as pictures still being made pictures,
+    /// a few each frame, with a window saying how far it got (#5126).
+    pub(crate) page_pictures: Option<crate::ui::pdf_import_dialog::PagePictures>,
     pub workspace: Workspace,
     /// Window > Workspace > Custom: the layout kept and whether it is the
     /// one in use (kept here as well as in the settings, which Options
@@ -2339,6 +2382,13 @@ pub struct App {
     pub distribute_to: crate::ops::DistributeTo,
     /// Distribute with a set spacing: the distance, mm (#2005).
     pub distribute_gap: f64,
+    /// The key object of the selection (Alt+click on a selected object
+    /// with several selected, #5033): it stays put when the selection is
+    /// aligned to the active object or distributed a set distance apart.
+    pub key_object: Option<ShapeId>,
+    /// Space by rows and columns: the gap between columns and between
+    /// rows, mm, edge to edge (#5180).
+    pub rows_columns_gap: [f64; 2],
     /// The last Distribute button used with a set spacing and the
     /// selection it spread: changing the spacing then spreads it again,
     /// live (`align_docker::GapLive`).
@@ -2355,6 +2405,8 @@ pub struct App {
     pub envelope_mesh: (u8, u8),
     /// Cut into Grid's window and settings.
     pub grid_cut: crate::cut_tools::GridCut,
+    /// Divide into Sectors' window and settings (#4674).
+    pub sector_cut: crate::cut_tools::SectorCut,
     /// An envelope node or handle being dragged.
     pub envelope_drag: Option<crate::envelope_edit::EnvelopeDrag>,
     /// The boxes of selected objects with no envelope yet, for the frame
@@ -2374,6 +2426,8 @@ pub struct App {
     /// Where the Crop and Clear buttons were drawn on the canvas this
     /// frame (screen space), for the tests (#1202).
     pub crop_button_rects: Option<(egui::Rect, egui::Rect)>,
+    /// Where the OpenType button beside a text selection was drawn (#5127).
+    pub opentype_button_rect: Option<egui::Rect>,
     pub transparency_default: crate::effects_ui::TransparencySettings,
     /// The Transparency tool's way of working, picked on its bar: a click
     /// makes the whole object evenly transparent (Uniform), or a drag
@@ -2445,6 +2499,21 @@ pub struct App {
     /// is still shown). Kept from frame to frame, since a drop is handled
     /// while the rows are drawn, before later bars say where they are.
     pub palette_drop_rects: Vec<(usize, egui::Rect)>,
+    /// TraceCut > Cut Queue: the jobs lined up for the plotter (#5236),
+    /// kept while the program runs.
+    pub cut_queue: Vec<crate::tracecut_queue::QueueJob>,
+    /// Where the default palette's swatches were drawn last, for a colour
+    /// dropped among them (discussion #5217).
+    pub main_palette_strip: Option<crate::ui::palette::StripGeom>,
+    /// The drawings shown in windows other than the active one's, where
+    /// they are on the desktop this frame and the frame before, for
+    /// objects dragged there (discussion #5215).
+    pub parked_spots: Vec<crate::window_drop::ParkedSpot>,
+    pub parked_spots_prev: Vec<crate::window_drop::ParkedSpot>,
+    /// The pointer on the desktop, and the active drawing's canvas there,
+    /// as the active window saw them this frame.
+    pub pointer_desktop: Option<egui::Pos2>,
+    pub canvas_desktop: Option<egui::Rect>,
     /// Where each palette strip was drawn this frame, the one drawn last
     /// (over the others) last: a picture from the drawing let go there
     /// gives that palette its colours (#2137).
@@ -2635,6 +2704,13 @@ pub struct App {
     /// A transparency merge mode shown on the selection while the list
     /// points at it, and the one in use before (#4469).
     pub live_merge: Option<(tracedraw_core::live::MergeMode, tracedraw_core::live::MergeMode, egui::Id)>,
+    /// What the Transparency part showed before that preview: the bars
+    /// keep showing it while it lasts (#5181).
+    pub live_merge_was: Option<crate::ui::toolbar::TransparencyState>,
+    /// An arrowhead shown on the selection while the Properties list of
+    /// arrowheads points at it (#5097): the end (true: the line's end),
+    /// the head, and the frame that last asked for it.
+    pub live_arrow: Option<(bool, tracedraw_core::Arrowhead, u64)>,
     /// A variable font axis slider is being dragged: the text shows its
     /// value as a preview the history does not keep (#870).
     pub live_axis: bool,
@@ -2645,6 +2721,11 @@ pub struct App {
     /// Segment Delete drags a freehand stroke rather than a box (its
     /// bar; Alt at the press takes the other, #1150).
     pub segment_freehand: bool,
+    /// Segment Delete closes the outlines it opens (its bar, #5301).
+    pub segment_close: bool,
+    /// The Segment Delete box drag started with Shift held: on release it
+    /// joins the end nodes inside the box instead of deleting (#5029).
+    pub segment_join_box: bool,
     /// Properties docker section to expand: 0 fill, 1 outline.
     /// A section of the Properties docker to expand on the next frame
     /// (0 fill, 1 outline), set by F11 and F12.
@@ -2664,6 +2745,14 @@ pub struct App {
     /// group close off as a live fill of the group, which follows its
     /// lines when they move ([`tracedraw_core::live_paint`]).
     pub area_fill_live: bool,
+    /// What the walls of the page's live area objects were the last time
+    /// they were fitted (#5064): a hash, so a change that touches no
+    /// outline does not look for the areas again.
+    pub live_area_sig: Option<u64>,
+    /// The drawing's revision live area objects were last refitted at:
+    /// changes made outside [`App::run`] (the property bar's outline
+    /// width, the Shape tool's nodes) refit them once a frame (#5435).
+    pub live_areas_checked: u64,
     /// The live fill a Ctrl+click chose (#4300): its group and its index
     /// among the group's fills ([`crate::live_fill_pick`]).
     pub live_fill_pick: Option<(ShapeId, usize)>,
@@ -3632,6 +3721,7 @@ impl App {
             last_trace: None,
             trace_live: Default::default(),
             trace_job: None,
+            curves_job: None,
             workflow: Default::default(),
             alt_code: String::new(),
             alt_composed: None,
@@ -3680,6 +3770,7 @@ impl App {
             toolbox_caption_w: 0.0,
             clipboard: None,
             drop_question: Vec::new(),
+            drop_row: None,
             file_drag: Default::default(),
             // Duplicate leaves the copy in place, ready to be moved,
             // scaled or turned; the next one repeats that (#1494).
@@ -3735,6 +3826,7 @@ impl App {
             shape_gen: Default::default(),
             shape_gen_growth: None,
             shape_gen_tool_cache: Default::default(),
+            made_patterns: Vec::new(),
             balloon_style: Default::default(),
             balloon_width: 30.0,
             balloon_bend: 0.0,
@@ -3753,6 +3845,7 @@ impl App {
             last_contact_sheet: Default::default(),
             last_collage: Default::default(),
             last_serials: Default::default(),
+            last_number_texts: Default::default(),
             last_chart: None,
             blend_steps: 20,
             blend_options: Default::default(),
@@ -3817,6 +3910,7 @@ impl App {
             fill_preview: false,
             outline_preview: false,
             recolor_preview: false,
+            pins_preview: false,
             fx_preview: Default::default(),
             selected_cache: std::cell::RefCell::new(None),
             canvas_markers: Default::default(),
@@ -3838,6 +3932,7 @@ impl App {
             font_previews: Default::default(),
             font_generation: tracedraw_text::fonts().generation(),
             color_profile_key: None,
+            gray_gain_key: 0.0,
             transform: Default::default(),
             node_selection: Vec::new(),
             segment_spot: None,
@@ -3901,6 +3996,7 @@ impl App {
             grid_cell: Default::default(),
             symmetry_turning: false,
             symmetry_doc: Default::default(),
+            symbol_live_doc: Default::default(),
             pixel_edit: None,
             pixel_opts: Default::default(),
             pixel_kept: Default::default(),
@@ -4005,6 +4101,12 @@ impl App {
             objects_docker_rect: None,
             color_styles_sel: Vec::new(),
             palette_drop_rects: Vec::new(),
+            cut_queue: Vec::new(),
+            main_palette_strip: None,
+            parked_spots: Vec::new(),
+            parked_spots_prev: Vec::new(),
+            pointer_desktop: None,
+            canvas_desktop: None,
             palette_strip_rects: Vec::new(),
             palette_new: None,
             pointer_screen: None,
@@ -4020,6 +4122,9 @@ impl App {
             import_batch: None,
             import_grid: (1, 1),
             import_cells: Default::default(),
+            import_cell_jobs: Default::default(),
+            import_rasterize: None,
+            import_pdf_page: None,
             autofit_preview: None,
             last_export: None,
             last_bg_remove: None,
@@ -4076,6 +4181,8 @@ impl App {
             text_hyphenation: false,
             recording: None,
             recorded_lines: Vec::new(),
+            text_flow_prefix: None,
+            page_pictures: None,
             workspace: Workspace::Default,
             custom_workspace: None,
             custom_workspace_on: false,
@@ -4114,6 +4221,8 @@ impl App {
             align_use_outline: false,
             distribute_to: Default::default(),
             distribute_gap: 1.0,
+            key_object: None,
+            rows_columns_gap: [5.0, 5.0],
             distribute_last: None,
             gap_live: None,
             lens: Default::default(),
@@ -4121,6 +4230,7 @@ impl App {
             envelope_mapping: Default::default(),
             envelope_mesh: (3, 3),
             grid_cut: crate::cut_tools::GridCut::default(),
+            sector_cut: crate::cut_tools::SectorCut::default(),
             envelope_drag: None,
             envelope_box_cache: std::cell::RefCell::new((u64::MAX, u64::MAX, Default::default())),
             bevel: Default::default(),
@@ -4128,6 +4238,7 @@ impl App {
             extrude_drag: None,
             crop_area: None,
             crop_button_rects: None,
+            opentype_button_rect: None,
             crop_drag: None,
             transparency_default: Default::default(),
             transparency_uniform_mode: false,
@@ -4218,11 +4329,15 @@ impl App {
             fill_node: None,
             live_font: None,
             live_merge: None,
+            live_merge_was: None,
+            live_arrow: None,
             live_axis: false,
             blend_accel_objects: 0.0,
             blend_accel_colors: 0.0,
             knife: Default::default(),
             segment_freehand: false,
+            segment_close: false,
+            segment_join_box: false,
             properties_open: None,
             area_fill_color: Color::cmyk_pct(0.0, 0.0, 100.0, 0.0),
             area_fill_mode: 0,
@@ -4231,6 +4346,8 @@ impl App {
             area_outline_color: Color::BLACK,
             area_fill_outline_edges: false,
             area_fill_live: false,
+            live_area_sig: None,
+            live_areas_checked: 0,
             live_fill_pick: None,
             area_fill_guides: false,
             mesh_rows: 2,
@@ -4435,6 +4552,47 @@ impl App {
         for slot in &mut self.docs {
             slot.engine.set_max_history(levels);
             slot.engine.set_max_history_bytes(bytes);
+        }
+    }
+
+    /// Shares one Undo memory budget ([`undo_memory`]) between all the
+    /// open drawings (#5006): before, each had the whole of it, so a few
+    /// large drawings open at once could each hold a third of the
+    /// machine. Past the budget, the drawings in the background lose
+    /// their oldest steps first (each keeps its newest), and the drawing
+    /// in front has the room they leave; its own newest step always
+    /// stays. Run once a frame: it only adds up the steps' sizes.
+    pub fn share_undo_budget(&mut self) {
+        self.share_undo_budget_of(undo_memory());
+    }
+
+    /// [`Self::share_undo_budget`] with `budget` bytes for all.
+    pub(crate) fn share_undo_budget_of(&mut self, budget: usize) {
+        let active = self.docs.get(self.active_doc).map(|d| d.drawing);
+        let mut back: Vec<(usize, usize)> = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.holds && Some(d.drawing) != active)
+            .map(|(i, d)| (i, d.engine.history_bytes()))
+            .collect();
+        let front = self.engine.history_bytes();
+        let mut excess = (front + back.iter().map(|b| b.1).sum::<usize>()).saturating_sub(budget);
+        // The largest background histories give up their room first.
+        back.sort_by_key(|b| std::cmp::Reverse(b.1));
+        for (i, bytes) in &mut back {
+            if excess == 0 {
+                break;
+            }
+            let engine = &mut self.docs[*i].engine;
+            engine.set_max_history_bytes(bytes.saturating_sub(excess));
+            let now = engine.history_bytes();
+            excess = excess.saturating_sub(*bytes - now.min(*bytes));
+            *bytes = now;
+        }
+        let room = budget.saturating_sub(back.iter().map(|b| b.1).sum::<usize>());
+        if self.engine.max_history_bytes() != room {
+            self.engine.set_max_history_bytes(room);
         }
     }
 
@@ -4656,7 +4814,9 @@ impl App {
         self.sprayer_preset_pictures.clear();
         self.settings = s;
         self.apply_color_settings();
-        // The palettes made in TraceDraw, then the bars as they were left.
+        // The palettes made in TraceDraw and those of the palette folder,
+        // then the bars as they were left.
+        self.restore_library_palettes();
         self.restore_user_palettes();
         self.rebuild_palette();
     }
@@ -4688,8 +4848,16 @@ impl App {
             .or_else(|| load(&c.cmyk_profile_path));
         let intent = Intent::from_name(&c.intent).unwrap_or_default();
         let bpc = c.black_point_compensation;
+        // CMYK pictures of a `.cdr` file that carries no profile are read
+        // through the settings' one too, as its CMYK colours show (#5450).
+        let fallback = (!c.builtin_engine && !c.cmyk_profile_path.is_empty())
+            .then(|| crate::files::read(std::path::Path::new(&c.cmyk_profile_path)).ok())
+            .flatten();
+        tracedraw_cdr::set_fallback_cmyk_profile(fallback);
         self.color_profile_key = carried.map(|p| std::sync::Arc::as_ptr(&p.data) as usize);
         tracedraw_core::color::engine::set_map_gray_to_black(c.map_gray_to_black);
+        self.gray_gain_key = self.gray_dot_gain();
+        tracedraw_core::color::engine::set_gray_dot_gain(self.gray_gain_key);
         // The built-in formulas, when chosen as the colour engine.
         if c.builtin_engine || (rgb.is_none() && cmyk.is_none()) {
             engine::clear();
@@ -4710,9 +4878,22 @@ impl App {
             .cmyk_profile
             .as_ref()
             .map(|p| std::sync::Arc::as_ptr(&p.data) as usize);
-        if key != self.color_profile_key {
+        if key != self.color_profile_key || self.gray_dot_gain() != self.gray_gain_key {
             self.apply_color_settings();
         }
+    }
+
+    /// The midtone dot gain grey colours show with, in percent: that of
+    /// the drawing's grayscale profile (the default one when the drawing
+    /// names none) while Colour Management applies it, else 0 (#4561).
+    pub fn gray_dot_gain(&self) -> f32 {
+        let c = &self.settings.color;
+        if !c.apply_gray_profile {
+            return 0.0;
+        }
+        let md = &self.doc().metadata.gray_profile;
+        let name = if md.trim().is_empty() { &c.gray_profile } else { md };
+        tracedraw_core::color::dot_gain_of_profile(name).unwrap_or(0.0)
     }
 
     /// The CMYK profile Colour Management loaded from a file, as a
@@ -4926,6 +5107,7 @@ impl App {
             sketch: self.sketch,
             knife: self.knife,
             segment_freehand: self.segment_freehand,
+            segment_close: self.segment_close,
             media: crate::settings::MediaPrefs {
                 mode: self.media_mode,
                 preset: self.media_preset,
@@ -5057,6 +5239,7 @@ impl App {
             ..t.knife
         };
         self.segment_freehand = t.segment_freehand;
+        self.segment_close = t.segment_close;
         // The ranges of their bars.
         let m = &t.media;
         self.media_mode = m.mode;
@@ -5150,10 +5333,13 @@ impl App {
             }
             .into(),
             color_views: self.color_docker.shown,
+            color_lock: self.color_docker.lock,
+            color_live: self.color_docker.live,
             align_to: self.align_to.id().into(),
             align_use_outline: self.align_use_outline,
             distribute_to: self.distribute_to.id().into(),
             distribute_gap: self.distribute_gap,
+            rows_columns_gap: self.rows_columns_gap,
             shaping_op: self.shaping_op.id().into(),
             shaping_leave: self.shaping_leave,
         }
@@ -5174,11 +5360,16 @@ impl App {
             }
         }
         self.color_docker.shown = p.color_views;
+        self.color_docker.lock = p.color_lock;
+        self.color_docker.live = p.color_live;
         self.align_to = crate::ops2::AlignTo::from_id(&p.align_to);
         self.align_use_outline = p.align_use_outline;
         self.distribute_to = crate::ops::DistributeTo::from_id(&p.distribute_to);
         if p.distribute_gap.is_finite() {
             self.distribute_gap = p.distribute_gap;
+        }
+        if p.rows_columns_gap.iter().all(|g| g.is_finite()) {
+            self.rows_columns_gap = p.rows_columns_gap;
         }
         self.shaping_op = crate::ops::Shaping::from_id(&p.shaping_op);
         self.shaping_leave = p.shaping_leave;
@@ -6277,9 +6468,10 @@ impl App {
     /// else the document title (an Untitled name for a new drawing).
     /// The name an export of the drawing starts with (its extension
     /// added): the drawing's file, else the file it was read from (a
-    /// `.cdr`, a PDF), else its title, else Graphic1 (#3254, #3208). A
-    /// drawing opened from a `.cdr` has no file of its own until it is
-    /// saved as `.tdraw`, so its exports were offered as Graphic1.
+    /// `.cdr`, a PDF), else its name as its tab shows it (#3254, #3208;
+    /// #5519: a new drawing's own name in the interface's language, where
+    /// a fixed English "Graphic1" was offered). A drawing opened from a
+    /// `.cdr` has no file of its own until it is saved as `.tdraw`.
     pub fn export_stem(&self) -> String {
         let stem_of = |p: &std::path::Path| {
             crate::files::plain_path(p)
@@ -6291,11 +6483,7 @@ impl App {
             .as_deref()
             .and_then(stem_of)
             .or_else(|| self.opened_from.as_deref().and_then(stem_of))
-            .or_else(|| {
-                let t = self.doc().title.trim();
-                (!t.is_empty() && !is_untitled_name(t)).then(|| t.to_string())
-            })
-            .unwrap_or_else(|| "Graphic1".into())
+            .unwrap_or_else(|| self.document_name().trim().to_string())
     }
 
     pub fn document_name(&self) -> String {
@@ -6326,12 +6514,6 @@ impl App {
             return;
         }
         self.close_active_document();
-        // The last drawing gone: the kept fill pictures and picture
-        // layers go with it.
-        if !self.has_document() {
-            tracedraw_render::clear_procedural_cache();
-            self.pixel_kept.clear();
-        }
     }
 
     /// Tools > AI Generate: the AI Generate docker in front.
@@ -6894,25 +7076,14 @@ impl App {
                 .filter_map(|id| doc.shape_on_page(*id))
                 .collect();
         }
-        // Many objects (Select All): one pass over the layers finds the
-        // ones lying on a layer, instead of a search of the whole drawing
-        // for each, which made a frame take a fifth of a second with a
-        // few thousand objects selected (#367). Objects inside groups are
-        // found as before.
-        let wanted: std::collections::HashSet<ShapeId> = self.selection.iter().copied().collect();
-        let mut found: std::collections::HashMap<ShapeId, &Shape> =
-            std::collections::HashMap::with_capacity(wanted.len());
-        for s in doc.all_layers().flat_map(|l| &l.shapes) {
-            if wanted.contains(&s.id) {
-                found.entry(s.id).or_insert(s);
-            }
-        }
-        self.selection
-            .iter()
-            .filter_map(|id| match found.get(id) {
-                Some(s) => Some((*s).clone()),
-                None => doc.shape_on_page(*id),
-            })
+        // Many objects (Select All): one pass over the drawing finds them
+        // all, those inside groups and clip frames with their groups'
+        // transforms, instead of a search of the whole drawing for each,
+        // which made a frame take a fifth of a second with a few thousand
+        // objects selected (#367, #5007).
+        doc.shapes_on_page(&self.selection)
+            .into_iter()
+            .flatten()
             .collect()
     }
 
@@ -7246,6 +7417,7 @@ impl App {
         };
         self.break_clone_links_for(&cmd);
         let keep = self.edited_lines_kept(std::slice::from_ref(&cmd));
+        let live_groups = self.live_groups_moved_in(&cmd);
         if let Err(e) = self.engine.run(&cmd) {
             self.status = format!("{}: {e}", cmd.label());
             self.repeat_refs.clear();
@@ -7257,6 +7429,17 @@ impl App {
             }
         }
         if let Some(k) = self.drawn_behind(&cmd) {
+            if let Err(e) = self.engine.amend(&k) {
+                self.status = e.to_string();
+            }
+        }
+        for k in self.reseat_live_fills(live_groups) {
+            if let Err(e) = self.engine.amend(&k) {
+                self.status = e.to_string();
+            }
+        }
+        // Live area objects take the new shape of their areas (#5064).
+        if let Some(k) = self.refit_live_areas() {
             if let Err(e) = self.engine.amend(&k) {
                 self.status = e.to_string();
             }
@@ -7295,6 +7478,58 @@ impl App {
         if let Some(rec) = &mut self.recording {
             rec.push(cmd);
         }
+    }
+
+    /// The groups with a live fill (and their lines as they are) holding
+    /// an object `cmd` moves, turns or resizes, for
+    /// [`Self::reseat_live_fills`] once it has run (#5165).
+    fn live_groups_moved_in(&self, cmd: &Command) -> Vec<Shape> {
+        let Command::TransformShapes { shapes, .. } = cmd else {
+            return Vec::new();
+        };
+        let mut out: Vec<Shape> = Vec::new();
+        for id in shapes {
+            for g in self.doc().ancestors(*id) {
+                if out.iter().any(|s| s.id == g) {
+                    continue;
+                }
+                let Some(s) = self.doc().find_shape(g) else {
+                    continue;
+                };
+                if s.effects.iter().any(|e| matches!(e, tracedraw_core::live::Effect::LivePaint { .. })) {
+                    out.push(s.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// A line of a group with a live fill moved past the point the fill
+    /// was clicked at: the fill dropped though its area was still closed
+    /// (#5165). Each fill's point moves into what is left of its area;
+    /// the commands to amend the step with.
+    fn reseat_live_fills(&self, before: Vec<Shape>) -> Vec<Command> {
+        let mut out = Vec::new();
+        for old in before {
+            let Some(now) = self.doc().find_shape(old.id).cloned() else {
+                continue;
+            };
+            let mut effects = now.effects.clone();
+            let Some(tracedraw_core::live::Effect::LivePaint { fills, edges, .. }) = effects
+                .iter_mut()
+                .find(|e| matches!(e, tracedraw_core::live::Effect::LivePaint { .. }))
+            else {
+                continue;
+            };
+            let (was, is) = (self.symbols_drawn(&old), self.symbols_drawn(&now));
+            if tracedraw_core::live_paint::reseat_fills(&was, &is, fills, *edges) {
+                out.push(Command::SetEffects {
+                    shape: now.id,
+                    effects,
+                });
+            }
+        }
+        out
     }
 
     /// Clear editing state for a shared layer excluded from the current page.
@@ -8017,10 +8252,16 @@ impl App {
                 }
             }
             Tool::ThreePointCurve => {
-                let path = three_point_curve(a, b, c, arc);
+                let path = three_point_curve(a, b, c, arc, self.settings.curves.three_point_round);
                 // The curve continues the selected curve when it starts
                 // or ends on one of its end nodes (closing it when it
                 // joins both ends), else it is a curve of its own.
+                // A chord kept the selection for a join at its far end
+                // (#5342): when it does not reach one, the curve stands
+                // alone.
+                if self.settings.curves.three_point_join_any_end && !self.would_join(&path) {
+                    self.select(Vec::new());
+                }
                 let joined = self.join_candidate().map(|c| c.id);
                 if let Some(id) = self.add_drawn_line(path) {
                     if joined != Some(id) {
@@ -8098,6 +8339,10 @@ impl App {
         if c.nodes.len() < 2 {
             return;
         }
+        if let Some(id) = c.continues {
+            self.end_continued_spline(id, &c, false);
+            return;
+        }
         let line = c.path(None);
         // A curve of its own keeps its anchors in the history (#360): undo
         // takes them back one by one, as while it was drawn.
@@ -8129,6 +8374,46 @@ impl App {
                 let points = c.nodes.iter().map(|n| n.0).collect();
                 self.keep_spline(id, &line, points, c.spline_fixed_flags());
             }
+        }
+    }
+
+    /// The B-spline `id` taken up again (#5332) gets the control points
+    /// of `c` (page space), closed when `closed`: one undo step, the
+    /// curve keeping its own outline, fill and effects.
+    pub(crate) fn end_continued_spline(&mut self, id: ShapeId, c: &CurveInProgress, closed: bool) {
+        let Some(s) = self.doc().find_shape(id).cloned() else {
+            return;
+        };
+        let to_page = self
+            .doc()
+            .parent_transform(id)
+            .unwrap_or(tracedraw_core::geometry::Affine::IDENTITY)
+            * s.transform;
+        if to_page.determinant().abs() <= 1e-12 {
+            return;
+        }
+        let inv = to_page.inverse();
+        let points: Vec<Point> = c.nodes.iter().map(|n| inv * n.0).collect();
+        let mut fixed = c.spline_fixed.clone();
+        fixed.resize(points.len(), false);
+        let mut cmds = Vec::new();
+        if closed {
+            cmds.push(Command::SetShapeKind {
+                shape: id,
+                kind: ShapeKind::Path {
+                    path: tracedraw_core::geometry::bspline_path_fixed(&points, &fixed, true),
+                    closed: true,
+                },
+            });
+        }
+        cmds.push(Command::SetSpline {
+            shape: id,
+            points,
+            fixed: Some(fixed),
+        });
+        let label = if closed { "Close Curve" } else { "Extend Curve" };
+        if self.run_batch_keeping_lines(label, &cmds).is_ok() {
+            self.select(vec![id]);
         }
     }
 
@@ -8312,6 +8597,13 @@ impl App {
     }
 
     pub fn start_text(&mut self, at: Point, frame: Option<Size>) {
+        self.start_text_in(at, frame, None);
+    }
+
+    /// [`App::start_text`]; with `inside`, the new paragraph frame's lines
+    /// keep inside that closed shape's outline (Put Text Inside Shape,
+    /// D#3238).
+    pub fn start_text_in(&mut self, at: Point, frame: Option<Size>, inside: Option<ShapeId>) {
         self.finish_text();
         self.bar_to_new_text_style();
         let span = TextSpan {
@@ -8321,6 +8613,10 @@ impl App {
         };
         let mut para = tracedraw_core::ParagraphStyle::default();
         para.hyphenate = self.text_hyphenation;
+        // New text: % of the character height counts from the font size
+        // (discussion #1918).
+        para.leading_from_size = true;
+        para.inside = inside;
         let clean_rev = self.engine.revision();
         let before = self.engine.last_step_id();
         if let Some(id) = self.new_shape(ShapeKind::Text {
@@ -8946,9 +9242,16 @@ impl App {
             return;
         }
         // A copy of an object of a merged group stays in that group, just
-        // over its original, and merges with the others (#4348).
+        // over its original, and merges with the others (#4348). So does
+        // a copy of an object inside the group in focus: put on the
+        // layer, it was outside the focus, faded and out of reach until
+        // focus mode was left (#5105).
+        let focus = self.focus_target();
+        let in_focus = |orig: ShapeId| {
+            focus.is_some_and(|f| f != orig && self.doc().ancestors(orig).contains(&f))
+        };
         for (orig, copy) in &pairs {
-            if self.merge_group_of(*orig).is_some() {
+            if self.merge_group_of(*orig).is_some() || in_focus(*orig) {
                 cmds.push(Command::PlaceBeside {
                     shapes: vec![*copy],
                     reference: *orig,
@@ -9147,6 +9450,26 @@ impl App {
     /// or distortion becomes part of the curves (#647). Bitmaps are left as
     /// they are, with a note in the status bar.
     pub fn convert_to_curves(&mut self) {
+        // Options > Edit > Convert the copies of Grid and Transform too
+        // (#5373): such objects are flattened into their copies first,
+        // then every piece becomes curves, as one undo step.
+        let copies = self.settings.curves_with_copies
+            && self.selected_shapes().iter().any(|s| {
+                s.effects.iter().any(|e| {
+                    matches!(
+                        e,
+                        tracedraw_core::live::Effect::Transform { .. }
+                            | tracedraw_core::live::Effect::Grid { .. }
+                    )
+                })
+            });
+        if copies {
+            let mark = self.engine.begin_group();
+            self.flatten_effects();
+            self.convert_selection_to_curves(true);
+            self.engine.end_group(mark, "Convert To Curves");
+            return;
+        }
         self.convert_selection_to_curves(true);
     }
 
@@ -9207,6 +9530,23 @@ impl App {
 
     /// Something selected that Convert to Curves would change.
     pub fn can_convert_to_curves(&self) -> bool {
+        // A Grid's or Transform's copies count with the option (#5373).
+        if self.settings.curves_with_copies {
+            return *self.from_selection("converts_to_curves_copies", |shapes| {
+                shapes.iter().any(|s| {
+                    s.converts_to_curves()
+                        || s.has_outline_warp()
+                        || crate::dimensions::is_dimension(s)
+                        || s.effects.iter().any(|e| {
+                            matches!(
+                                e,
+                                tracedraw_core::live::Effect::Transform { .. }
+                                    | tracedraw_core::live::Effect::Grid { .. }
+                            )
+                        })
+                })
+            });
+        }
         *self.from_selection("converts_to_curves", |shapes| {
             shapes.iter().any(|s| {
                 s.converts_to_curves() || s.has_outline_warp() || crate::dimensions::is_dimension(s)
@@ -9365,6 +9705,21 @@ impl App {
                 Tool::MeshFill | Tool::Shape | Tool::InteractiveFill
             ) && (self.color_mesh_node(*c) || self.color_color_point(*c))
             {
+                return;
+            }
+        }
+        // Characters selected in a table cell take the colour, not the
+        // cell (#5484).
+        if self.palette_goes_to_cells() {
+            let used = match &fill {
+                Fill::Solid(c) => Some(*c),
+                _ => None,
+            };
+            if self.cell_chars_apply_fill(fill.clone()) {
+                if let (Some(c), true) = (used, remember) {
+                    self.add_ink_for(c);
+                    self.remember_color(c);
+                }
                 return;
             }
         }
@@ -9556,6 +9911,14 @@ impl App {
                     self.add_ink_for(c);
                     self.remember_color(c);
                 }
+            }
+            return;
+        }
+        // Characters selected in a table cell take it (#5484).
+        if self.palette_goes_to_cells() && self.cell_chars_apply_outline_color(color) {
+            if let Some(c) = color {
+                self.add_ink_for(c);
+                self.remember_color(c);
             }
             return;
         }
@@ -9830,7 +10193,16 @@ impl App {
             self.transform_selected_guides(Affine::translate(d), 0, "Nudge Guidelines");
             return;
         }
+        let before = self.engine.revision();
         self.transform_selection(Affine::translate(d));
+        // The next picture may draw again only the part the nudged
+        // objects left and the part they cover now, as after a move with
+        // the mouse (#4556); a small object nudged on a full page drew
+        // the whole page again at every key press (#5005).
+        let after = self.engine.revision();
+        if after != before {
+            self.raster.borrow_mut().move_commit = Some((before, after));
+        }
     }
 
     pub fn mirror(&mut self, horizontal: bool) {
@@ -10297,7 +10669,9 @@ impl App {
         }
         // A drawing read already off the interface's thread (#2849).
         let opened_read: Option<crate::opening::OpenRead> = match self.opened_read.take() {
-            Some((p, read)) if p == path && matches!(ext.as_str(), "tdraw" | "cdr" | "cmx") => {
+            Some((p, read))
+                if p == path && matches!(ext.as_str(), "tdraw" | "cdr" | "cmx" | "pdf" | "ai") =>
+            {
                 Some(read)
             }
             _ => None,
@@ -10343,6 +10717,8 @@ impl App {
         // file was read again and again, the two windows taking turns
         // (#4525).
         if ext != "tdraw"
+            && ext != "pdf"
+            && ext != "ai"
             && opened_read.is_none()
             && self.save_on_worker
             && self.open_noticed.as_ref() != Some(&path)
@@ -10631,16 +11007,45 @@ impl App {
             if as_picture.is_some() {
                 options.text_as_curves = true;
             }
-            let parsed = crate::files::read(&path)
-                .map_err(|e| ImportError::Failed(e.to_string()))
-                .and_then(|bytes| {
-                    tracedraw_io::pdf_import::parse_with_options(
-                        &bytes,
-                        &mut tracedraw_core::id::IdSource::default(),
-                        password,
+            // A large PDF is read off the interface's thread, with the
+            // window that shows how far it got; the open goes on here
+            // once it is read (#5126).
+            if opened_read.is_none() {
+                if let Some(size) = crate::opening::wants_background(&path) {
+                    if let Some(old) = &self.opening {
+                        if old.path != path {
+                            self.opening_next.push((path, password.to_string()));
+                        }
+                        return;
+                    }
+                    // The answers given stand when the open goes on.
+                    self.pdf_text_chosen = true;
+                    self.pdf_open_picture = as_picture;
+                    self.opening = Some(crate::opening::Opening::start_pdf(
+                        path,
+                        password.to_string(),
+                        size,
                         options,
-                    )
-                });
+                    ));
+                    return;
+                }
+            }
+            let parsed = match opened_read {
+                Some(Ok(crate::opening::OpenedFile::Pdf(Some(pdf)))) => Ok(*pdf),
+                Some(Ok(crate::opening::OpenedFile::Pdf(None))) => Err(ImportError::NeedsPassword),
+                Some(Ok(_)) => Err(ImportError::Failed("the opened file is not a PDF".into())),
+                Some(Err(e)) => Err(ImportError::Failed(e)),
+                None => crate::files::read(&path)
+                    .map_err(|e| ImportError::Failed(e.to_string()))
+                    .and_then(|bytes| {
+                        tracedraw_io::pdf_import::parse_with_options(
+                            &bytes,
+                            &mut tracedraw_core::id::IdSource::default(),
+                            password,
+                            options,
+                        )
+                    }),
+            };
             if matches!(parsed, Err(ImportError::NeedsPassword)) {
                 // The answer stands for the password's retry.
                 self.pdf_text_chosen = true;
@@ -10768,7 +11173,7 @@ impl App {
                     Ok((doc, msg))
                 }
                 Some(Ok(crate::opening::OpenedFile::Damaged { message, .. })) => Err(message),
-                Some(Ok(crate::opening::OpenedFile::Tdraw(..))) => {
+                Some(Ok(crate::opening::OpenedFile::Tdraw(..) | crate::opening::OpenedFile::Pdf(..))) => {
                     Err("the opened file is not a CMX file".into())
                 }
                 Some(Err(e)) => Err(e),
@@ -10792,6 +11197,7 @@ impl App {
             }
         } else if ext == "cdr" {
             let anyway = std::mem::take(&mut self.open_damaged_anyway);
+            let workbook_tables = self.settings.formats.cdr_workbook_tables;
             let read = match opened_read {
                 Some(Ok(crate::opening::OpenedFile::Cdr(mut doc, report))) => {
                     // Text that continues in other frames flows on into them (#4104).
@@ -10803,7 +11209,7 @@ impl App {
                 Some(Ok(crate::opening::OpenedFile::Damaged { message, why })) => {
                     Err((message, Some(why)))
                 }
-                Some(Ok(crate::opening::OpenedFile::Tdraw(..))) => {
+                Some(Ok(crate::opening::OpenedFile::Tdraw(..) | crate::opening::OpenedFile::Pdf(..))) => {
                     Err(("the opened file is not a .cdr file".into(), None))
                 }
                 Some(Err(e)) => Err((e, None)),
@@ -10813,7 +11219,12 @@ impl App {
                 damaged = why;
                 e
             })
-            .map(|(doc, report)| {
+            .map(|(mut doc, mut report)| {
+                // Embedded spreadsheets as editable tables, when asked (#5375).
+                if workbook_tables {
+                    let books = std::mem::take(&mut report.workbooks);
+                    crate::spreadsheet_import::workbook_tables(&mut doc, &books);
+                }
                 Self::cdr_opened(
                     doc,
                     report,
@@ -10829,9 +11240,11 @@ impl App {
                     tdraw_version = Some(known);
                     Ok((d, crate::i18n::tr("status.opened")))
                 }
-                Ok(crate::opening::OpenedFile::Cdr(..) | crate::opening::OpenedFile::Damaged { .. }) => {
-                    Err("the opened file is not a drawing of TraceDraw's own".into())
-                }
+                Ok(
+                    crate::opening::OpenedFile::Cdr(..)
+                    | crate::opening::OpenedFile::Damaged { .. }
+                    | crate::opening::OpenedFile::Pdf(..),
+                ) => Err("the opened file is not a drawing of TraceDraw's own".into()),
                 Err(e) => Err(e),
             }
         } else {
@@ -11015,6 +11428,8 @@ impl App {
     }
 
     fn save_to_with(&mut self, path: PathBuf, progress: bool) {
+        // Script > Record keeps the save (#5134).
+        self.note_recorded_line(&crate::scripting::save_script_line(&path, false));
         // A save still being written ends first: two never write at once.
         self.wait_for_saving();
         // Time counted for the active task goes into the file too.
@@ -11818,6 +12233,13 @@ impl App {
         use crate::ui::dialogs::{
             choose_export_file, export_with_file_dialog, Dialog, EXPORT_FILE_FIRST,
         };
+        // One export at a time: Ctrl+E again while its file dialog or its
+        // options are open opened another, and another (#5539).
+        if matches!(self.dialog, Dialog::Export(_))
+            || (EXPORT_FILE_FIRST && crate::files::native_dialog_open())
+        {
+            return;
+        }
         let mut st = self
             .last_export
             .clone()
@@ -12600,6 +13022,70 @@ impl App {
         // Text that continues in other frames flows on into them (#4104).
         crate::textflow::link_and_flow_marked_frames(&mut doc);
         Ok((doc, report))
+    }
+
+    /// The objects a drawing or picture file holds, as File > Import reads
+    /// them, without a drawing to put them in: for macros, whose
+    /// `Layer.Import` took pictures only, so drawings (SVG, PDF and the
+    /// others) did not come in (#5230). A PDF or a drawing of several
+    /// pages gives its first page; a picture gives one bitmap, sized at
+    /// its resolution.
+    pub(crate) fn read_file_objects(path: &std::path::Path) -> std::result::Result<Vec<Shape>, String> {
+        use tracedraw_core::id::IdSource;
+        let ext = Self::file_kind(path);
+        if closed_native_format(&ext) {
+            return Err(closed_format_message(path));
+        }
+        let bytes = || crate::files::read(path).map_err(|e| e.to_string());
+        let first_page = |doc: tracedraw_core::Document| -> Vec<Shape> {
+            doc.pages
+                .first()
+                .map(|p| p.layers.iter().flat_map(|l| l.shapes.iter().cloned()).collect())
+                .unwrap_or_default()
+        };
+        Ok(match ext.as_str() {
+            "svg" | "svgz" => {
+                let text = Self::read_svg_text(path)?;
+                tracedraw_io::svg_import::parse(&text, &mut IdSource::default())?.shapes
+            }
+            "pdf" | "ai" => tracedraw_io::pdf_import::parse(&bytes()?, &mut IdSource::default())?
+                .pages
+                .into_iter()
+                .next()
+                .map(|p| p.shapes)
+                .unwrap_or_default(),
+            "dxf" => {
+                let text = String::from_utf8_lossy(&bytes()?).into_owned();
+                tracedraw_io::dxf::parse(&text, &mut IdSource::default())?.shapes
+            }
+            "emf" | "wmf" => tracedraw_io::emf::parse(&bytes()?, &mut IdSource::default())?.shapes,
+            "plt" | "hpgl" | "hgl" => tracedraw_io::plt::parse(&bytes()?, &mut IdSource::default())?.shapes,
+            "eps" | "ps" => tracedraw_io::eps_import::parse(&bytes()?, &mut IdSource::default())?.shapes,
+            "psd" | "psb" => tracedraw_io::psd::parse(&bytes()?, &mut IdSource::default())?.shapes,
+            "cdr" | "cmx" => first_page(Self::open_cdr(path)?.0),
+            "tdraw" => {
+                let json = tracedraw_core::document::tdraw_text(&bytes()?).map_err(|e| e.to_string())?;
+                first_page(tracedraw_core::Document::from_json(&json).map_err(|e| e.to_string())?)
+            }
+            _ => {
+                let img = crate::files::open_image(path)
+                    .map_err(|e| e.to_string())?
+                    .to_rgba8();
+                let (w, h) = img.dimensions();
+                let png = crate::bitmap_fx::encode(&img).ok_or("encode failed")?;
+                let (mm_w, mm_h) = (w as f64 * 25.4 / 96.0, h as f64 * 25.4 / 96.0);
+                vec![Shape::new(
+                    ShapeId(0),
+                    ShapeKind::Bitmap {
+                        rect: Rect::new(0.0, 0.0, mm_w, mm_h),
+                        width_px: w,
+                        height_px: h,
+                        png: png.into(),
+                        fx: None,
+                    },
+                )]
+            }
+        })
     }
 
     /// Read an SVG file (plain or gzip-compressed) as text.
@@ -13491,7 +13977,10 @@ impl App {
         if new != self.page {
             self.page_views.insert(self.page, self.view);
         }
-        let left = self.page_rect();
+        // With facing pages the spread is what stays in place (#5121):
+        // kept from the page's own centre, the spread moved a page width
+        // on screen at each turn to the next spread.
+        let left = self.shown_spread_rect(self.page).unwrap_or_else(|| self.page_rect());
         self.page = new;
         self.selection.clear();
         self.selected_layers.clear();
@@ -13502,7 +13991,7 @@ impl App {
         // it was from the page's centre (#4538: it was kept from the top
         // left corner, so a page of another size jumped).
         let same_place = |app: &mut Self| {
-            let r = app.page_rect();
+            let r = app.shown_spread_rect(app.page).unwrap_or_else(|| app.page_rect());
             let z = app.view.zoom;
             let (lc, rc) = (left.center(), r.center());
             app.view.origin.x += (lc.x - rc.x) as f32 * z;
@@ -13586,23 +14075,6 @@ impl App {
 
 /// Give a copied shape (and any children) fresh ids.
 /// Re-number a shape tree with fresh engine ids (for other modules).
-/// Whether `title` is a name a new drawing gets by itself ("Untitled",
-/// or the numbered name of `doc.untitled_n` in the interface language),
-/// not one the drawing was given.
-fn is_untitled_name(title: &str) -> bool {
-    if title == "Untitled" {
-        return true;
-    }
-    let pattern = crate::i18n::trf("doc.untitled_n", &[("n", "\u{0}")]);
-    let Some((before, after)) = pattern.split_once('\u{0}') else {
-        return false;
-    };
-    title
-        .strip_prefix(before)
-        .and_then(|rest| rest.strip_suffix(after))
-        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-}
-
 pub fn reid_pub(s: Shape, id: ShapeId, engine: &mut Engine) -> Shape {
     reid(s, id, engine)
 }
@@ -14002,9 +14474,20 @@ pub fn circle_on_base_height(len: f64, height: f64) -> f64 {
 /// (the constrain key held, #934) the arc of the circle through the
 /// three points, a bow standing evenly on its chord wherever `c` is
 /// (the quadratic when the points are in a line or nearly).
-pub fn three_point_curve(a: Point, b: Point, c: Point, arc: bool) -> tracedraw_core::BezPath {
+pub fn three_point_curve(
+    a: Point,
+    b: Point,
+    c: Point,
+    arc: bool,
+    round: bool,
+) -> tracedraw_core::BezPath {
     if arc {
         if let Some(p) = three_point_arc(a, b, c) {
+            return p;
+        }
+    }
+    if round {
+        if let Some(p) = three_point_round(a, b, c) {
             return p;
         }
     }
@@ -14017,6 +14500,60 @@ pub fn three_point_curve(a: Point, b: Point, c: Point, arc: bool) -> tracedraw_c
         b,
     );
     path
+}
+
+/// Options > Tools > Curves > Smoother 3-point curves (#5381): one cubic
+/// from `a` to `b` whose handles leave along the circle through the three
+/// points, their lengths chosen so the curve passes through `c` where it
+/// lies along the span (at the share of the way its distances to the ends
+/// give). The bend is shared evenly instead of gathering at `c`. None when
+/// the points are in a line or the handles would turn back or grow past
+/// twice the chord (the usual curve is drawn then).
+fn three_point_round(a: Point, b: Point, c: Point) -> Option<tracedraw_core::BezPath> {
+    let chord = (b - a).hypot();
+    let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+    if !(chord > 1e-9) || !d.is_finite() || d.abs() <= 2e-3 * chord * chord {
+        return None;
+    }
+    let (a2, b2, c2) = (a.to_vec2().hypot2(), b.to_vec2().hypot2(), c.to_vec2().hypot2());
+    let center = Point::new(
+        (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d,
+        (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d,
+    );
+    // The circle's tangent at an end, pointing toward the third point.
+    let tangent = |p: Point| {
+        let r = p - center;
+        let t = Vec2::new(-r.y, r.x);
+        let len = t.hypot();
+        if !(len > 1e-12) {
+            return None;
+        }
+        let t = t / len;
+        Some(if t.dot(c - p) < 0.0 { -t } else { t })
+    };
+    let (ua, ub) = (tangent(a)?, tangent(b)?);
+    let (da, db) = ((c - a).hypot(), (b - c).hypot());
+    let t = da / (da + db).max(1e-12);
+    let s = 1.0 - t;
+    // c = s³a + 3s²t(a + α·ua) + 3st²(b + β·ub) + t³b, for α and β.
+    let rest = c.to_vec2() - a.to_vec2() * (s * s * s + 3.0 * s * s * t)
+        - b.to_vec2() * (3.0 * s * t * t + t * t * t);
+    let (ka, kb) = (3.0 * s * s * t, 3.0 * s * t * t);
+    let (m00, m01, m10, m11) = (ka * ua.x, kb * ub.x, ka * ua.y, kb * ub.y);
+    let det = m00 * m11 - m01 * m10;
+    if !(det.abs() > 1e-12) {
+        return None;
+    }
+    let alpha = (rest.x * m11 - m01 * rest.y) / det;
+    let beta = (m00 * rest.y - m10 * rest.x) / det;
+    let ok = |v: f64| v.is_finite() && v > 0.0 && v <= 2.0 * chord;
+    if !(ok(alpha) && ok(beta)) {
+        return None;
+    }
+    let mut path = tracedraw_core::BezPath::new();
+    path.move_to(a);
+    path.curve_to(a + ua * alpha, b + ub * beta, b);
+    Some(path)
 }
 
 /// The arc from `a` to `b` through `c` of the circle through all three,
@@ -14480,7 +15017,8 @@ mod tests {
 
     /// The name an export starts with: the drawing's file, else the
     /// `.cdr` it was opened from (it has no file of its own until saved),
-    /// else its title, else Graphic1 (#3254, #3208).
+    /// else its name as the tab shows it, in the interface's language
+    /// (#3254, #3208, #5519).
     #[test]
     fn exports_are_named_after_the_drawing_or_the_file_it_came_from() {
         let mut app = App::headless();
@@ -14489,10 +15027,13 @@ mod tests {
         app.run(Command::SetTitle {
             title: String::new(),
         });
-        assert_eq!(app.export_stem(), "Graphic1");
-        let auto = App::untitled_name();
-        app.run(Command::SetTitle { title: auto });
-        assert_eq!(app.export_stem(), "Graphic1", "a new drawing's own name");
+        assert_eq!(app.export_stem(), App::untitled_name());
+        let third = crate::i18n::trf("doc.untitled_n", &[("n", "3")]);
+        app.run(Command::SetTitle {
+            title: third.clone(),
+        });
+        assert_eq!(app.export_stem(), third, "a new drawing's own name");
+        assert!(!app.export_stem().contains("Graphic"));
         app.run(Command::SetTitle {
             title: "Poster".into(),
         });
@@ -14509,6 +15050,9 @@ mod tests {
         if let crate::ui::dialogs::Dialog::Export(st) = &app.dialog {
             assert!(!st.selection_only, "nothing selected");
         }
+        // Its Save dialog answered (cancelled): one export at a time
+        // (#5539).
+        crate::files::test_save::finish(&mut app);
         app.dialog = crate::ui::dialogs::Dialog::None;
         let id = app
             .new_shape(ShapeKind::Rect {
@@ -15490,6 +16034,9 @@ mod tests {
         app.settings.snap.align.each_object = true;
         app.color_model = 0;
         app.color_docker.shown = [false, true, true];
+        // #5182: the Color docker's Lock and Apply while choosing stay.
+        app.color_docker.lock = true;
+        app.color_docker.live = false;
         app.align_to = crate::ops2::AlignTo::PageCenter;
         app.distribute_to = crate::ops::DistributeTo::Page;
         app.envelope_mode = tracedraw_core::envelope::Mode::DoubleArc;
@@ -15526,6 +16073,7 @@ mod tests {
         assert!(next.settings.snap.align.each_object);
         assert_eq!(next.color_model, 0);
         assert_eq!(next.color_docker.shown, [false, true, true]);
+        assert!(next.color_docker.lock && !next.color_docker.live);
         assert_eq!(next.align_to, crate::ops2::AlignTo::PageCenter);
         assert_eq!(next.distribute_to, crate::ops::DistributeTo::Page);
         assert_eq!(next.settings.bars.dock(Bar::Palette), Dock::Right);
