@@ -10,7 +10,7 @@
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::tracecut_cut::{
-    BridgeSettings, Changes, CutContourSettings, Job, LaserSettings, MarksSettings, OrderSettings,
+    AddStyle, BridgeSettings, Change, Changes, CutContourSettings, Job, LaserSettings, MarksSettings, OrderSettings,
     PlotterSettings,
 };
 use crate::tracecut_nest::{
@@ -204,6 +204,14 @@ pub struct TraceCutPrefs {
     pub tool: ToolId,
     /// Folded Tray's settings as last used.
     pub tray: TraySpec,
+    /// Options > General: a Send to Cutter button beside OK that does what
+    /// OK does but keeps the window open for the next job (#5420). Off at
+    /// first.
+    pub send_button: bool,
+    /// Options > General: the Cut Queue can lay the copies of its jobs
+    /// side by side across the media and send them as one job (#5419).
+    /// Off at first.
+    pub nest_queue: bool,
 }
 
 impl Default for TraceCutPrefs {
@@ -212,6 +220,8 @@ impl Default for TraceCutPrefs {
             show: true,
             tool: ToolId::default(),
             tray: TraySpec::default(),
+            send_button: false,
+            nest_queue: false,
         }
     }
 }
@@ -224,6 +234,10 @@ pub struct DuplicatesSettings {
     pub tolerance: f64,
     /// OK deletes the repeats (else it selects them).
     pub delete: bool,
+    /// Common-line cutting (#6456, off unless ticked): OK adds a copy of
+    /// the outlines on which every edge two objects share is cut once,
+    /// the drawing left as it is, instead of deleting or selecting.
+    pub shared_edges: bool,
 }
 
 impl Default for DuplicatesSettings {
@@ -231,6 +245,7 @@ impl Default for DuplicatesSettings {
         DuplicatesSettings {
             tolerance: 0.05,
             delete: true,
+            shared_edges: false,
         }
     }
 }
@@ -289,6 +304,23 @@ pub struct ToolSettings {
     pub boxes: BoxSpec,
     pub tray: TraySpec,
     pub grid: crate::tracecut_make::GridSpec,
+    /// Weeding: what a click in the preview puts in (#5722).
+    pub weed_click: WeedClick,
+    /// Weeding: the lines put in by clicks in the preview, each the page
+    /// point clicked and whether it runs up and down (#5722).
+    pub weed_clicks: Vec<(Point, bool)>,
+}
+
+/// What a click in the Weeding preview puts in (#5722).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WeedClick {
+    /// Nothing: the preview only zooms and pans.
+    #[default]
+    Off,
+    /// A line across through the click.
+    Across,
+    /// A line up and down through the click.
+    UpDown,
 }
 
 /// Perimeter and Area has nothing to set; its presets are empty.
@@ -613,6 +645,9 @@ pub struct TraceCutState {
     /// and the drawing revision, settings and targets they were found on.
     pub laser_keys: Vec<(String, [u8; 3])>,
     pub laser_keys_of: Option<(u64, tracedraw_tracecut::laser::GroupBy, Vec<ShapeId>)>,
+    /// Opened from the TraceCut panel on one tool: no tool list, the
+    /// settings beside the preview (#5823).
+    pub focused: bool,
 }
 
 /// A zoomed or panned preview: interface points per millimetre and the
@@ -713,6 +748,16 @@ impl App {
         self.dialog = crate::ui::dialogs::Dialog::TraceCut(Box::new(st));
     }
 
+    /// The TraceCut window on `tool` alone, from the TraceCut panel: no
+    /// tool list, the settings beside the preview (#5823).
+    pub fn open_tracecut_tool(&mut self, tool: ToolId) {
+        self.settings.tracecut.tool = tool;
+        self.open_tracecut();
+        if let crate::ui::dialogs::Dialog::TraceCut(st) = &mut self.dialog {
+            st.focused = true;
+        }
+    }
+
     /// The objects the tools work on: the selection, in stacking order
     /// (bottom first); objects picked inside groups come after, in the
     /// order picked.
@@ -782,7 +827,9 @@ impl App {
                     summary,
                 }
             }
-            ToolId::Weeding => Outcome::Changes(Box::new(self.tracecut_weeding(&settings.weeding))),
+            ToolId::Weeding => Outcome::Changes(Box::new(
+                self.tracecut_weeding_with(&settings.weeding, &settings.weed_clicks),
+            )),
             ToolId::Bridges => Outcome::Changes(Box::new(self.tracecut_bridges(&settings.bridges))),
             ToolId::CutOrder => {
                 Outcome::Changes(Box::new(self.tracecut_cut_order(&settings.order)))
@@ -809,6 +856,9 @@ impl App {
             ToolId::Cost => {
                 Outcome::Report(Box::new(self.tracecut_cost(&settings.cost, &settings.time)))
             }
+            ToolId::FindDuplicates if settings.duplicates.shared_edges => Outcome::Changes(Box::new(
+                cut_once(&outlines, clamp(settings.duplicates.tolerance)),
+            )),
             ToolId::FindDuplicates => {
                 let found =
                     cleanup::find_duplicates(&outlines, clamp(settings.duplicates.tolerance));
@@ -1173,6 +1223,72 @@ impl App {
     }
 }
 
+/// Common-line cutting (#6456): the objects' outlines with every stretch
+/// that runs along an edge met earlier left out, so that an edge two parts
+/// share is cut once, and objects repeating earlier ones go. OK adds them
+/// as a group of hairlines, the cut copy; the drawing stays as it is. The
+/// preview draws the copy and marks the shared stretches in a colour of
+/// their own.
+fn cut_once(outlines: &[Vec<BezPath>], tol: f64) -> Changes {
+    let results = cleanup::remove_duplicate_edges(outlines, tol);
+    let mut paths = Vec::new();
+    let mut shared = Vec::new();
+    let mut removed = 0.0;
+    let mut touched = 0usize;
+    for (result, original) in results.iter().zip(outlines) {
+        match result {
+            cleanup::EdgeResult::Unchanged => paths.extend(original.iter().cloned()),
+            cleanup::EdgeResult::Changed {
+                path,
+                removed_length,
+            } => {
+                paths.push(path.clone());
+                // What the copy left out of the outline: the stretches
+                // the cut copy already has.
+                let left = cleanup::remove_duplicate_edges(&[vec![path.clone()], original.clone()], tol);
+                match left.get(1) {
+                    Some(cleanup::EdgeResult::Changed { path, .. }) => shared.push(path.clone()),
+                    _ => shared.extend(original.iter().cloned()),
+                }
+                removed += removed_length;
+                touched += 1;
+            }
+            cleanup::EdgeResult::Removed { removed_length } => {
+                shared.extend(original.iter().cloned());
+                removed += removed_length;
+                touched += 1;
+            }
+        }
+    }
+    let summary = if touched == 0 {
+        tr("tracecut.no_shared_edges")
+    } else {
+        trf(
+            "tracecut.shared_edges_found",
+            &[
+                ("n", &touched.to_string()),
+                ("mm", &format!("{removed:.1}")),
+            ],
+        )
+    };
+    Changes {
+        label: "Cut Shared Edges Once",
+        changes: if touched == 0 || paths.is_empty() {
+            Vec::new()
+        } else {
+            vec![Change::AddGroup {
+                name: "tracecut.cut_once_group",
+                paths: paths.clone(),
+                style: AddStyle::Hairline,
+            }]
+        },
+        preview: paths,
+        scored: shared,
+        summary,
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,6 +1340,55 @@ mod tests {
         assert_eq!(undo.last().copied(), Some("Delete Duplicates"));
         app.undo();
         assert!(app.doc().find_shape(b).is_some());
+    }
+
+    /// Common-line cutting (#6456): two rectangles side by side sharing
+    /// one vertical edge give a cut copy on which that edge is cut once
+    /// (seven sides of 20 mm, not eight), the preview marks the shared
+    /// edge, and the drawing keeps both rectangles closed and whole.
+    #[test]
+    fn shared_edges_are_cut_once_on_a_copy() {
+        let mut app = App::headless();
+        let a = rect(&mut app, 10.0, 10.0, 20.0, 20.0);
+        let b = rect(&mut app, 30.0, 10.0, 20.0, 20.0);
+        app.select(vec![a, b]);
+        let mut settings = ToolSettings::default();
+        assert!(!settings.duplicates.shared_edges, "off unless ticked");
+        // Off, the tool finds no duplicates here, as before.
+        let w = app.tracecut_work_out(ToolId::FindDuplicates, &settings);
+        assert_eq!(w.outcome, Outcome::Duplicates(Vec::new()));
+        settings.duplicates.shared_edges = true;
+        let w = app.tracecut_work_out(ToolId::FindDuplicates, &settings);
+        let Outcome::Changes(c) = &w.outcome else {
+            panic!("changes: {:?}", w.outcome);
+        };
+        let length = |paths: &[BezPath]| -> f64 {
+            paths
+                .iter()
+                .flat_map(|p| p.segments())
+                .map(|s| tracedraw_core::geometry::ParamCurveArclen::arclen(&s, 1e-6))
+                .sum()
+        };
+        assert!((length(&c.preview) - 140.0).abs() < 0.1, "{}", length(&c.preview));
+        assert!((length(&c.scored) - 20.0).abs() < 0.1, "{}", length(&c.scored));
+        let before: usize = app.doc().all_layers().map(|l| l.shapes.len()).sum();
+        assert!(app.tracecut_commit(&w, &settings, None));
+        let after: usize = app.doc().all_layers().map(|l| l.shapes.len()).sum();
+        assert_eq!(after, before + 1, "one group added");
+        for id in [a, b] {
+            let s = app.doc().find_shape(id).expect("kept");
+            assert!(matches!(s.kind, ShapeKind::Rect { .. }), "unchanged");
+        }
+        // Apart, nothing is shared and OK adds nothing.
+        let mut app = App::headless();
+        let a = rect(&mut app, 0.0, 0.0, 10.0, 10.0);
+        let b = rect(&mut app, 30.0, 0.0, 10.0, 10.0);
+        app.select(vec![a, b]);
+        let w = app.tracecut_work_out(ToolId::FindDuplicates, &settings);
+        let Outcome::Changes(c) = &w.outcome else {
+            panic!("changes");
+        };
+        assert!(c.changes.is_empty() && c.scored.is_empty());
     }
 
     #[test]

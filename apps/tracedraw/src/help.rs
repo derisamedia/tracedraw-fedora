@@ -74,8 +74,10 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         }
         Dialog::EditFill(_) => "color/fills#edit-fill",
         Dialog::TableCount(_) => "objects/tables",
-        Dialog::OldCdrVersion { .. } => "get-started/open-and-save#save-as",
-        Dialog::DamagedFile { .. } => "get-started/open-and-save",
+        Dialog::OldCdrVersion { .. } | Dialog::ConfirmCdrOverwrite { .. } => {
+            "get-started/open-and-save#save-as"
+        }
+        Dialog::DamagedFile { .. } | Dialog::OpenDrawingError(_) => "get-started/open-and-save",
         Dialog::NewRangeLayer(_) => "objects/objects-and-layers#range-pages",
         Dialog::LayerProperties(st) if st.use_page_range => "objects/objects-and-layers#range-pages",
         Dialog::RenameLayer { .. }
@@ -156,6 +158,7 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::PictureColors(_) => "color/palettes#using",
         Dialog::ConfirmResetPalette => "color/palettes#document-palette",
         Dialog::NewDocument(_) => "get-started/new-document",
+        Dialog::PixelFiles(_) => "bitmaps/resample-and-straighten#other",
         Dialog::About => "welcome/about-and-updates#about",
         Dialog::GithubOpen(_) => "get-started/github#open",
         Dialog::GithubSave(_) => "get-started/github#save",
@@ -248,6 +251,7 @@ pub fn docker_topic(t: DockerTab) -> &'static str {
         DockerTab::Scripts | DockerTab::External => "customize/scripts",
         DockerTab::Macros => "customize/scripts#macros",
         DockerTab::PrintMerge => "printing/print-merge#docker",
+        DockerTab::TraceCut => "objects/tracecut",
         DockerTab::PixelLayers
         | DockerTab::PixelSelection
         | DockerTab::PixelRetouch
@@ -255,7 +259,12 @@ pub fn docker_topic(t: DockerTab) -> &'static str {
         | DockerTab::PixelEffects
         | DockerTab::PixelImage
         | DockerTab::PixelHistogram
-        | DockerTab::PixelHints => "bitmaps/resample-and-straighten#other",
+        | DockerTab::PixelHints
+        | DockerTab::PixelNavigator
+        | DockerTab::PixelHistory
+        | DockerTab::PixelChannels
+        | DockerTab::PixelColor
+        | DockerTab::PixelInfo => "bitmaps/resample-and-straighten#other",
         DockerTab::Palettes => "color/palettes",
         DockerTab::FillGallery => "color/palettes#palettes-docker",
         DockerTab::Lens => "effects/lens",

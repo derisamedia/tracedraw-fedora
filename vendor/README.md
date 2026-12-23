@@ -103,6 +103,29 @@ change marked `TraceDraw:` in a comment.
   0.5 while pressed. The arithmetic is in `web/pen_pressure.rs`, which
   uses nothing of the crate but egui; TraceDraw's tests include and run
   it (`eframe_web_pen_pressure::tests`).
+- Change: a graphics card lost while the window is open stops the
+  painting, not the program (#5610). egui-wgpu panics when the card
+  gives it no buffer for a frame's shapes ("Failed to create staging
+  buffer for index data"), which is what a lost device answers, with no
+  error reported first. `native/card_lost.rs` keeps a flag the
+  application sets from wgpu's device-lost callback
+  (`eframe::note_card_lost`, read with `eframe::card_is_lost`);
+  `wgpu_integration.rs` paints through `card_lost::painted`, which
+  paints nothing once the flag is set and takes a panic of the painter
+  raised with the flag set as a frame not painted (any other panic goes
+  on), then asks for another frame so that the application's `logic`
+  runs: TraceDraw backs the open drawings up there and starts again
+  (`gpu::start_again_after_card_lost`). TraceDraw's tests include and
+  run the guard (`gpu::eframe_card_lost::tests`).
+- Change: on macOS, a program run from inside an app bundle
+  (`….app/Contents/MacOS/`) no longer sets the application's icon at run
+  time (`native/app_icon.rs`), so the Dock keeps the bundle's own icon.
+  The icon set at run time replaced it while the program was open, and
+  TraceDraw's window icon, drawn edge to edge, looked bigger in the Dock
+  than the bundle's icon shown when the program is closed (#5985). A
+  program run on its own still sets it. The check is in
+  `native/app_bundle.rs`; TraceDraw's tests include and run it
+  (`splash::eframe_app_bundle::tests`).
 - Change: the application can keep a paste shortcut from egui-winit's
   clipboard text read (#1488). egui-winit reads the clipboard as text on
   every Ctrl+V, before the application sees the key. On X11, an owner
@@ -163,13 +186,50 @@ change marked `TraceDraw:` in a comment.
   nobody used it; the failed call had also consumed the context. A
   refused switch now skips that frame (its textures kept) and asks for
   the next one; the resize and immediate-viewport paths skip theirs.
+- Change: on Windows a window kept off the taskbar
+  (`ViewportBuilder::with_taskbar(false)`) is owned by the main window
+  (`native/tool_window.rs`: `note_root` keeps the main window's handle
+  when it is made, `owned` adds `with_owner_window` to the attributes of
+  such a window, in `epi_integration::create_window` and in
+  `glow_integration.rs`'s `initialize_window`) (#6640). TraceDraw keeps
+  its panels' own windows off the taskbar; owned, they come to the front
+  with the main window, stay above it and hide while it is minimized.
+  Unowned, a panel on another monitor stayed behind the programs used in
+  between when the main window was brought back. eframe has no way to
+  name an owner.
 - Drop the copy and the `[patch.crates-io]` entry when the workspace moves
   to egui/eframe 0.37 or later: what holds that back is the egui 0.37
   API migration across the app. The fixed-function painter has no
   upstream counterpart: carry it over, or drop it once no supported card
   needs it.
 
+## egui 0.36.2
+
+- Change: `widgets/button.rs`, the frame a button leaves off while it is
+  not hovered (`Button::selectable` when not selected, and
+  `frame_when_inactive(false)`, the rows of drop-down lists, tabs and
+  menu items) keeps the room its stroke and outer margin take, drawn in
+  no colour (#6328). The frame's inner margin already leaves out the
+  width of its stroke, so without the stroke such a button was that
+  width smaller on each side than while hovered, grew as the pointer
+  came over it, and pushed the rows and buttons after it along.
+  TraceDraw's test `rows_framed_only_under_the_pointer_keep_their_place`
+  (`apps/tracedraw/src/ui/propbar.rs`) runs it. The licence texts, which
+  the published crate leaves out, are egui's `LICENSE-MIT` and
+  `LICENSE-APACHE` at tag 0.36.2, as for eframe.
+- Upstream: drop the copy when moving to egui 0.37 or later, after
+  checking that the test still passes there.
+
 ## winit 0.30.13
+
+- Change: Linux touchpad pinches emit the existing `PinchGesture` event for
+  each change of scale. X11 negotiates XInput 2.4 before subscribing to
+  pinch events. Wayland binds the pointer gestures protocol when
+  available. Both use `pinch_scale.rs` to convert absolute scales into
+  the increments expected by egui.
+- Change: Wayland emits pixel movement as a moved event even when the
+  compositor delivers it with the start or end of a scroll. Consumers
+  can track the scroll's phase and still receive the full movement.
 
 - Change: a graphics tablet's pen reports its pressure on X11 and macOS
   (#850). winit 0.30 carries pen pressure on Windows only, as a
@@ -496,3 +556,29 @@ change marked `TraceDraw:` in a comment.
   program was ended at once with "panic in a function that cannot
   unwind" and the drawing was lost (#4017, #4042). One event left out
   (a redraw, a pointer move) costs nothing next to that.
+- Change: Windows, a `WM_CHAR` that no key press came before reaches
+  the program as text (`platform_impl/windows/keyboard.rs`,
+  `orphan_char`). Typing programs for fonts made before Unicode post
+  their letters so; winit dropped every such character because it found
+  no key event to attach it to, and those letters never appeared
+  (#5889). The character comes as a key event with an unknown key and
+  only its text, so it types and never runs a shortcut; surrogate pairs
+  are joined and control characters left out.
+- Change: Windows, a `WM_CHAR` of a backspace (0x08) that no key press
+  came before is a press and release of Backspace
+  (`platform_impl/windows/keyboard.rs`, `orphan_backspace`), as a system
+  edit box takes it. The typing programs of #5889 take a letter back so
+  to put a vowel sign or half letter in its place; it was left out as a
+  control character and the letters stayed in keyed order (#6427).
+- Change: Windows, such a backspace character that comes within 50 ms
+  of a press of Backspace is that press's own translation, come in after
+  one the typing program posted for it: it is left out, so the press
+  takes back one letter, not two (`back_down` in `keyboard.rs`, #6894).
+- Change: Windows, a borderless full-screen window (F9's full-screen
+  preview) is one pixel taller than its monitor (`BORDERLESS_EXTRA` in
+  `platform_impl/windows/window.rs`, used again where `WM_WINDOWPOSCHANGING`
+  keeps it on its monitor). A window that matched the monitor exactly
+  was taken by some graphics drivers for an exclusive full-screen game:
+  the display switched mode, the screen flickered, Print Screen took a
+  black picture, and a black band stayed above the menus after the
+  preview closed (#6206, #5409).

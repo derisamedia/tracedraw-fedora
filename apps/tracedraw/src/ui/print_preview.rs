@@ -595,6 +595,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     {
                         print_one = true;
                     }
+                    // A print on its way says so here, beside the buttons
+                    // that sent it, with how far it is (#6479): nothing in
+                    // the preview showed a click on Print had done
+                    // anything, so it was clicked again.
+                    if app.print_job.is_some() || !app.print_jobs_before.is_empty() {
+                        ui.spinner();
+                        ui.label(&app.status);
+                    }
                     ui.separator();
                     // With separations, each plate of a sheet is a page of
                     // its own after the sheet, as it prints (#2379).
@@ -778,6 +786,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let has_selection = !app.selection.is_empty();
     let widest = (ui.max_rect().width() * 0.5).max(OPTIONS_MIN);
     let need = pv.options_need.clamp(OPTIONS_MIN, widest);
+    // Its edge dragged past its narrowest width leaves it at that width:
+    // the drag does not put the options away, only Show Options does
+    // (#6579: they went, and the panel looked lost). So what the panel
+    // does with this copy is not kept.
     let mut options_open = pv.options;
     let tabs = app.settings.print_preview_tabs;
     let panel = egui::Panel::left(PREVIEW_OPTIONS)
@@ -900,9 +912,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         }
                     };
                     let st = &mut pv.st;
+                    // The two columns of the marks share one width in both
+                    // grids, so the rows under Crop marks' fields line up
+                    // with those above.
+                    let column = ((ui.available_width() - 16.0) / 2.0).max(0.0);
                     egui::Grid::new("print_preview_marks")
                         .num_columns(2)
                         .spacing([16.0, 4.0])
+                        .min_col_width(column)
                         .show(ui, |ui| {
                             // The bleed limit beside its box, the value the
                             // Print dialog's Bleed limit sets (#1653).
@@ -919,6 +936,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             });
                             ui.checkbox(&mut st.crop_marks, tr("dialog.crop_marks"));
                             ui.end_row();
+                        });
+                    // The crop marks' length, gap and width right under
+                    // their box (#5862): they came after every other mark,
+                    // several rows below it.
+                    crate::ui::dialogs::crop_mark_fields(ui, st);
+                    egui::Grid::new("print_preview_marks_more")
+                        .num_columns(2)
+                        .spacing([16.0, 4.0])
+                        .min_col_width(column)
+                        .show(ui, |ui| {
                             // Objects run past the pages but Bleed is off: the
                             // print cuts them at the page edge, where the crop
                             // marks are, so the marks seem to sit on their
@@ -959,7 +986,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 .rich_tip(tr("print.reverse_order_tip"));
                             ui.end_row();
                         });
-                    crate::ui::dialogs::crop_mark_fields(ui, st);
                     if st.page_info {
                         ui.checkbox(&mut pv.move_info, tr("print.move_info"));
                     }
@@ -1151,12 +1177,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // A row wider than the panel (a longer language, a setting shown):
     // the panel takes its width from the next frame on, this frame not
     // shown, so nothing is drawn cut.
-    pv.options = options_open;
     if let Some(panel) = &panel {
         let scroll = &panel.inner;
         let chrome = panel.response.rect.width() - scroll.inner_rect.width();
         let want = scroll.content_size.x + chrome;
-        if scroll.content_size.x > scroll.inner_rect.width() + 0.5 && want > pv.options_need + 0.5 {
+        // While its edge is dragged the panel goes where the hand puts it,
+        // narrower too: the rows, laid out at the wider width a moment
+        // before, read wider than they need and kept it from shrinking
+        // (#6734).
+        let resizing = ctx.is_being_dragged(egui::Id::new(PREVIEW_OPTIONS).with("__resize"));
+        if resizing {
+            pv.options_need = pv.options_need.min(panel.response.rect.width());
+        } else if scroll.content_size.x > scroll.inner_rect.width() + 0.5 && want > pv.options_need + 0.5 {
             pv.options_need = want;
             if want <= widest {
                 ctx.request_discard("print preview options wider");
@@ -2908,6 +2940,47 @@ mod tests {
         assert!(at(&tr("print.printer")).is_some_and(|p| p.y < all_pages.y));
     }
 
+    /// A print on its way says so beside the Print buttons, with how far
+    /// it is, and stops saying so once it is out (#6479): before, the
+    /// preview showed nothing after a click on Print.
+    #[test]
+    fn a_print_on_its_way_says_so_in_the_preview() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.print_preview = Some(PrintPreview::new(PrintState::default()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.print_job = Some(rx);
+        app.status = "Sending sheet 1 of 3".into();
+        let shown = |app: &mut App| -> bool {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| show(app, ui),
+            );
+            out.textures_delta.clear();
+            fn walk(s: &egui::Shape, found: &mut bool) {
+                match s {
+                    egui::Shape::Text(t) => *found |= t.galley.text() == "Sending sheet 1 of 3",
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, found)),
+                    _ => {}
+                }
+            }
+            let mut found = false;
+            out.shapes.iter().for_each(|c| walk(&c.shape, &mut found));
+            found
+        };
+        assert!(shown(&mut app), "the print on its way is told");
+        tx.send(Ok("Printed".into())).expect("sent");
+        app.poll_print_job();
+        app.status = "Sending sheet 1 of 3".into();
+        assert!(!shown(&mut app), "not once it is out");
+    }
+
     /// Transform's corner handles keep the page's proportions: both
     /// stretches grow by the one factor and the opposite corner stays
     /// put; a side handle stretches its axis alone. A corner stretched
@@ -3231,6 +3304,119 @@ mod tests {
         assert!(app.print_preview.is_some());
     }
 
+    /// #6734: the options panel widened by its edge shrinks again when
+    /// the edge is dragged back, down to its narrowest width; it could
+    /// only grow.
+    #[test]
+    fn the_options_panel_widened_can_be_made_narrower_again() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.print_preview(None);
+        let run = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| show(app, ui),
+            );
+            out.textures_delta.clear();
+        };
+        for _ in 0..3 { run(&mut app, Vec::new()); }
+        let id = egui::Id::new(PREVIEW_OPTIONS);
+        let rect = || egui::containers::panel::PanelState::load(&ctx, id).map(|s| s.outer_rect).expect("state");
+        let drag = |app: &mut App, dx: f32| {
+            let edge = egui::pos2(rect().right() - 2.0, 450.0);
+            let to = edge + egui::vec2(dx, 0.0);
+            run(app, vec![egui::Event::PointerMoved(edge)]);
+            run(app, vec![egui::Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+            for k in 1..=6 { run(app, vec![egui::Event::PointerMoved(edge + (to - edge) * (k as f32 / 6.0))]); }
+            run(app, vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+            for _ in 0..5 { run(app, Vec::new()); }
+        };
+        let start = rect().width();
+        drag(&mut app, 200.0);
+        let wide = rect().width();
+        assert!(wide > start + 150.0, "{start} -> {wide}");
+        drag(&mut app, -150.0);
+        let back = rect().width();
+        assert!(back < wide - 120.0, "{wide} -> {back}");
+        // Not past its narrowest width.
+        drag(&mut app, -400.0);
+        assert!((rect().width() - start).abs() < 1.0, "{start} -> {}", rect().width());
+    }
+
+
+    /// The options' edge dragged far to the left stops at the panel's
+    /// narrowest width: the panel stays, it did not go away (#6579).
+    #[test]
+    fn the_options_panel_dragged_narrow_stays_shown() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.print_preview(None);
+        let run = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| show(app, ui),
+            );
+            out.textures_delta.clear();
+        };
+        for _ in 0..3 {
+            run(&mut app, Vec::new());
+        }
+        let id = egui::Id::new(PREVIEW_OPTIONS);
+        let rect = || {
+            egui::containers::panel::PanelState::load(&ctx, id)
+                .map(|s| s.outer_rect)
+                .expect("the panel's state")
+        };
+        let edge = egui::pos2(rect().right() - 2.0, 450.0);
+        let to = egui::pos2(rect().left() + 5.0, 450.0);
+        run(&mut app, vec![egui::Event::PointerMoved(edge)]);
+        run(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: edge,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for k in 1..=8 {
+            run(
+                &mut app,
+                vec![egui::Event::PointerMoved(
+                    edge + (to - edge) * (k as f32 / 8.0),
+                )],
+            );
+        }
+        run(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..30 {
+            run(&mut app, Vec::new());
+        }
+        let pv = app.print_preview.as_ref().expect("open");
+        assert!(pv.options, "the options were dragged away");
+        assert!(rect().width() >= OPTIONS_MIN - 1.0, "{:?}", rect());
+    }
+
     /// On a phone, upright and on its side, Close shows inside the screen
     /// with a destination name as long as Android's print service, and
     /// nothing of the top bar runs past the screen's right edge (#2666:
@@ -3305,7 +3491,7 @@ mod tests {
         let size = crate::splash::DEFAULT_SIZE;
         for code in [
             "en", "es", "pt-BR", "fr", "de", "it", "nl", "pl", "cs", "ru", "tr", "id", "ar", "hi",
-            "bn", "ja", "zh-CN", "zh-TW", "lo", "vi", "eo",
+            "bn", "ja", "ko", "zh-CN", "zh-TW", "lo", "vi", "eo",
         ] {
             crate::i18n::with_thread_language(code, || {
                 let ctx = crate::theme::ui_context();
@@ -3464,6 +3650,42 @@ mod tests {
         assert!(at("dialog.print_bleed").y > at("dialog.fit_to_page").y);
         assert!(at("dialog.mirror").y > at("print.densitometer").y);
         assert!(at("print.grayscale").y > at("dialog.mirror").y);
+    }
+
+    /// #5862: with Crop marks ticked, its length, gap and width come
+    /// right under the box, before Registration marks; they came after
+    /// every other mark, several rows below it. The marks below keep the
+    /// columns of those above.
+    #[test]
+    fn the_crop_mark_fields_come_under_crop_marks() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.print_preview(None);
+        if let Some(pv) = app.print_preview.as_mut() {
+            pv.st.looking_for_printers = false;
+            pv.st.crop_marks = true;
+        }
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            texts = frame_texts(&mut app, &ctx, egui::vec2(1400.0, 900.0));
+        }
+        let at = |key: &str| {
+            let label = tr(key);
+            texts
+                .iter()
+                .find(|(t, _)| *t == label)
+                .map(|(_, r)| r.left_top())
+                .unwrap_or_else(|| panic!("{key} shown"))
+        };
+        let (crop, length) = (at("dialog.crop_marks"), at("print.crop_length"));
+        let registration = at("dialog.registration_marks");
+        assert!(
+            length.y > crop.y && length.y < registration.y,
+            "{length:?} between {crop:?} and {registration:?}"
+        );
+        assert!((registration.x - at("dialog.print_bleed").x).abs() < 2.0);
+        assert!((at("print.color_bars").x - crop.x).abs() < 2.0);
     }
 
     /// The bleed limit is set beside Bleed, before Crop marks, and is the

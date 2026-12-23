@@ -38,7 +38,8 @@ cfb = "0.15"
 # the text layout uses.
 unicode-bidi = "0.3"
 encoding_rs.workspace = true
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# GIF and WebP: pictures of those kinds in SVG files (#5651).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 # The raw inks of a CMYK JPEG in a PDF, which the image decoder above
 # turns into RGB as if they were stored inverted (#2322).
 zune-jpeg = "0.5"
@@ -56,6 +57,16 @@ getrandom = "0.3"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[target.'cfg(all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos", windows)))'.dependencies]
+bytes = "1"
+memmap2 = "0.9"
+
+[target.'cfg(all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos")))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(all(target_pointer_width = "64", windows))'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 # The round trip of Hindi through a PDF lays text out with the real text

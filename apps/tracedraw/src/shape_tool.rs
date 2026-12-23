@@ -110,10 +110,19 @@ impl App {
         };
     }
 
+    /// Whether node tracking (Options > Display) takes a press at `p`
+    /// (page space) for a node: it is on, one object is selected and `p`
+    /// is on one of its nodes. With several objects selected a drag moves
+    /// them all, wherever it begins: begun on a node, it pulled that node
+    /// out of its curve instead (#5687).
+    pub(crate) fn tracks_node_at(&self, p: Point) -> bool {
+        self.settings.node_tracking && self.selection.len() == 1 && self.node_at(p).is_some()
+    }
+
     /// Node tracking (Options > Display): a press with the Pick tool on a
     /// node of a selected curve chooses that node and starts dragging it.
     pub(crate) fn start_tracked_node_drag(&mut self, p: Point) -> bool {
-        if !self.settings.node_tracking {
+        if !self.tracks_node_at(p) {
             return false;
         }
         let Some(hit) = self.node_at(p) else {
@@ -541,6 +550,7 @@ impl App {
             start,
             single,
             chosen,
+            others,
             begun,
             mut turn,
         } = self.drag.clone()
@@ -581,16 +591,41 @@ impl App {
             )
             .map(|kind| Command::SetShapeKind { shape, kind }),
         };
+        // A chosen corner dragged: the corners chosen on the other
+        // rectangles change by the same amount (#6163).
+        let mut cmds: Vec<Command> = cmd.into_iter().collect();
+        if let (
+            crate::kind_nodes::KindNode::Corner { corner, .. },
+            Some(Command::SetShapeKind { kind, .. }),
+        ) = (node, cmds.first())
+        {
+            if !ctrl && chosen.get(corner).copied().unwrap_or(false) && !others.is_empty() {
+                let mut moved = (*start).clone();
+                moved.kind = kind.clone();
+                let radius = |s: &tracedraw_core::Shape| {
+                    s.drawn_page_corners()
+                        .map(|c| c.radii[corner])
+                        .unwrap_or(0.0)
+                };
+                let delta = radius(&moved) - radius(&start);
+                for o in &others {
+                    let mine = crate::kind_nodes::chosen_of(&self.rect_corners_selected, o.id);
+                    if let Some(kind) = crate::kind_nodes::corners_grown(o, mine, delta) {
+                        cmds.push(Command::SetShapeKind { shape: o.id, kind });
+                    }
+                }
+            }
+        }
         // One undo step for the whole drag, begun by the first step that
         // changes something (a step that changed nothing must not fold
         // the drag into the step before it).
-        let ran = match cmd {
-            Some(cmd) if begun => self.engine.amend(&cmd).is_ok(),
-            Some(cmd) => self
-                .engine
-                .run_with_label(&cmd, crate::kind_nodes::label_for(&start, Some(node)))
-                .is_ok(),
-            None => false,
+        let label = crate::kind_nodes::label_for(&start, Some(node));
+        let ran = match cmds.len() {
+            0 => false,
+            1 if begun => self.engine.amend(&cmds[0]).is_ok(),
+            1 => self.engine.run_with_label(&cmds[0], label).is_ok(),
+            _ if begun => self.engine.amend_batch(label, &cmds).is_ok(),
+            _ => self.engine.run_batch(label, &cmds).is_ok(),
         };
         self.drag = Drag::KindNode {
             shape,
@@ -598,6 +633,7 @@ impl App {
             start,
             single,
             chosen,
+            others,
             begun: begun || ran,
             turn,
         };
@@ -752,12 +788,28 @@ impl App {
                 let single = crate::kind_nodes::single_corner(node, mods.ctrl);
                 let chosen =
                     crate::kind_nodes::chosen_corners(&self.rect_corners_selected, &s, node);
+                // The other rectangles with chosen corners change along
+                // with this one when a chosen corner is dragged (#6163).
+                let others: Vec<tracedraw_core::Shape> = if chosen.iter().any(|c| *c) {
+                    let mut ids: Vec<tracedraw_core::ShapeId> = Vec::new();
+                    for &(id, _) in &self.rect_corners_selected {
+                        if id != s.id && !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                    ids.into_iter()
+                        .filter_map(|id| self.doc().find_shape(id).cloned())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 self.drag = Drag::KindNode {
                     shape: s.id,
                     node,
                     start: Box::new(s),
                     single,
                     chosen,
+                    others,
                     begun: false,
                     turn: 0.0,
                 };
@@ -1013,12 +1065,26 @@ impl App {
                     from,
                     begun,
                 } => {
+                    // Stretch and Scale: the handle's point of the box
+                    // goes with the pointer and snaps as a node does, to
+                    // the other objects, so the chosen nodes can be
+                    // stretched exactly onto another object's edge or
+                    // node (#6040).
+                    let (grabbed, to) = if self.node_transform
+                        == crate::node_edit::NodeTransformMode::StretchScale
+                    {
+                        let at = crate::node_edit::handle_point(handle, bounds);
+                        let edited: Vec<ShapeId> = start.iter().map(|c| c.shape).collect();
+                        (at, self.snap_point_excluding(p - (from - at), &edited))
+                    } else {
+                        (from, p)
+                    };
                     let a = crate::node_edit::handle_transform(
                         self.node_transform,
                         handle,
                         bounds,
-                        from,
-                        p,
+                        grabbed,
+                        to,
                         mods.shift,
                     );
                     self.note_node_drag_step(begun);
@@ -1388,7 +1454,7 @@ impl App {
             let reach = self
                 .doc()
                 .find_shape(*id)
-                .map(|s| crate::interaction::outline_reach(s, t))
+                .map(|s| self.hit_outline_reach(s, t))
                 .unwrap_or(0.0);
             // Measured on the page, as the nodes are.
             if let Some((i, tt, d)) = nodes::nearest_segment(&(t * path), p) {
@@ -1422,7 +1488,7 @@ impl App {
             else {
                 continue;
             };
-            let reach = crate::interaction::outline_reach(s, parent * s.transform);
+            let reach = self.hit_outline_reach(s, parent * s.transform);
             if let Some((_, _, d)) = nodes::nearest_segment(&((parent * s.transform) * path), p) {
                 if d <= tol + reach {
                     return Some(id);
@@ -2089,22 +2155,34 @@ impl App {
         self.choose_nodes_at(&spots);
     }
 
+    /// Close Curve: with nodes chosen, the open subpaths that hold them;
+    /// with none, every open subpath of the curves being edited. A curve
+    /// combined of several open curves closes each of them; only its
+    /// first one closed before (#5649).
     pub fn close_selected_curves(&mut self) {
-        let ids: Vec<ShapeId> = if self.node_selection.is_empty() {
-            self.node_targets()
+        let mut chosen: Vec<(ShapeId, Option<Vec<usize>>)> = Vec::new();
+        if self.node_selection.is_empty() {
+            chosen.extend(self.node_targets().into_iter().map(|id| (id, None)));
         } else {
-            self.node_selection.iter().map(|(id, _)| *id).collect()
-        };
+            for (id, index) in &self.node_selection {
+                match chosen.iter_mut().find(|(c, _)| c == id) {
+                    Some((_, Some(v))) => v.push(*index),
+                    Some(_) => {}
+                    None => chosen.push((*id, Some(vec![*index]))),
+                }
+            }
+        }
         let mut cmds = Vec::new();
-        for id in ids {
+        for (id, indices) in chosen {
             if let Some((path, _, _)) = self.path_of(id) {
-                let np = nodes::close_subpath(&path, 0);
+                let np = nodes::close_subpaths(&path, indices.as_deref());
+                if np.elements().len() == nodes::normalize(&path).elements().len() {
+                    continue;
+                }
+                let closed = nodes::all_closed(&np);
                 cmds.push(Command::SetShapeKind {
                     shape: id,
-                    kind: ShapeKind::Path {
-                        path: np,
-                        closed: true,
-                    },
+                    kind: ShapeKind::Path { path: np, closed },
                 });
             }
         }
@@ -2394,6 +2472,9 @@ impl App {
     pub fn toggle_object_hinting(&mut self) {
         let ids = self.selection.clone();
         let all_on = ids.iter().all(|id| self.object_hinted(*id));
+        // One step for the whole selection, the move onto the pixel grid
+        // with it: it was a step an object and another for the move.
+        let mark = self.engine.begin_group();
         for id in &ids {
             let Some(s) = self.doc().find_shape(*id).cloned() else {
                 continue;
@@ -2408,6 +2489,7 @@ impl App {
         if !all_on {
             self.align_shapes_to_pixel_grid(&ids);
         }
+        self.engine.end_group(mark, "Object Hinting");
     }
 
     /// Re-align hinted objects among `ids` (after a transform).
@@ -3098,6 +3180,7 @@ mod eraser_tests {
     #[test]
     fn a_clip_frame_under_the_pointer_is_erased_and_one_erased_away_goes() {
         let mut app = App::headless();
+        app.settings.treat_all_filled = true;
         let id = clip_frame(&mut app);
         app.select(Vec::new());
         app.eraser_width = 4.0;

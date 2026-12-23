@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 pub mod text_outline {
     use super::{ParagraphStyle, TextAlign, TextOnPath, TextSpan};
     use crate::geometry::BezPath;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
 
     /// Everything the text engine needs to lay out one text object.
     pub struct TextRequest<'a> {
@@ -25,15 +25,89 @@ pub mod text_outline {
         pub on_path: Option<&'a TextOnPath>,
     }
 
+    impl<'a> TextRequest<'a> {
+        pub fn from_kind(kind: &'a super::ShapeKind) -> Option<Self> {
+            let super::ShapeKind::Text { spans, frame, align, para, on_path, .. } = kind else {
+                return None;
+            };
+            Some(Self { spans, frame: *frame, align: *align, para, on_path: on_path.as_ref() })
+        }
+    }
+
+    /// An outline lookup key for the same immutable text request.
+    #[derive(Clone, Copy)]
+    pub struct PreparedKey {
+        key: u128,
+        tab_step: u64,
+    }
+
+    type Keyer = fn(&TextRequest, u64) -> u128;
+    type PreparedOutliner = fn(&TextRequest, u128) -> BezPath;
+    type PreparedBounder = fn(&TextRequest, u128) -> Option<crate::geometry::Rect>;
+
+    struct PreparedLookups {
+        key: Keyer,
+        outline: PreparedOutliner,
+        bounds: PreparedBounder,
+    }
+
+    static PREPARED: OnceLock<PreparedLookups> = OnceLock::new();
+
+    pub fn set_prepared(key: Keyer, outline: PreparedOutliner, bounds: PreparedBounder) {
+        let _ = PREPARED.set(PreparedLookups { key, outline, bounds });
+    }
+
+    pub fn prepare_key(req: &TextRequest) -> Option<PreparedKey> {
+        let lookups = PREPARED.get()?;
+        let tab_step = super::default_tab_step().to_bits();
+        Some(PreparedKey { key: (lookups.key)(req, tab_step), tab_step })
+    }
+
+    fn prepared_lookup(key: Option<PreparedKey>) -> Option<(&'static PreparedLookups, u128)> {
+        let key = key?;
+        if key.tab_step != super::default_tab_step().to_bits() {
+            return None;
+        }
+        Some((PREPARED.get()?, key.key))
+    }
+
     type Outliner = fn(&TextRequest) -> BezPath;
-    static OUTLINER: OnceLock<Outliner> = OnceLock::new();
+    type SharedOutliner = fn(&TextRequest) -> Arc<BezPath>;
+
+    enum OutlineProvider {
+        Owned(Outliner),
+        Shared(SharedOutliner),
+    }
+
+    static OUTLINER: OnceLock<OutlineProvider> = OnceLock::new();
 
     pub fn set(f: Outliner) {
-        let _ = OUTLINER.set(f);
+        let _ = OUTLINER.set(OutlineProvider::Owned(f));
+    }
+
+    /// Register an outliner that can lend the cached path to a renderer.
+    pub fn set_shared(f: SharedOutliner) {
+        let _ = OUTLINER.set(OutlineProvider::Shared(f));
     }
 
     pub fn outline(req: &TextRequest) -> Option<BezPath> {
-        OUTLINER.get().map(|f| f(req))
+        Some(match OUTLINER.get()? {
+            OutlineProvider::Owned(read) => read(req),
+            OutlineProvider::Shared(read) => read(req).as_ref().clone(),
+        })
+    }
+
+    /// Read the engine's cached outline without making an owned path.
+    pub fn shared_outline(req: &TextRequest) -> Option<Arc<BezPath>> {
+        let OutlineProvider::Shared(read) = OUTLINER.get()? else { return None; };
+        Some(read(req))
+    }
+
+    pub fn outline_with_key(req: &TextRequest, key: Option<PreparedKey>) -> Option<BezPath> {
+        if let Some((lookups, key)) = prepared_lookup(key) {
+            return Some((lookups.outline)(req, key));
+        }
+        outline(req)
     }
 
     type Bounder = fn(&TextRequest) -> Option<crate::geometry::Rect>;
@@ -57,6 +131,16 @@ pub mod text_outline {
     /// asked for its outline a second time (#4952).
     pub fn measured_bounds(req: &TextRequest) -> Option<Option<crate::geometry::Rect>> {
         BOUNDER.get().map(|f| f(req))
+    }
+
+    pub(super) fn bounds_with_key(
+        req: &TextRequest,
+        key: Option<PreparedKey>,
+    ) -> Option<crate::geometry::Rect> {
+        if let Some((lookups, key)) = prepared_lookup(key) {
+            return (lookups.bounds)(req, key);
+        }
+        bounds(req)
     }
 
     /// One laid-out line: the characters it holds (indexes in the
@@ -372,8 +456,28 @@ pub fn text_backgrounds(kind: &ShapeKind) -> Vec<(Rect, Fill)> {
             Affine::IDENTITY
         };
     let mut out: Vec<(Rect, Fill)> = frame_bg.into_iter().collect();
+    span_backgrounds(spans, &lines, to_local, &mut out);
+    out
+}
+
+/// The rectangles behind the painted characters of `spans` laid out in
+/// `lines`, in local space by `to_local`, added to `out` in the order of
+/// the spans and lines.
+fn span_backgrounds(
+    spans: &[TextSpan],
+    lines: &[text_outline::Line],
+    to_local: Affine,
+    out: &mut Vec<(Rect, Fill)>,
+) {
     let mut stretches = Vec::new();
     let mut span_start = 0usize;
+    // Lines in order, each starting where none before it ends, let a span
+    // look only at the lines it can reach (#6081: every span checked
+    // every line, 5 million checks for 5,000 painted letters on 1,000
+    // lines); others are all looked at.
+    let ordered = lines
+        .windows(2)
+        .all(|w| w[0].start_char <= w[0].end_char && w[0].end_char <= w[1].start_char);
     for sp in spans {
         let n = sp.char_count();
         let (from, to) = (span_start, span_start + n);
@@ -381,7 +485,14 @@ pub fn text_backgrounds(kind: &ShapeKind) -> Vec<(Rect, Fill)> {
         let Some(fill) = &sp.background else {
             continue;
         };
-        for line in &lines {
+        let reach: &[text_outline::Line] = if ordered {
+            let first = lines.partition_point(|l| l.end_char <= from);
+            let last = first + lines[first..].partition_point(|l| l.start_char < to);
+            &lines[first..last]
+        } else {
+            lines
+        };
+        for line in reach {
             let a = from.max(line.start_char);
             let b = to.min(line.end_char);
             if b <= a {
@@ -397,11 +508,10 @@ pub fn text_backgrounds(kind: &ShapeKind) -> Vec<(Rect, Fill)> {
                     x1,
                     line.baseline + line.ascent,
                 );
-                out.push(((to_local * r.to_path(0.01)).bounding_box(), fill.clone()));
+                out.push((to_local.transform_rect_bbox(r), fill.clone()));
             }
         }
     }
-    out
 }
 
 /// Paragraph text as one artistic text a laid-out line, each placed where
@@ -412,6 +522,18 @@ pub fn text_backgrounds(kind: &ShapeKind) -> Vec<(Rect, Fill)> {
 /// `None` for other shapes or without a text engine. Formats that hold no
 /// frames use it to keep the look.
 pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
+    paragraph_lines_with_align(kind, false)
+}
+
+/// Like [`paragraph_lines`], keeping `Center` and `Right` alignment on
+/// untabbed horizontal lines by placing each line's origin at its centre or
+/// right edge. Formats that fall back to artistic lines use this so
+/// centred and right-aligned text keeps its alignment in other readers.
+pub fn paragraph_lines_preserving_align(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
+    paragraph_lines_with_align(kind, true)
+}
+
+fn paragraph_lines_with_align(kind: &ShapeKind, preserve_align: bool) -> Option<Vec<ShapeKind>> {
     let ShapeKind::Text {
         spans,
         origin,
@@ -443,9 +565,19 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
     } else {
         frame.height
     };
+    let para_ranges = (preserve_align && !para.vertical)
+        .then(|| crate::paragraphs::paragraph_ranges(spans));
+    let para_styles = (preserve_align && !para.vertical)
+        .then(|| crate::paragraphs::paragraph_styles(spans, *align, para));
+    let art_para = ParagraphStyle {
+        first_line_indent: 0.0,
+        left_indent: 0.0,
+        right_indent: 0.0,
+        ..para.clone()
+    };
     let mut out = Vec::new();
     // Each line's parts between tabs, with where each starts (#1852).
-    let mut pieces = Vec::new();
+    let mut pieces: Vec<(Vec<TextSpan>, f64, f64, TextAlign)> = Vec::new();
     for line in &lines {
         // Below the frame: overflow, shown in the next linked frame or not
         // at all. The columns of left to right vertical text are placed
@@ -484,24 +616,75 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
         if !para.vertical && parts.len() > 1 {
             let tabs = paragraph_tabs(spans, *align, para, line.start_char);
             for &(_, b) in &parts[..parts.len() - 1] {
-                if let Some(leader) = tab_leader_piece(&piece, line, b, &tabs) {
-                    pieces.push(leader);
+                if let Some((lspans, lx, lb)) = tab_leader_piece(&piece, line, b, &tabs) {
+                    pieces.push((lspans, lx, lb, TextAlign::Left));
                 }
             }
         }
+        let line_align = match (&para_ranges, &para_styles) {
+            (Some(ranges), Some(styles)) if parts.len() == 1 => {
+                let idx = ranges
+                    .iter()
+                    .position(|(a, b)| line.start_char >= *a && line.start_char <= *b)
+                    .unwrap_or(0);
+                match styles.get(idx).map(|(a, _)| *a).unwrap_or(*align) {
+                    a @ (TextAlign::Center | TextAlign::Right) => a,
+                    _ => TextAlign::Left,
+                }
+            }
+            _ => TextAlign::Left,
+        };
+        let untabbed = parts.len() == 1;
         for (a, b) in parts {
             let (_, tail) = split_spans_at(&piece, a);
             let (mut part, _) = split_spans_at(&tail, b - a);
             part.retain(|sp| !sp.text.is_empty());
-            let x = if a == 0 {
+            let left_x = if a == 0 {
                 line.x
             } else {
                 line.edges.get(a).copied().unwrap_or(line.x)
             };
-            pieces.push((part, x, line.baseline));
+            let mut part_align = if untabbed {
+                line_align
+            } else {
+                TextAlign::Left
+            };
+            let mut x = left_x;
+            if matches!(part_align, TextAlign::Center | TextAlign::Right)
+                && !part.iter().all(|sp| sp.text.trim().is_empty())
+            {
+                let dx = text_outline::lines(&text_outline::TextRequest {
+                    spans: &part,
+                    frame: None,
+                    align: part_align,
+                    para: &art_para,
+                    on_path: None,
+                })
+                .and_then(|ls| ls.first().map(|l| l.x))
+                .filter(|lx| *lx < -1e-6);
+                if let Some(lx) = dx {
+                    x = left_x - lx;
+                } else {
+                    let kept = line_chars
+                        .iter()
+                        .rposition(|c| !matches!(c, ' ' | '\u{3000}' | '\n' | '\r' | '\u{2028}'))
+                        .map_or(0, |i| i + 1);
+                    if let Some(&end_x) = line.edges.get(kept) {
+                        let width = (end_x - left_x).max(0.0);
+                        x = match part_align {
+                            TextAlign::Center => left_x + width / 2.0,
+                            TextAlign::Right => left_x + width,
+                            _ => left_x,
+                        };
+                    } else {
+                        part_align = TextAlign::Left;
+                    }
+                }
+            }
+            pieces.push((part, x, line.baseline, part_align));
         }
     }
-    for (piece, x, baseline) in pieces {
+    for (piece, x, baseline, piece_align) in pieces {
         if piece.iter().all(|sp| sp.text.trim().is_empty()) {
             continue;
         }
@@ -509,13 +692,8 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
             spans: piece,
             origin: to_local * Point::new(x, baseline),
             frame: None,
-            align: TextAlign::Left,
-            para: ParagraphStyle {
-                first_line_indent: 0.0,
-                left_indent: 0.0,
-                right_indent: 0.0,
-                ..para.clone()
-            },
+            align: piece_align,
+            para: art_para.clone(),
             on_path: None,
         });
     }
@@ -1984,6 +2162,64 @@ pub fn spans_char_count(spans: &[TextSpan]) -> usize {
     spans.iter().map(TextSpan::char_count).sum()
 }
 
+/// A paragraph text's spans with a line break (U+2028, Shift+Enter) where
+/// its frame wraps a line, so the same text out of the frame (Convert to
+/// Artistic Text) keeps its lines (#6901: it ran on in one long line).
+/// The space a line was wrapped at becomes the break. `None` for other
+/// shapes, vertical text, text on a path or without a text engine.
+pub fn spans_broken_at_wrapped_lines(kind: &ShapeKind) -> Option<Vec<TextSpan>> {
+    let ShapeKind::Text {
+        spans,
+        frame: Some(frame),
+        align,
+        para,
+        on_path: None,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    if para.vertical {
+        return None;
+    }
+    let lines = text_outline::lines(&text_outline::TextRequest {
+        spans,
+        frame: Some(*frame),
+        align: *align,
+        para,
+        on_path: None,
+    })?;
+    let chars: Vec<char> = spans.iter().flat_map(|sp| sp.text.chars()).collect();
+    // Where a wrapped line starts: not after a paragraph's end or a break.
+    let breaks: std::collections::BTreeSet<usize> = lines
+        .iter()
+        .skip(1)
+        .map(|l| l.start_char)
+        .filter(|&i| i > 0 && i < chars.len() && !matches!(chars[i - 1], '\n' | '\r' | '\u{2028}'))
+        .collect();
+    if breaks.is_empty() {
+        return Some(spans.clone());
+    }
+    let mut out = spans.clone();
+    let mut i = 0usize;
+    for sp in &mut out {
+        let mut text = String::with_capacity(sp.text.len() + 4);
+        for c in sp.text.chars() {
+            if breaks.contains(&(i + 1)) && c == ' ' {
+                text.push('\u{2028}');
+            } else {
+                if breaks.contains(&i) && i > 0 && chars[i - 1] != ' ' {
+                    text.push('\u{2028}');
+                }
+                text.push(c);
+            }
+            i += 1;
+        }
+        sp.text = text;
+    }
+    Some(out)
+}
+
 /// Split a span list at a character index of the concatenated text,
 /// keeping every span's style on both sides. A span cut in the middle
 /// becomes two spans with the same style; spans left empty by the cut are
@@ -2175,6 +2411,12 @@ pub struct ParagraphStyle {
     /// and files keep their spacing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leading_from_size: bool,
+    /// In percent of the character height, the character height is the
+    /// face's ascent and descent without its line gap, as texts read
+    /// from .cdr files measure it (#6689: 100 % of a face with a line
+    /// gap, such as Arial, set lines about 3 % too far apart there).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leading_without_gap: bool,
     /// Space added after every character, as a percentage of the width
     /// of a space (-100 to 2000).
     pub char_spacing_pct: f64,
@@ -2689,6 +2931,7 @@ impl Default for ParagraphStyle {
             leading_pct: 100.0,
             leading_unit: LeadingUnit::PercentCharHeight,
             leading_from_size: false,
+            leading_without_gap: false,
             char_spacing_pct: 0.0,
             word_spacing_pct: 100.0,
             space_before: 0.0,
@@ -4461,6 +4704,19 @@ pub fn beside_picture(e: &crate::live::Effect) -> bool {
     matches!(e, crate::live::Effect::Blend { .. })
 }
 
+/// A live effect that mixes the object with what lies beneath it: a
+/// transparency in a merge mode other than Normal. With bitmap effects
+/// on the object it is left out of the picture, which is drawn on
+/// nothing, and kept on the picture in the drawing, where there is a
+/// backdrop to mix with (#6144: every mode but Invert looked like Normal).
+pub fn mixes_with_backdrop(e: &crate::live::Effect) -> bool {
+    matches!(
+        e,
+        crate::live::Effect::Transparency { merge, .. }
+            if *merge != crate::live::MergeMode::Normal
+    )
+}
+
 /// The lengths the transform gives the object's x and y unit vectors.
 pub fn transform_scale(t: Affine) -> (f64, f64) {
     let c = t.as_coeffs();
@@ -4687,12 +4943,14 @@ impl Shape {
         plain.raster_fx = None;
         plain.effects.retain(beside_picture);
         let ev = crate::live::evaluate(&plain);
+        let ev_above = ev.above.len();
         let mut children = ev.below;
-        children.push(pic);
         children.extend(ev.above);
         for c in &mut children {
             c.effects.clear();
         }
+        // The picture keeps the merge mode it is drawn with (#6144).
+        children.insert(children.len() - ev_above, pic);
         let mut group = Shape::new(self.id, ShapeKind::Group { children });
         group.visible = self.visible;
         Some(group)
@@ -4720,7 +4978,9 @@ impl Shape {
         s.extra_strokes.clear();
         s.fill_looks = None;
         s.shadow = None;
-        s.effects.clear();
+        // A merge mode mixes the picture with what lies beneath it in the
+        // drawing; the picture itself is made without it (#6144).
+        s.effects.retain(mixes_with_backdrop);
         s.parked_effects.clear();
         s.opacity = 1.0;
         Some(s)
@@ -5268,6 +5528,8 @@ impl Shape {
         self.transform = next;
         // A symmetry's mirror lines go with the object.
         self.carry_effects(parent);
+        // And what a blend holds in the space the object lives in.
+        crate::live::carry_effect_space(&mut self.effects, parent);
     }
 
     /// A rectangle that one round radius describes (what formats with a
@@ -5343,6 +5605,11 @@ impl Shape {
     /// Outline of the shape in local coordinates. Text and groups return an
     /// approximation (bounds box) until the type engine exists.
     pub fn local_path(&self) -> BezPath {
+        self.local_path_with_text_key(None)
+    }
+
+    /// Use an outline key prepared for this same immutable text object.
+    pub fn local_path_with_text_key(&self, key: Option<text_outline::PreparedKey>) -> BezPath {
         match &self.kind {
             ShapeKind::Rect {
                 rect,
@@ -5386,7 +5653,7 @@ impl Shape {
                     para,
                     on_path: on_path.as_ref(),
                 };
-                if let Some(p) = text_outline::outline(&req) {
+                if let Some(p) = text_outline::outline_with_key(&req, key) {
                     if on_path.is_some() {
                         return Affine::translate(origin.to_vec2()) * p;
                     }
@@ -6021,7 +6288,7 @@ impl Shape {
     /// for other objects. Asking for the outline itself copies all of its
     /// points, which in a drawing of long, large text took most of every
     /// frame: the box is asked for many times a frame (#802).
-    fn text_bounds(&self) -> Option<Rect> {
+    fn text_bounds(&self, key: Option<text_outline::PreparedKey>) -> Option<Rect> {
         let ShapeKind::Text {
             spans,
             origin,
@@ -6051,7 +6318,7 @@ impl Shape {
         if b.abs() > 1e-12 * scale || c.abs() > 1e-12 * scale {
             return None;
         }
-        let r = text_outline::bounds(&req)?;
+        let r = text_outline::bounds_with_key(&req, key)?;
         let (p, q) = (m * Point::new(r.x0, r.y0), m * Point::new(r.x1, r.y1));
         let out = Rect::from_points(p, q);
         (out.x0.is_finite() && out.y0.is_finite() && out.x1.is_finite() && out.y1.is_finite())
@@ -6060,6 +6327,15 @@ impl Shape {
 
     pub fn bounds(&self) -> Rect {
         self.bounds_under(Affine::IDENTITY)
+    }
+
+    /// The ordinary bounds of the text that supplied this immutable key.
+    pub fn bounds_with_text_key(&self, key: text_outline::PreparedKey) -> Rect {
+        if matches!(self.kind, ShapeKind::Text { .. }) {
+            self.own_bounds(Some(key))
+        } else {
+            self.bounds()
+        }
     }
 
     /// A box, in the shape's own coordinates, that paragraph text cannot
@@ -6224,7 +6500,7 @@ impl Shape {
                     .reduce(|a, b| a.union(b))
                     .unwrap_or_else(|| (outer * self.page_path()).bounding_box())
             }
-            _ if outer == Affine::IDENTITY => self.own_bounds(),
+            _ if outer == Affine::IDENTITY => self.own_bounds(None),
             // A curve's box from its own segments, each placed as it is
             // measured: the whole curve was copied (and copied again with
             // its transformation) for every box asked for, a cost on long
@@ -6233,13 +6509,13 @@ impl Shape {
             _ => {
                 let mut c = self.clone();
                 c.transform = outer * c.transform;
-                c.own_bounds()
+                c.own_bounds(None)
             }
         }
     }
 
     /// [`Shape::bounds`] of an object that is not a group.
-    fn own_bounds(&self) -> Rect {
+    fn own_bounds(&self, key: Option<text_outline::PreparedKey>) -> Rect {
         match &self.kind {
             ShapeKind::Text {
                 origin,
@@ -6254,10 +6530,10 @@ impl Shape {
                     origin.y + f.height.max(0.0),
                 );
                 let fb = (self.transform * frame.to_path(0.01)).bounding_box();
-                if let Some(tb) = self.text_bounds() {
+                if let Some(tb) = self.text_bounds(key) {
                     return tb.union(fb);
                 }
-                let path = self.page_path();
+                let path = self.transform * self.local_path_with_text_key(key);
                 if path.elements().is_empty() {
                     fb
                 } else {
@@ -6265,8 +6541,8 @@ impl Shape {
                 }
             }
             ShapeKind::Text { .. } => self
-                .text_bounds()
-                .unwrap_or_else(|| self.page_path().bounding_box()),
+                .text_bounds(key)
+                .unwrap_or_else(|| (self.transform * self.local_path_with_text_key(key)).bounding_box()),
             ShapeKind::Path { path, .. } => path_bounds_under(path, self.transform),
             // A rectangle, a whole ellipse, a bitmap, a table or a
             // symbol's box is known without an outline; a move, scale or
@@ -6342,6 +6618,13 @@ pub struct Layer {
     /// pages, not counted among the numbered master layers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub desktop: bool,
+    /// A guides layer (#5810): the objects on it behave as guidelines.
+    /// They are drawn in the guideline colour over the drawing, snapped
+    /// to with Snap to Guidelines, and never drawn, printed or exported
+    /// with the drawing. Dropping objects on a Guides row of the Objects
+    /// panel puts them here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guides: bool,
 }
 
 /// Which pages a master layer appears on.
@@ -7422,7 +7705,17 @@ impl Layer {
             page_range: None,
             in_front: false,
             desktop: false,
+            guides: false,
         }
+    }
+
+    /// A guides layer (#5810) named `name`: its objects behave as
+    /// guidelines and never print.
+    pub fn guides(id: LayerId, name: impl Into<String>) -> Self {
+        let mut l = Layer::new(id, name);
+        l.printable = false;
+        l.guides = true;
+        l
     }
 }
 
@@ -8074,6 +8367,10 @@ pub struct Document {
     /// (`ActiveDocument.Data`, #4137), like an object's own data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data: Vec<(String, String)>,
+    /// The colours given to layers, which Wireframe can draw each layer's
+    /// objects in (Options > Display, #5799).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_colors: Vec<(LayerId, crate::Color)>,
     /// Where the object found last by its id lay, so looking up the
     /// objects of a selection one after the other does not walk the
     /// whole drawing for each (never saved, never compared).
@@ -8486,6 +8783,7 @@ impl Document {
             inks: Vec::new(),
             comments: Vec::new(),
             data: Vec::new(),
+            layer_colors: Vec::new(),
             find_hint: FindHint::default(),
         }
     }
@@ -8787,6 +9085,7 @@ impl Document {
                     page_range,
                     in_front,
                     desktop,
+                    guides,
                 } = l;
                 if *id != w.id
                     || *visible != w.visible
@@ -8795,6 +9094,7 @@ impl Document {
                     || *page_range != w.page_range
                     || *in_front != w.in_front
                     || *desktop != w.desktop
+                    || *guides != w.guides
                     || shapes.len() != w.shapes.len()
                 {
                     return None;
@@ -8835,9 +9135,11 @@ impl Document {
         let count = self.pages.len();
         // The headings, found once for the tables of contents (#1660).
         let entries = std::cell::OnceCell::new();
+        // A guides layer's objects are guidelines, not drawing (#5810).
         Ok(self
             .layers_for_page(page)?
             .into_iter()
+            .filter(|l| !l.guides)
             .map(|l| {
                 let master = self.master.iter().any(|m| m.id == l.id);
                 if l.shapes.iter().any(Shape::holds_toc) {
@@ -8876,6 +9178,11 @@ impl Document {
             .iter()
             .position(|p| p.id == page)
             .ok_or(Error::PageNotFound(page))
+    }
+
+    /// The colour given to layer `id` (#5799), if any.
+    pub fn layer_color(&self, id: LayerId) -> Option<crate::Color> {
+        self.layer_colors.iter().find(|(l, _)| *l == id).map(|(_, c)| *c)
     }
 
     pub fn layer(&self, id: LayerId) -> Result<&Layer> {
@@ -9444,10 +9751,38 @@ impl Document {
     /// starts with gzip's `1f 8b`; [`tdraw_text`] reads both kinds). An
     /// older version is written as plain JSON, as that TraceDraw reads it.
     pub fn write_tdraw_version<W: std::io::Write>(&self, w: W, version: u32) -> Result<()> {
+        self.write_tdraw_version_with_preview(w, version, None)
+    }
+
+    /// [`Document::write_tdraw_version`] with a small picture of the
+    /// drawing (`preview`, a PNG or JPEG file of at most
+    /// [`MAX_PREVIEW_BYTES`]) kept at the start of a packed file, where
+    /// [`tdraw_preview`] finds it without reading the drawing: a file
+    /// manager's thumbnail of a drawing of hundreds of megabytes took the
+    /// whole drawing apart, or was not made at all (#1740). The picture
+    /// sits in the gzip header's extra field, which every reader of
+    /// packed files skips; a plain file, or a picture too large, is
+    /// written without it.
+    pub fn write_tdraw_version_with_preview<W: std::io::Write>(
+        &self,
+        w: W,
+        version: u32,
+        preview: Option<&[u8]>,
+    ) -> Result<()> {
         if version < PACKED_VERSION {
             return self.write_json_version(w, version);
         }
-        let mut gz = flate2::write::GzEncoder::new(w, flate2::Compression::new(TDRAW_GZIP_LEVEL));
+        let level = flate2::Compression::new(TDRAW_GZIP_LEVEL);
+        let mut gz = match preview.filter(|p| !p.is_empty() && p.len() <= MAX_PREVIEW_BYTES) {
+            Some(p) => {
+                let mut extra = Vec::with_capacity(p.len() + 4);
+                extra.extend_from_slice(&PREVIEW_FIELD);
+                extra.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                extra.extend_from_slice(p);
+                flate2::GzBuilder::new().extra(extra).write(w, level)
+            }
+            None => flate2::write::GzEncoder::new(w, level),
+        };
         if self.nesting() <= SHALLOW_NESTING {
             self.write_packed_here(&mut gz)?;
         } else {
@@ -9896,6 +10231,40 @@ pub fn is_gzip(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x1f, 0x8b])
 }
 
+/// The name of the gzip extra subfield that holds a packed `.tdraw`
+/// file's small picture.
+pub const PREVIEW_FIELD: [u8; 2] = *b"TD";
+
+/// The largest small picture a `.tdraw` file keeps (the gzip header's
+/// extra field holds 65535 bytes with its subfield headers).
+pub const MAX_PREVIEW_BYTES: usize = 60_000;
+
+/// The bytes a reader needs from the start of a `.tdraw` file to find
+/// its small picture ([`tdraw_preview`]).
+pub const PREVIEW_HEAD_BYTES: usize = 66_000;
+
+/// The small picture (a PNG or JPEG file) kept at the start of the packed
+/// `.tdraw` file `bytes`, of which only the first [`PREVIEW_HEAD_BYTES`]
+/// are needed; `None` for a file without one, a plain file or anything
+/// else. See [`Document::write_tdraw_version_with_preview`].
+pub fn tdraw_preview(bytes: &[u8]) -> Option<&[u8]> {
+    const FEXTRA: u8 = 0x04;
+    if !is_gzip(bytes) || *bytes.get(2)? != 8 || bytes.get(3)? & FEXTRA == 0 {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([*bytes.get(10)?, *bytes.get(11)?]));
+    let mut extra = bytes.get(12..12 + len)?;
+    while extra.len() >= 4 {
+        let n = usize::from(u16::from_le_bytes([extra[2], extra[3]]));
+        let data = extra.get(4..4 + n)?;
+        if extra[..2] == PREVIEW_FIELD {
+            return (!data.is_empty()).then_some(data);
+        }
+        extra = &extra[4 + n..];
+    }
+    None
+}
+
 /// The number TraceDraw 0.5 to 0.9 wrote for the layout of version 0.
 const SAME_AS_ZERO: u64 = 1;
 
@@ -10038,6 +10407,72 @@ mod index_keys {
 
 #[cfg(test)]
 mod tests {
+
+    /// Only the lines a painted span reaches are looked at (#6081), and
+    /// the rectangles are those every line looked at gave, in the same
+    /// order, lines out of order (all looked at) included.
+    #[test]
+    fn span_backgrounds_match_a_scan_of_every_line() {
+        use text_outline::Line;
+        let lines: Vec<Line> = (0..40)
+            .map(|i| {
+                let start = i * 11;
+                let xs: Vec<f64> = (0..=10).map(|c| c as f64 * 2.5 + 0.3 * i as f64).collect();
+                Line {
+                    start_char: start,
+                    end_char: start + 10,
+                    x: 0.0,
+                    baseline: -6.0 * i as f64,
+                    ascent: 4.0,
+                    descent: 1.0,
+                    edges: xs.clone(),
+                    starts: xs[..10].to_vec(),
+                    ends: xs[1..].iter().map(|x| x - 0.2).collect(),
+                    col_x: 0.0,
+                }
+            })
+            .collect();
+        let mut spans = Vec::new();
+        for k in 0..200 {
+            let mut sp = TextSpan::new(if k % 7 == 0 { "abcdefgh" } else { "a" }, "Sans", 12.0);
+            if k % 3 != 1 {
+                sp.background = Some(Fill::Solid(crate::Color::rgb8(k as u8, 40, 90)));
+            }
+            spans.push(sp);
+        }
+        let to_local = Affine::new([0.9, 0.1, -0.2, 1.1, 5.0, -3.0]);
+        let scan = |lines: &[Line]| {
+            let mut out = Vec::new();
+            let mut stretches = Vec::new();
+            let mut at = 0usize;
+            for sp in &spans {
+                let (from, to) = (at, at + sp.char_count());
+                at = to;
+                let Some(fill) = &sp.background else { continue };
+                for line in lines {
+                    let (a, b) = (from.max(line.start_char), to.min(line.end_char));
+                    if b <= a {
+                        continue;
+                    }
+                    line.stretches(a, b, &mut stretches);
+                    for &(x0, x1) in &stretches {
+                        let r = Rect::new(x0, line.baseline - line.descent, x1, line.baseline + line.ascent);
+                        out.push(((to_local * r.to_path(0.01)).bounding_box(), fill.clone()));
+                    }
+                }
+            }
+            out
+        };
+        let mut got = Vec::new();
+        span_backgrounds(&spans, &lines, to_local, &mut got);
+        assert!(got.len() > 100);
+        assert_eq!(got, scan(&lines));
+        let mut turned = lines.clone();
+        turned.reverse();
+        let mut got = Vec::new();
+        span_backgrounds(&spans, &turned, to_local, &mut got);
+        assert_eq!(got, scan(&turned));
+    }
 
     /// Discussion #1918: new texts count % of the character height from
     /// 1.2 times the size; older texts (and files without the flag) from
@@ -11875,6 +12310,48 @@ mod tests {
             .to_json()
             .expect("json")
             .contains(crate::bytes::BLOB_PREFIX));
+    }
+
+    /// #1740: a packed file keeps a small picture at its start, found
+    /// without reading the drawing, and opens as the same drawing with
+    /// or without it; a plain file and a picture too large keep none.
+    #[test]
+    fn a_packed_file_keeps_a_small_picture_at_its_start() {
+        let doc = Document::new("p", crate::geometry::Size::new(100.0, 50.0));
+        let picture: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let mut with = Vec::new();
+        doc.write_tdraw_version_with_preview(&mut with, TDRAW_FORMAT_VERSION, Some(&picture))
+            .expect("write");
+        assert_eq!(tdraw_preview(&with), Some(&picture[..]));
+        // The start of the file is enough, and a cut header gives none.
+        assert_eq!(
+            tdraw_preview(&with[..PREVIEW_HEAD_BYTES.min(with.len())]),
+            Some(&picture[..])
+        );
+        for cut in [0, 3, 11, 13, 200, 5015] {
+            assert_eq!(tdraw_preview(&with[..cut]), None, "{cut}");
+        }
+        let mut without = Vec::new();
+        doc.write_tdraw_version(&mut without, TDRAW_FORMAT_VERSION)
+            .expect("write");
+        assert_eq!(tdraw_preview(&without), None);
+        let (a, b) = (
+            Document::from_tdraw_bytes(&with).expect("reads"),
+            Document::from_tdraw_bytes(&without).expect("reads"),
+        );
+        assert_eq!(a.to_json().expect("json"), b.to_json().expect("json"));
+        // Too large a picture and a plain file: written without it.
+        let large = vec![7u8; MAX_PREVIEW_BYTES + 1];
+        let mut out = Vec::new();
+        doc.write_tdraw_version_with_preview(&mut out, TDRAW_FORMAT_VERSION, Some(&large))
+            .expect("write");
+        assert_eq!(out, without);
+        let mut plain = Vec::new();
+        doc.write_tdraw_version_with_preview(&mut plain, 0, Some(&picture))
+            .expect("write");
+        assert!(!is_gzip(&plain));
+        assert_eq!(tdraw_preview(&plain), None);
+        assert_eq!(tdraw_preview(b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\xff\xff"), None);
     }
 
     /// The file is written as it is made, and reads as the same JSON the

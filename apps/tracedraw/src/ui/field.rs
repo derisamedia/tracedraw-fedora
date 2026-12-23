@@ -44,6 +44,9 @@ pub struct NumField<'a, N: Numeric> {
     /// The wheel over the box steps it without the box having the focus
     /// (on unless turned off).
     wheel_on_hover: bool,
+    /// The wheel steps by the step itself, never by whole units (a
+    /// length shown in a large unit, #6142).
+    wheel_by_step: bool,
     /// The box takes the keyboard focus, its text selected.
     focus: bool,
 }
@@ -53,6 +56,20 @@ pub const SPIN_W: f32 = 11.0;
 
 /// The width of a field added without a size (see [`NumField::width`]).
 pub const DEFAULT_WIDTH: f32 = 64.0;
+
+/// The repeated steps due after a spin arrow has been held `secs`
+/// seconds (#6753): none for the first 0.4 s (a click), then ten a
+/// second, and 25 a second once it has repeated for 1.6 s.
+pub(crate) fn held_repeats_due(secs: f64) -> u32 {
+    let t = secs - 0.4;
+    if t.is_nan() || t < 0.0 {
+        0
+    } else if t < 1.6 {
+        1 + (t / 0.1) as u32
+    } else {
+        17 + ((t - 1.6) / 0.04).min(1e6) as u32
+    }
+}
 
 /// The pixels of a drag on a field's arrows or label for one step.
 pub const DRAG_PX_PER_STEP: f32 = 4.0;
@@ -209,6 +226,7 @@ impl<'a, N: Numeric> NumField<'a, N> {
             step: 1.0,
             fine_step: None,
             wheel_on_hover: true,
+            wheel_by_step: false,
             focus: false,
         }
     }
@@ -235,6 +253,19 @@ impl<'a, N: Numeric> NumField<'a, N> {
     /// around unless the box is being typed in.
     pub fn wheel_on_hover(mut self, on: bool) -> Self {
         self.wheel_on_hover = on;
+        self
+    }
+
+    /// A length shown in a unit `unit_mm` millimetres long: the arrows
+    /// and the wheel step about a millimetre (1 mm, 0.1 cm, 0.01 in),
+    /// never a whole inch (#6142: the wheel over the contour offset in
+    /// inches jumped between 0 and 1 in).
+    pub fn length_step(mut self, unit_mm: f64) -> Self {
+        let step = length_step(unit_mm);
+        if step < 1.0 {
+            self.step = step;
+            self.wheel_by_step = true;
+        }
         self
     }
 
@@ -365,8 +396,159 @@ impl<N: Numeric> Widget for NumField<'_, N> {
         // and in a grid each would take a cell of its own, the arrows
         // standing apart from the box at the right of the next column
         // (#948).
-        ui.horizontal(|ui| self.row(ui, slot)).inner
+        let track = if graduated() && !self.mixed && !value_bars() {
+            self.range
+                .and_then(|(lo, hi)| track_range(lo.min(hi), hi.max(lo), self.value.to_f64()))
+        } else {
+            None
+        };
+        let Some((lo, hi)) = track else {
+            return ui.horizontal(|ui| self.row(ui, slot)).inner;
+        };
+        let me = self;
+        let suffix = me.suffix.clone();
+        ui.horizontal(|ui| {
+            let slot = slot.map(|w| (w - TRACK_W - ui.spacing().item_spacing.x).max(40.0));
+            let field = NumField {
+                value: &mut *me.value,
+                ..me
+            };
+            let resp = field.row(ui, slot);
+            let mut v = me.value.to_f64();
+            let track = graduated_track(ui, &mut v, (lo, hi), N::INTEGRAL, &suffix);
+            if track.changed() {
+                *me.value = N::from_f64(v);
+            }
+            let mut out = resp.union(track.clone());
+            if track.changed() {
+                out.mark_changed();
+            }
+            out
+        })
+        .inner
     }
+}
+
+/// How wide the slider after a number box is (#5712).
+pub const TRACK_W: f32 = 72.0;
+
+thread_local! {
+    static GRADUATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Customization > Appearance > "Sliders beside number boxes" (#5712):
+/// a box with limits gets a slider after it, marked at its ends, its
+/// quarters and zero, that drags the same value the box types.
+pub fn set_graduated(on: bool) {
+    GRADUATED.with(|d| d.set(on));
+}
+
+fn graduated() -> bool {
+    GRADUATED.with(std::cell::Cell::get)
+}
+
+/// The span a field limited to `lo..=hi` slides over (#5712), or none
+/// for a field without real limits. A very wide span (a position, a
+/// size) slides over a practical part of it around zero and the value
+/// held; any value inside the limits can still be typed.
+pub fn track_range(lo: f64, hi: f64, v: f64) -> Option<(f64, f64)> {
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return None;
+    }
+    const WIDE: f64 = 10_000.0;
+    if hi - lo <= WIDE {
+        return Some((lo, hi));
+    }
+    let reach = (v.abs() * 2.0).max(1_000.0).min(WIDE);
+    let a = lo.max(-reach);
+    let b = hi.min(reach);
+    (b > a).then_some((a, b))
+}
+
+/// The marks of a slider over `lo..=hi`: its ends, its quarters and zero
+/// when it runs through zero, as fractions of its length.
+pub fn track_marks(lo: f64, hi: f64) -> Vec<f32> {
+    let mut marks = vec![0.0, 0.25, 0.5, 0.75, 1.0];
+    if lo < 0.0 && hi > 0.0 {
+        let z = (-lo / (hi - lo)) as f32;
+        if marks.iter().all(|m| (m - z).abs() > 0.02) {
+            marks.push(z);
+        }
+    }
+    marks
+}
+
+/// The value at fraction `t` of a slider over `lo..=hi`, rounded for a
+/// whole-number field.
+pub fn track_value(t: f32, lo: f64, hi: f64, integral: bool) -> f64 {
+    let v = lo + f64::from(t.clamp(0.0, 1.0)) * (hi - lo);
+    if integral {
+        v.round()
+    } else {
+        // Three decimals are enough for a drag and keep the box tidy.
+        (v * 1000.0).round() / 1000.0
+    }
+}
+
+fn graduated_track(
+    ui: &mut Ui,
+    v: &mut f64,
+    (lo, hi): (f64, f64),
+    integral: bool,
+    suffix: &str,
+) -> Response {
+    let h = ui.spacing().interact_size.y;
+    let (rect, mut resp) =
+        ui.allocate_exact_size(egui::vec2(TRACK_W, h), egui::Sense::click_and_drag());
+    let resp_id = resp.id;
+    let left = rect.left() + 4.0;
+    let right = rect.right() - 4.0;
+    let mid = rect.center().y;
+    let vis = ui.visuals();
+    let line = vis.widgets.noninteractive.fg_stroke.color;
+    let painter = ui.painter_at(rect.expand(1.0));
+    painter.line_segment(
+        [egui::pos2(left, mid), egui::pos2(right, mid)],
+        egui::Stroke::new(2.0, vis.widgets.inactive.bg_fill.gamma_multiply(1.6)),
+    );
+    let zero = (lo < 0.0 && hi > 0.0).then(|| (-lo / (hi - lo)) as f32);
+    for m in track_marks(lo, hi) {
+        let x = left + m * (right - left);
+        let tall = m == 0.0 || m == 1.0 || zero.is_some_and(|z| (z - m).abs() < 1e-6);
+        let reach = if tall { 5.0 } else { 3.0 };
+        painter.line_segment(
+            [egui::pos2(x, mid + 2.0), egui::pos2(x, mid + 2.0 + reach)],
+            egui::Stroke::new(1.0, line.gamma_multiply(0.7)),
+        );
+    }
+    if let Some(p) = resp.interact_pointer_pos() {
+        if resp.dragged() || resp.clicked() {
+            let t = ((p.x - left) / (right - left).max(1.0)).clamp(0.0, 1.0);
+            let nv = track_value(t, lo, hi, integral);
+            if nv != *v {
+                *v = nv;
+                resp.mark_changed();
+            }
+        }
+    }
+    // A drag along the slider is one undo step (see `crate::step_merge`).
+    if resp.changed() {
+        note_step(resp_id.with("wheel"), resp.dragged());
+    }
+    let t = bar_fraction(*v, lo, hi);
+    let knob = egui::pos2(left + t * (right - left), mid);
+    let fill = if resp.hovered() || resp.dragged() {
+        vis.selection.bg_fill
+    } else {
+        vis.widgets.active.fg_stroke.color
+    };
+    painter.circle(knob, 4.5, fill, egui::Stroke::new(1.0, vis.window_fill));
+    resp.on_hover_text(format!("{}{suffix} … {}{suffix}", trim_num(lo), trim_num(hi)))
+}
+
+fn trim_num(v: f64) -> String {
+    let s = format!("{v:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 impl<N: Numeric> NumField<'_, N> {
@@ -571,6 +753,24 @@ impl<N: Numeric> NumField<'_, N> {
             let line = egui::Stroke::new(1.0, crate::theme::Tokens::control_border());
             p.line_segment([spin.left_top(), spin.left_bottom()], line);
             let hover = spin_resp.hover_pos();
+            // An arrow held down steps again and again after a short wait,
+            // faster the longer it is held (#6753); a click that ends such
+            // a hold steps no more.
+            let hold_id = id.with("hold");
+            let held: Option<(f64, u32)> = ui.data(|m| m.get_temp(hold_id));
+            // Held in place: a press held long counts as a drag even when
+            // the pointer has not moved, so the distance tells.
+            let still = ui.input(|i| {
+                match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+                    (Some(a), Some(b)) => a.distance(b) < DRAG_PX_PER_STEP,
+                    _ => false,
+                }
+            });
+            let holding = spin_resp.is_pointer_button_down_on() && still;
+            if !holding {
+                ui.data_mut(|m| m.remove::<(f64, u32)>(hold_id));
+            }
+            let held_repeats = held.map_or(0, |(_, n)| n);
             let halves = [
                 (
                     egui::Rect::from_min_max(spin.min, egui::pos2(spin.max.x, spin.center().y)),
@@ -604,12 +804,21 @@ impl<N: Numeric> NumField<'_, N> {
                     col,
                     egui::Stroke::NONE,
                 ));
-                if spin_resp.clicked()
-                    && spin_resp
-                        .interact_pointer_pos()
-                        .is_some_and(|q| half.contains(q))
-                {
+                let on_half = spin_resp
+                    .interact_pointer_pos()
+                    .is_some_and(|q| half.contains(q));
+                if spin_resp.clicked() && on_half && held_repeats == 0 {
                     stepped = Some((dir, ui.input(|i| i.modifiers)));
+                }
+                if holding && on_half {
+                    let now = ui.input(|i| i.time);
+                    let (start, done) = held.unwrap_or((now, 0));
+                    let due = held_repeats_due(now - start);
+                    if due > done {
+                        stepped = Some((dir * f64::from(due - done), ui.input(|i| i.modifiers)));
+                    }
+                    ui.data_mut(|m| m.insert_temp(hold_id, (start, due.max(done))));
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -714,7 +923,7 @@ impl<N: Numeric> NumField<'_, N> {
             };
             let fine = self.fine_step.unwrap_or(self.step / 10.0);
             let span = self.range.map(|(lo, hi)| (hi - lo).abs());
-            let step = if by_wheel && !whole {
+            let step = if by_wheel && !whole && !self.wheel_by_step {
                 wheel_step(self.step, fine, span, mods)
             } else if mods.command {
                 fine
@@ -808,6 +1017,16 @@ fn with_arrows(mut resp: Response, arrows: Response) -> Response {
         resp.flags.set(egui::response::Flags::HOVERED, true);
     }
     resp
+}
+
+/// The step of a length field in a unit `unit_mm` millimetres long: the
+/// power of ten nearest below a millimetre in that unit, at most 1.
+pub fn length_step(unit_mm: f64) -> f64 {
+    if !(unit_mm.is_finite() && unit_mm > 0.0) {
+        return 1.0;
+    }
+    let one_mm = 1.0 / unit_mm;
+    10f64.powf((one_mm.log10() + 1e-9).floor()).min(1.0)
 }
 
 /// What one wheel notch adds to a decimal field whose arrows step by
@@ -1001,6 +1220,7 @@ pub fn take_wheel(ui: &Ui) {
 /// it scrolls nothing. A new turn of the wheel ends the hold (a field
 /// under the pointer takes that one again).
 pub fn hold_taken_wheel(ctx: &egui::Context) {
+    note_wheel_run(ctx);
     let id = wheel_taken_id();
     if !ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
         return;
@@ -1019,6 +1239,88 @@ pub fn hold_taken_wheel(ctx: &egui::Context) {
         return;
     }
     ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+}
+
+/// Turns of the wheel closer together than this, with the pointer kept
+/// still, are one run of the wheel, seconds.
+const WHEEL_RUN_GAP: f64 = 1.0;
+
+/// The run of the wheel going on: when and where it last turned, the
+/// widget that steps with it (none while it scrolls what is around) and
+/// the frame in which a widget may still take it (the run's first).
+#[derive(Clone, Copy, Default)]
+struct WheelRun {
+    last: f64,
+    at: Option<egui::Pos2>,
+    owner: Option<egui::Id>,
+    open: Option<f64>,
+    seen: f64,
+}
+
+fn wheel_run_id() -> egui::Id {
+    egui::Id::new("field_wheel_run")
+}
+
+/// Follows the runs of the wheel (called at the start of every frame by
+/// [`hold_taken_wheel`]): a turn after a second of rest, or with the
+/// pointer moved or a button pressed, starts a run that the widget under
+/// the pointer may take;
+/// a run that began scrolling a window or panel goes on scrolling it. A
+/// number field, list or slider that slid under the still pointer while
+/// its window scrolled took the wheel and changed its value (#5604).
+fn note_wheel_run(ctx: &egui::Context) {
+    let (turned, pressed, now, at) = ctx.input(|i| {
+        (
+            i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. })),
+            i.pointer.any_pressed(),
+            i.time,
+            i.pointer.latest_pos(),
+        )
+    });
+    let mut run = ctx
+        .data(|d| d.get_temp::<WheelRun>(wheel_run_id()))
+        .unwrap_or_default();
+    run.seen = now;
+    run.open = None;
+    // A click ends the run: the next turn is for what was clicked.
+    if pressed {
+        run.last = f64::NEG_INFINITY;
+    }
+    if turned {
+        let moved = match (run.at, at) {
+            (Some(a), Some(b)) => a.distance(b) > 3.0,
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        if now - run.last > WHEEL_RUN_GAP || moved {
+            run.owner = None;
+            run.open = Some(now);
+        }
+        run.last = now;
+        run.at = at;
+    }
+    ctx.data_mut(|d| d.insert_temp(wheel_run_id(), run));
+}
+
+/// Whether the widget `id` under the pointer steps with this frame's turn
+/// of the wheel: it took this run of the wheel, or the run starts now
+/// ([`note_wheel_run`]). Where the runs are not followed, it does.
+fn wheel_is_for(ui: &Ui, id: egui::Id) -> bool {
+    let now = ui.input(|i| i.time);
+    let Some(mut run) = ui.data(|d| d.get_temp::<WheelRun>(wheel_run_id())) else {
+        return true;
+    };
+    if run.seen != now || run.owner == Some(id) {
+        return true;
+    }
+    if run.owner.is_none() && run.open == Some(now) {
+        run.owner = Some(id);
+        ui.data_mut(|d| d.insert_temp(wheel_run_id(), run));
+        return true;
+    }
+    false
 }
 
 thread_local! {
@@ -1080,7 +1382,7 @@ pub fn wheel_steps_with(
             })
             .collect()
     });
-    if notches.is_empty() {
+    if notches.is_empty() || !wheel_is_for(ui, acc_id) {
         return None;
     }
     take_wheel(ui);
@@ -1482,6 +1784,58 @@ mod tests {
         assert_eq!(run(vec![turn(Point, 30.0)]), Some(1));
     }
 
+    /// #5604: a field that comes under the still pointer while the wheel
+    /// scrolls its window takes nothing of that run of the wheel; after a
+    /// second of rest, or once the pointer moves, the wheel is the
+    /// field's, and stays its own for the run.
+    #[test]
+    fn a_field_scrolled_under_the_pointer_leaves_the_wheel_to_the_window() {
+        let ctx = crate::theme::ui_context();
+        let id = egui::Id::new("scrolled_under_test");
+        let clock = std::cell::Cell::new(0.0f64);
+        // A frame `dt` seconds on: the wheel turned or not, the pointer at
+        // `x`, the field under it or not; what the field got.
+        let run = |dt: f64, turned: bool, x: f32, over: bool| -> Option<i32> {
+            clock.set(clock.get() + dt);
+            let mut events = vec![egui::Event::PointerMoved(egui::pos2(x, 50.0))];
+            if turned {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -1.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let input = egui::RawInput {
+                events,
+                time: Some(clock.get()),
+                ..Default::default()
+            };
+            let mut steps = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                hold_taken_wheel(ui.ctx());
+                if over {
+                    steps = wheel_steps(ui, id);
+                }
+            });
+            out.textures_delta.clear();
+            steps
+        };
+        run(2.0, false, 100.0, false);
+        // The window scrolls; the field arrives under the pointer.
+        assert_eq!(run(0.1, true, 100.0, false), None);
+        assert_eq!(run(0.1, true, 100.0, true), None);
+        assert_eq!(run(0.6, true, 100.0, true), None);
+        assert_eq!(run(0.9, true, 100.0, true), None);
+        // A rest: the wheel is the field's, for the whole run.
+        assert_eq!(run(1.2, true, 100.0, true), Some(-1));
+        assert_eq!(run(0.1, true, 100.0, true), Some(-1));
+        // Scrolling again elsewhere, then the pointer put on the field.
+        assert_eq!(run(0.1, true, 300.0, false), None);
+        assert_eq!(run(0.1, true, 300.0, true), None);
+        assert_eq!(run(0.1, true, 320.0, true), Some(-1));
+    }
+
     /// The wheel over a number field in a bar longer than its window (the
     /// property bar, which slides with the wheel) steps the field every
     /// notch and leaves the bar where it is, however many frames the
@@ -1847,6 +2201,75 @@ mod tests {
         assert_eq!(n, 3);
     }
 
+    /// #6753: an arrow held down steps again and again after a short
+    /// wait, faster the longer it is held; letting go ends it with no
+    /// extra step, and a quick click still steps once.
+    #[test]
+    fn a_held_arrow_repeats_its_step() {
+        assert_eq!(held_repeats_due(0.3), 0);
+        assert_eq!(held_repeats_due(0.4), 1);
+        assert_eq!(held_repeats_due(0.95), 6);
+        assert_eq!(held_repeats_due(2.0), 17);
+        assert_eq!(held_repeats_due(2.41), 27);
+        let ctx = crate::theme::ui_context();
+        let mut n = 50i32;
+        let origin = egui::pos2(100.0, 100.0);
+        let run = |n: &mut i32, t: f64, events: Vec<egui::Event>| -> egui::Rect {
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 400.0),
+                    )),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::new("held"))
+                        .fixed_pos(origin)
+                        .show(ui.ctx(), |ui| {
+                            rect = ui.add(NumField::new(n).range(0..=1000)).rect;
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            rect
+        };
+        run(&mut n, 0.0, Vec::new());
+        let b = run(&mut n, 0.01, Vec::new());
+        let up = egui::pos2(b.right() + SPIN_W / 2.0, b.top() + b.height() * 0.25);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: up,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut n, 0.02, vec![egui::Event::PointerMoved(up)]);
+        run(&mut n, 0.03, vec![button(true)]);
+        let mut t = 0.03;
+        while t < 0.3 {
+            t += 0.02;
+            run(&mut n, t, Vec::new());
+        }
+        assert_eq!(n, 50, "no repeat before the wait");
+        while t < 1.03 {
+            t += 0.02;
+            run(&mut n, t, Vec::new());
+        }
+        let after_a_second = n;
+        assert!((55..=58).contains(&after_a_second), "{after_a_second}");
+        run(&mut n, t + 0.02, vec![button(false)]);
+        run(&mut n, t + 0.04, Vec::new());
+        assert_eq!(n, after_a_second, "letting go stepped again");
+        // A quick click: one step.
+        run(&mut n, t + 1.0, vec![button(true)]);
+        run(&mut n, t + 1.05, vec![button(false)]);
+        run(&mut n, t + 1.1, Vec::new());
+        assert_eq!(n, after_a_second + 1);
+    }
+
     /// A decimal field shown with no decimals steps whole units with its
     /// arrows, whatever step it was given: the Columns box of Import as
     /// Contact Sheet (step 0.1) stepped 4 to 4.1, shown and read back as
@@ -1935,6 +2358,70 @@ mod tests {
         assert_eq!(wheel_step(5.0, 0.5, Some(360.0), M::NONE), 5.0);
         assert_eq!(wheel_step(5.0, 0.5, Some(360.0), M::COMMAND), 0.5);
         assert_eq!(wheel_step(5.0, 0.5, Some(360.0), M::SHIFT), 50.0);
+    }
+
+    /// #6142: a length in inches (the contour offset) steps a hundredth
+    /// of an inch with the wheel, not a whole inch: 0.139 in went to 0
+    /// and then to 1 in. Millimetres keep their whole steps.
+    #[test]
+    fn a_length_in_inches_steps_a_hundredth_with_the_wheel() {
+        assert_eq!(length_step(1.0), 1.0);
+        assert!((length_step(10.0) - 0.1).abs() < 1e-12);
+        assert!((length_step(25.4) - 0.01).abs() < 1e-12);
+        assert_eq!(length_step(25.4 / 72.0), 1.0);
+        let ctx = crate::theme::ui_context();
+        let mut v = 0.139f64;
+        let run = |v: &mut f64, events: Vec<egui::Event>| -> egui::Rect {
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::new("fields"))
+                        .fixed_pos(egui::pos2(100.0, 100.0))
+                        .show(ui.ctx(), |ui| {
+                            rect = ui
+                                .add(
+                                    NumField::new(v)
+                                        .range(0.0..=1000.0 / 25.4)
+                                        .length_decimals(3)
+                                        .unit_mm(25.4)
+                                        .length_step(25.4),
+                                )
+                                .rect;
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            rect
+        };
+        run(&mut v, Vec::new());
+        let r = run(&mut v, Vec::new());
+        let wheel = |v: &mut f64, up: bool, mods: egui::Modifiers| {
+            run(v, vec![egui::Event::PointerMoved(r.center())]);
+            run(
+                v,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, if up { 1.0 } else { -1.0 }),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: mods,
+                }],
+            );
+        };
+        wheel(&mut v, true, egui::Modifiers::NONE);
+        assert!((v - 0.149).abs() < 1e-9, "{v}");
+        wheel(&mut v, false, egui::Modifiers::NONE);
+        wheel(&mut v, false, egui::Modifiers::NONE);
+        assert!((v - 0.129).abs() < 1e-9, "{v}");
+        wheel(&mut v, true, egui::Modifiers::SHIFT);
+        assert!((v - 0.229).abs() < 1e-9, "{v}");
     }
 
     /// A drag right on a field's arrows or its label slides the value up,
@@ -2338,6 +2825,71 @@ mod tests {
             rects.1.left() >= rects.0.right() + SPIN_W - 0.5,
             "{rects:?}"
         );
+    }
+
+    #[test]
+    fn sliders_mark_ends_quarters_and_zero() {
+        // #5712: degrees, percentages, a signed offset, a wide size.
+        assert_eq!(track_range(0.0, 360.0, 45.0), Some((0.0, 360.0)));
+        assert_eq!(track_range(0.0, 100.0, 50.0), Some((0.0, 100.0)));
+        assert_eq!(track_range(f64::NEG_INFINITY, 10.0, 0.0), None);
+        let (a, b) = track_range(-1e6, 1e6, 0.408).unwrap();
+        assert!(a < 0.0 && b > 0.408 && b - a <= 2_000.0);
+        // A value far out still lies on its slider.
+        let (_, b) = track_range(0.0, 1e6, 3_000.0).unwrap();
+        assert!(b >= 3_000.0);
+        assert_eq!(track_marks(0.0, 100.0), vec![0.0, 0.25, 0.5, 0.75, 1.0]);
+        let marks = track_marks(-30.0, 90.0);
+        assert!(marks.iter().any(|m| (m - 0.25).abs() < 1e-6));
+        assert_eq!(track_marks(-180.0, 180.0).len(), 5);
+        assert_eq!(track_value(0.5, 0.0, 360.0, true), 180.0);
+        assert_eq!(track_value(0.3333, 0.0, 1.0, false), 0.333);
+        assert_eq!(track_value(2.0, 0.0, 10.0, true), 10.0);
+    }
+
+    #[test]
+    fn a_slider_drag_sets_the_box_value() {
+        set_graduated(true);
+        let ctx = crate::theme::ui_context();
+        let mut v = 10.0f64;
+        let run = |ev: Vec<egui::Event>, v: &mut f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 100.0),
+                )),
+                events: ev,
+                ..Default::default()
+            };
+            let mut out = (false, egui::Rect::NOTHING);
+            let mut o = ctx.run_ui(input, |ui| {
+                egui::Area::new(egui::Id::new("graduated"))
+                    .fixed_pos(egui::pos2(20.0, 20.0))
+                    .show(ui.ctx(), |ui| {
+                        let r = ui.add(NumField::new(v).range(0.0..=100.0).width(80.0));
+                        out = (r.changed(), r.rect);
+                    });
+            });
+            o.textures_delta.clear();
+            out
+        };
+        run(vec![], &mut v);
+        let (_, rect) = run(vec![], &mut v);
+        let right = rect.right() - 4.0;
+        let left = rect.right() - TRACK_W + 4.0;
+        let at = egui::pos2(left + 0.5 * (right - left), rect.center().y);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![egui::Event::PointerMoved(at)], &mut v);
+        let (a, _) = run(vec![press(true)], &mut v);
+        let (b, _) = run(vec![press(false)], &mut v);
+        set_graduated(false);
+        assert!(a || b, "the slider reports a change {rect:?} {at:?} {v}");
+        assert!((v - 50.0).abs() < 0.6, "{v}");
     }
 
     #[test]

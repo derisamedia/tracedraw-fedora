@@ -1107,7 +1107,8 @@ pub fn background(app: &mut App, ui: &mut Ui, bar: Bar) -> egui::Response {
 
 /// A right click anywhere in `rect`, the part of the window the bar
 /// takes, on its buttons and boxes too, opens the bar's menu, as the
-/// toolbox does (#835). Call after drawing the bar's controls, every
+/// toolbox does (#835); a text box keeps the menu of its text (#5611).
+/// Call after drawing the bar's controls, every
 /// frame: the menu keeps a popup of its own, shown here for as long as it
 /// is open. `opened` says a menu of the bar opened from this click
 /// already (its background got it): showing a second menu then, or one
@@ -1123,7 +1124,11 @@ fn menu_anywhere(app: &mut App, ui: &mut Ui, bar: Bar, rect: Rect, opened: bool)
         && ui.input(|i| {
             i.pointer.secondary_clicked()
                 && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))
-        });
+        })
+        // A text box of the bar opens the menu of its text (#5611).
+        && !ui
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| crate::ui::text_field_menu::field_at(ui.ctx(), p).is_some());
     if !hit && !egui::Popup::is_id_open(ui.ctx(), id) {
         return;
     }
@@ -1172,7 +1177,9 @@ pub fn bar_menu_of(app: &mut App, resp: &egui::Response, bar: Bar, id: Option<&s
                 }
                 crate::ui::menus::sep(ui);
             }
-            menu_body(app, ui, bar)
+            CLICKED_ITEM.with(|c| *c.borrow_mut() = id.map(str::to_string));
+            menu_body(app, ui, bar);
+            CLICKED_ITEM.with(|c| *c.borrow_mut() = None);
         })
     });
 }
@@ -1283,9 +1290,52 @@ fn common_item(app: &mut App, ui: &mut Ui, key: &str) {
     }
 }
 
+thread_local! {
+    /// The button whose right click opened the bars' menu being drawn,
+    /// for the entries of its Customize list that concern that button.
+    static CLICKED_ITEM: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The tool of a toolbox button's id.
+fn tool_of_item(id: &str) -> Option<crate::tools::Tool> {
+    crate::tools::Tool::ALL.into_iter().find(|t| t.id() == id)
+}
+
+/// The entries of Customize for the button right-clicked (#6413): its
+/// Properties (shortcut and button, as at the top of the menu) and, for
+/// a tool with settings of its own, that tool's page of the Options;
+/// each left out when hidden in Options > Context Menus. Whether any was
+/// drawn.
+fn clicked_item_entries(app: &mut App, ui: &mut Ui) -> bool {
+    use crate::ui::menus::item;
+    use crate::ui::context_menu_filter::is_visible;
+    let Some(id) = CLICKED_ITEM.with(|c| c.borrow().clone()) else {
+        return false;
+    };
+    let mut drawn = false;
+    if is_visible("bars.item_properties") {
+        drawn = true;
+        if item(ui, "bars.item_properties", "", true) {
+            crate::ui::menus::open_command_properties(app, &id);
+        }
+    }
+    if let Some(page) = tool_of_item(&id).and_then(App::tool_options_page) {
+        if is_visible("bars.tool_options") {
+            drawn = true;
+            if item(ui, "bars.tool_options", "", true) {
+                app.open_options_page(page);
+            }
+        }
+    }
+    drawn
+}
+
 fn customize_menu(app: &mut App, ui: &mut Ui) {
     use crate::ui::menus::{item, radio, sep, sub};
     sub(ui, "bars.customize", |ui| {
+        if clicked_item_entries(app, ui) {
+            sep(ui);
+        }
         for menu_key in crate::ui::context_menu_filter::ordered_keys(&[
             "bars.default_button_size",
             "bars.toolbox_toolbar",

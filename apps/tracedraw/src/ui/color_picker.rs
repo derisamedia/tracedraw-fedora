@@ -461,6 +461,10 @@ pub fn eyedropper(ui: &mut Ui, id: Id, c: &mut Color) -> bool {
     if let Some(p) = take_pick(ui, id) {
         *c = p;
         changed = true;
+        // The viewer and the colour box drawn before the button in this
+        // frame show the picked colour in the next one, which nothing
+        // else would bring before the pointer moves (#6643).
+        ui.ctx().request_repaint();
     }
     let waiting = waiting(ui, id);
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
@@ -602,9 +606,11 @@ fn picker_popup_with(
     let mut open = ui.data(|d| d.get_temp::<Open>(id));
     // A colour its eyedropper asked for, picked from the drawing.
     let mut changed = false;
+    let mut picked = false;
     if let Some(p) = take_pick(ui, id) {
         *c = p;
         changed = true;
+        picked = true;
     }
     let was_picking = picking(ui.ctx());
     if clicked {
@@ -619,6 +625,11 @@ fn picker_popup_with(
         };
     }
     if let Some(mut st) = open {
+        // The viewer turns to a picked colour's hue: it kept the old one
+        // and showed another colour than the one picked (#6643).
+        if picked {
+            st.hue = viewer_point(*c).0;
+        }
         let screen = ui.ctx().content_rect();
         let placed = place(swatch, st.size, screen);
         // Dragged by its strip, kept inside the window.
@@ -732,6 +743,143 @@ fn picker_popup_with(
     changed
 }
 
+/// A channel of the precise colour editor (#5601): its model, name,
+/// limits and decimals.
+struct Channel {
+    model: &'static str,
+    name: &'static str,
+    max: f64,
+    lo: f64,
+    decimals: usize,
+}
+
+/// The channels of every model the precise editor shows at once.
+const CHANNELS: [Channel; 13] = [
+    Channel { model: "RGB", name: "R", max: 255.0, lo: 0.0, decimals: 0 },
+    Channel { model: "RGB", name: "G", max: 255.0, lo: 0.0, decimals: 0 },
+    Channel { model: "RGB", name: "B", max: 255.0, lo: 0.0, decimals: 0 },
+    Channel { model: "CMYK", name: "C", max: 100.0, lo: 0.0, decimals: 1 },
+    Channel { model: "CMYK", name: "M", max: 100.0, lo: 0.0, decimals: 1 },
+    Channel { model: "CMYK", name: "Y", max: 100.0, lo: 0.0, decimals: 1 },
+    Channel { model: "CMYK", name: "K", max: 100.0, lo: 0.0, decimals: 1 },
+    Channel { model: "HSB", name: "H", max: 360.0, lo: 0.0, decimals: 1 },
+    Channel { model: "HSB", name: "S", max: 100.0, lo: 0.0, decimals: 1 },
+    Channel { model: "HSB", name: "B", max: 100.0, lo: 0.0, decimals: 1 },
+    Channel { model: "Lab", name: "L", max: 100.0, lo: 0.0, decimals: 1 },
+    Channel { model: "Lab", name: "a", max: 127.0, lo: -128.0, decimals: 1 },
+    Channel { model: "Lab", name: "b", max: 127.0, lo: -128.0, decimals: 1 },
+];
+
+/// The values of `c` in `model`, as the precise editor shows them:
+/// RGB 0 to 255, CMYK and saturation, brightness in percent, hue in
+/// degrees, Lab as it is.
+pub fn channel_values(c: Color, model: &str) -> Vec<f64> {
+    let f = |v: f32| f64::from(v);
+    match (model, c.convert_to(model)) {
+        (_, Color::Rgb { r, g, b }) => vec![f(r) * 255.0, f(g) * 255.0, f(b) * 255.0],
+        (_, Color::Cmyk { c, m, y, k }) => vec![f(c) * 100.0, f(m) * 100.0, f(y) * 100.0, f(k) * 100.0],
+        (_, Color::Hsb { h, s, b }) => vec![f(h), f(s) * 100.0, f(b) * 100.0],
+        (_, Color::Lab { l, a, b }) => vec![f(l), f(a), f(b)],
+        _ => Vec::new(),
+    }
+}
+
+/// The colour `values` give in `model` (see [`channel_values`]).
+pub fn from_channel_values(model: &str, v: &[f64]) -> Option<Color> {
+    let g = |i: usize, k: f64| v.get(i).map(|x| (x / k) as f32);
+    Some(match model {
+        "RGB" => Color::Rgb { r: g(0, 255.0)?, g: g(1, 255.0)?, b: g(2, 255.0)? },
+        "CMYK" => Color::Cmyk { c: g(0, 100.0)?, m: g(1, 100.0)?, y: g(2, 100.0)?, k: g(3, 100.0)? },
+        "HSB" => Color::Hsb { h: g(0, 1.0)?, s: g(1, 100.0)?, b: g(2, 100.0)? },
+        "Lab" => Color::Lab { l: g(0, 1.0)?, a: g(1, 1.0)?, b: g(2, 1.0)? },
+        _ => return None,
+    })
+}
+
+/// The precise colour editor (#5601): a large viewer, the colour as it
+/// was beside the colour as it is now, and every model's values at once
+/// (RGB, CMYK, HSB and Lab, with decimals) to type or drag, the code,
+/// and the eyedropper. A value typed in one model sets the colour, which
+/// stays in its own model (a CMYK colour stays CMYK). True when the
+/// colour changed.
+pub fn precise_editor(ui: &mut Ui, id: Id, c: &mut Color, before: Color) -> bool {
+    let mut changed = false;
+    let mut picked = false;
+    if let Some(p) = take_pick(ui, id) {
+        *c = p;
+        changed = true;
+        picked = true;
+    }
+    let own = edit_model(*c);
+    let hue_id = id.with("hue");
+    let mut hue: f32 = ui.data(|d| d.get_temp(hue_id)).unwrap_or_else(|| viewer_point(*c).0);
+    // A picked colour's hue for the viewer (#6643).
+    if picked {
+        hue = viewer_point(*c).0;
+    }
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(250.0);
+            if let Some((h, s, b)) = crate::ui::color_docker::viewer(ui, hue, *c) {
+                hue = h;
+                *c = from_viewer(h, s, b, own);
+                changed = true;
+            }
+        });
+        ui.vertical(|ui| {
+            // Before and now, one above the other.
+            let (r, _) = ui.allocate_exact_size(Vec2::new(64.0, 64.0), Sense::hover());
+            let top = Rect::from_min_size(r.min, Vec2::new(64.0, 32.0));
+            let bottom = Rect::from_min_size(r.min + Vec2::new(0.0, 32.0), Vec2::new(64.0, 32.0));
+            paint_swatch(ui.painter(), top, c.to_rgb8());
+            paint_swatch(ui.painter(), bottom, before.to_rgb8());
+            ui.label(egui::RichText::new(tr("dialog.color_new_old")).size(10.5).color(Tokens::text_dim()));
+            ui.add_space(4.0);
+            changed |= model_list(ui, id.with("model"), c);
+            changed |= eyedropper(ui, id, c);
+            if hex_field(ui, id, c) {
+                hue = viewer_point(*c).0;
+                changed = true;
+            }
+        });
+    });
+    ui.add_space(6.0);
+    egui::Grid::new(id.with("channels"))
+        .num_columns(8)
+        .spacing([6.0, 4.0])
+        .show(ui, |ui| {
+            for model in ["RGB", "CMYK", "HSB", "Lab"] {
+                let mut vals = channel_values(*c, model);
+                let label = egui::RichText::new(model).strong();
+                ui.label(if model == own { label.color(Tokens::ACCENT) } else { label });
+                let mut edited = false;
+                for (k, ch) in CHANNELS.iter().filter(|ch| ch.model == model).enumerate() {
+                    ui.label(egui::RichText::new(ch.name).color(Tokens::text_dim()));
+                    if let Some(v) = vals.get_mut(k) {
+                        let r = ui.add(
+                            crate::ui::field::NumField::new(v)
+                                .range(ch.lo..=ch.max)
+                                .fixed_decimals(ch.decimals)
+                                .width(56.0),
+                        );
+                        edited |= r.changed();
+                    }
+                }
+                ui.end_row();
+                if edited {
+                    if let Some(n) = from_channel_values(model, &vals) {
+                        // The colour keeps its own model.
+                        *c = if model == own { n } else { n.convert_to(own) };
+                        hue = viewer_point(*c).0;
+                        changed = true;
+                    }
+                }
+            }
+        });
+    ui.data_mut(|d| d.insert_temp(hue_id, hue));
+    changed
+}
+
 /// The colour's hexadecimal code, typed or pasted: "#364C9F", "364c9f"
 /// or "#36f" sets the colour when Enter is pressed or the field is left;
 /// anything else leaves it. While the field has the focus it keeps what
@@ -765,6 +913,20 @@ pub fn hex_field(ui: &mut Ui, id: Id, c: &mut Color) -> bool {
             .rich_tip(crate::ui::tips::keyed("docker.hex_color"))
         })
         .inner;
+    // Clicked or tabbed into, the whole code is selected, as in the
+    // number fields beside it, so a new code types over it (#6252).
+    if r.gained_focus() {
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+            let n = text.chars().count();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(n),
+                )));
+            state.store(ui.ctx(), edit_id);
+        }
+    }
     let mut changed = false;
     if r.lost_focus() {
         ui.data_mut(|d| d.remove::<String>(buffer_id));
@@ -880,6 +1042,56 @@ mod tests {
         let before = c;
         assert!(!type_code(&mut c, "#zz12"));
         assert_eq!(c, before);
+    }
+
+    /// #6252: a click in the hexadecimal field selects the whole code,
+    /// as in the number fields, so the code typed next replaces it.
+    #[test]
+    fn a_click_in_the_hexadecimal_field_selects_the_code() {
+        let ctx = crate::theme::ui_context();
+        let id = Id::new("hex_click_test");
+        let edit = id.with("hex");
+        let frame = |c: &mut Color, events: Vec<egui::Event>| -> bool {
+            let input = egui::RawInput {
+                screen_rect: Some(screen()),
+                events,
+                ..Default::default()
+            };
+            let mut changed = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                changed |= hex_field(ui, id, c);
+            });
+            out.textures_delta.clear();
+            changed
+        };
+        let mut c = Color::rgb8(255, 255, 255);
+        frame(&mut c, Vec::new());
+        let rect = ctx.read_response(edit).expect("the field").rect;
+        // Well inside the code, not at its start or end.
+        let at = Pos2::new(rect.left() + rect.width() * 0.4, rect.center().y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut c, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut c, vec![button(true)]);
+        frame(&mut c, vec![button(false)]);
+        frame(&mut c, Vec::new());
+        assert!(ctx.memory(|m| m.has_focus(edit)), "the field has the focus");
+        frame(&mut c, vec![egui::Event::Text("#364C9F".into())]);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let changed = frame(&mut c, vec![enter]);
+        frame(&mut c, Vec::new());
+        assert!(changed, "the typed code replaced the old one");
+        assert_eq!(c.to_rgb8(), [54, 76, 159]);
     }
 
     #[test]
@@ -1167,5 +1379,21 @@ mod tests {
             "{d:?}"
         );
         assert!(screen().contains_rect(moved.popup));
+    }
+
+    /// #5601: every model's values read and write back.
+    #[test]
+    fn channel_values_go_both_ways() {
+        let red = Color::rgb8(255, 0, 0);
+        let v = channel_values(red, "RGB");
+        assert_eq!(v, vec![255.0, 0.0, 0.0]);
+        assert_eq!(from_channel_values("RGB", &v), Some(red));
+        let k = Color::Cmyk { c: 0.125, m: 0.5, y: 0.0, k: 0.0 };
+        let v = channel_values(k, "CMYK");
+        assert!((v[0] - 12.5).abs() < 1e-4, "decimals kept: {v:?}");
+        assert_eq!(from_channel_values("CMYK", &v), Some(k));
+        assert_eq!(channel_values(red, "HSB").len(), 3);
+        assert_eq!(channel_values(red, "Lab").len(), 3);
+        assert_eq!(from_channel_values("nothing", &[1.0]), None);
     }
 }

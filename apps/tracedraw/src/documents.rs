@@ -46,6 +46,7 @@ pub struct DocSlot {
     pub selection: Vec<ShapeId>,
     pub file: Option<PathBuf>,
     pub opened_from: Option<PathBuf>,
+    pub cdr_lossy_source: Option<PathBuf>,
     pub remote: Option<crate::github::Remote>,
     pub cdr_version: Option<u16>,
     pub cdr_unsaved_version: Option<u16>,
@@ -95,6 +96,7 @@ impl Default for DocSlot {
             selection: Vec::new(),
             file: None,
             opened_from: None,
+            cdr_lossy_source: None,
             remote: None,
             cdr_version: None,
             cdr_unsaved_version: None,
@@ -154,6 +156,7 @@ impl App {
         std::mem::swap(&mut self.engine, &mut slot.engine);
         std::mem::swap(&mut self.file, &mut slot.file);
         std::mem::swap(&mut self.opened_from, &mut slot.opened_from);
+        std::mem::swap(&mut self.cdr_lossy_source, &mut slot.cdr_lossy_source);
         std::mem::swap(&mut self.remote, &mut slot.remote);
         std::mem::swap(&mut self.cdr_version, &mut slot.cdr_version);
         std::mem::swap(&mut self.cdr_unsaved_version, &mut slot.cdr_unsaved_version);
@@ -272,6 +275,7 @@ impl App {
             self.finish_clip_frame_edit();
         }
         self.clip_edit_outer.clear();
+        self.symbol_edit_outer = None;
         // Editing a symmetry ends with the drawing it is in; it stayed on,
         // its message in the status bar over the next drawing (#442).
         if self.symmetry_edit.is_some() {
@@ -288,6 +292,7 @@ impl App {
         self.dimension_labels_seen.clear();
         self.table_edit = None;
         self.three_point_base = None;
+        self.three_point_first = None;
         self.dimension_points.clear();
         self.node_selection.clear();
         self.selected_guides.clear();
@@ -344,6 +349,7 @@ impl App {
         self.selection.clear();
         self.file = file;
         self.opened_from = None;
+        self.cdr_lossy_source = None;
         self.remote = None;
         self.cdr_version = None;
         self.cdr_unsaved_version = None;
@@ -609,6 +615,7 @@ impl App {
         self.selection.clear();
         self.file = None;
         self.opened_from = None;
+        self.cdr_lossy_source = None;
         self.cdr_version = None;
         self.cdr_unsaved_version = None;
         self.tdraw_version = None;

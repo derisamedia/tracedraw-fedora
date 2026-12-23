@@ -32,6 +32,12 @@ pub enum Command {
     SetDocumentData {
         data: Vec<(String, String)>,
     },
+    /// A layer's own colour, which Wireframe can draw its objects in
+    /// (#5799); `None` takes it away.
+    SetLayerColor {
+        layer: LayerId,
+        color: Option<crate::Color>,
+    },
 
     // Pages
     AddPage {
@@ -77,6 +83,13 @@ pub enum Command {
     /// objects on it show and can be picked from every page. Does nothing
     /// when the drawing has one already.
     AddDesktopLayer {
+        name: String,
+    },
+    /// A guides layer (#5810) on `page`, or on the master page (every
+    /// page) when `None`, unless it has one already.
+    AddGuidesLayer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<PageId>,
         name: String,
     },
     /// A master layer constrained to document page positions.
@@ -300,6 +313,13 @@ pub enum Command {
     TransformShapes {
         shapes: Vec<ShapeId>,
         transform: Affine,
+    },
+    /// Multiply the lengths of each shape's effects (shadow offset and
+    /// blur, contour distance, extrusion depth and the rest) by `factor`,
+    /// as after a resize by that much.
+    ScaleEffects {
+        shapes: Vec<ShapeId>,
+        factor: f64,
     },
     SetFill {
         shapes: Vec<ShapeId>,
@@ -545,6 +565,11 @@ pub enum Command {
     /// Merge several shapes into one curve (even-odd fill), like Ctrl+L.
     Combine {
         shapes: Vec<ShapeId>,
+        /// The part whose fill, outline and transparency the curve takes
+        /// (the one picked last, as Weld does, #5826); `None` for the
+        /// part on top.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<ShapeId>,
     },
     /// Split a curve into one object per subpath, like Ctrl+K.
     BreakApart {
@@ -568,6 +593,14 @@ pub enum Command {
     /// Take the contents out of a clip frame, leaving the frame as a plain object.
     ExtractContents {
         clip: ShapeId,
+    },
+    /// Take only `shapes` (objects of its contents, at any depth) out of
+    /// the clip frame `clip`, onto the page just above the object holding
+    /// the frame, where they show; the frame keeps its other contents
+    /// (#5617).
+    ExtractFromClip {
+        clip: ShapeId,
+        shapes: Vec<ShapeId>,
     },
     RenamePage {
         page: PageId,
@@ -719,6 +752,7 @@ impl Command {
             self,
             Command::SetTitle { .. }
                 | Command::SetDocumentData { .. }
+                | Command::SetLayerColor { .. }
                 | Command::MovePage { .. }
                 | Command::RenamePage { .. }
                 | Command::RenameLayer { .. }
@@ -773,6 +807,7 @@ impl Command {
             Command::SelectSame { .. } => "Select Same",
             Command::SetTitle { .. } => "Rename Document",
             Command::SetDocumentData { .. } => "Document Data",
+            Command::SetLayerColor { .. } => "Layer Color",
             Command::AddPage { .. } | Command::InsertPage { .. } => "Insert Page",
             Command::DeletePage { .. } => "Delete Page",
             Command::ResizePage { .. } => "Resize Page",
@@ -780,6 +815,7 @@ impl Command {
             Command::AddMasterLayer { .. } => "New Master Layer",
             Command::AddRangeLayer { .. } => "New Range Layer",
             Command::AddDesktopLayer { .. } => "New Desktop Layer",
+            Command::AddGuidesLayer { .. } => "New Guides Layer",
             Command::SetLayerPageRange { .. } => "Layer Page Range",
             Command::AddMasterPage { .. } => "New Master Page",
             Command::DeleteMasterPage { .. } => "Delete Master Page",
@@ -821,6 +857,7 @@ impl Command {
             Command::AddShape { .. } => "Create Object",
             Command::DeleteShapes { .. } => "Delete",
             Command::TransformShapes { .. } => "Transform",
+            Command::ScaleEffects { .. } => "Scale Effects",
             Command::SetFill { .. } => "Fill",
             Command::SetStroke { .. } => "Outline",
             Command::PatchStroke { .. } => "Outline",
@@ -867,6 +904,7 @@ impl Command {
             Command::BreakApart { .. } | Command::BreakApartKeepHoles { .. } => "Break Apart",
             Command::PlaceInside { .. } => "Place Inside Frame",
             Command::ExtractContents { .. } => "Extract Contents",
+            Command::ExtractFromClip { .. } => "Extract Selected Contents",
             Command::RenamePage { .. } => "Rename Page",
             Command::DuplicatePage { .. } => "Duplicate Page",
             Command::RenameLayer { .. } => "Rename Layer",
@@ -885,9 +923,33 @@ impl Command {
         }
     }
 
+    /// With facing pages, the command (one that will go through) pairs
+    /// the pages into spreads anew: a page added between others, removed,
+    /// moved or duplicated, or facing pages turned off or started on the
+    /// other side. Objects lying on the facing page become its own first
+    /// (see [`Document::settle_spread_strays`], #6307).
+    fn pairs_pages_anew(&self, doc: &Document) -> bool {
+        if doc.facing().is_none() {
+            return false;
+        }
+        let has = |page: &PageId| doc.pages.iter().any(|p| p.id == *page);
+        match self {
+            Command::DeletePage { page } => doc.pages.len() > 1 && has(page),
+            Command::InsertPage { at, .. } => *at < doc.pages.len(),
+            Command::MovePage { page, .. } | Command::DuplicatePage { page, .. } => has(page),
+            Command::SetMetadata { metadata } => {
+                metadata.facing_pages.then_some(metadata.facing_start) != doc.facing()
+            }
+            _ => false,
+        }
+    }
+
     /// Apply the command to a document. Fails without touching the document
     /// when it refers to objects that do not exist.
     pub fn apply(&self, doc: &mut Document) -> Result<()> {
+        if self.pairs_pages_anew(doc) {
+            doc.settle_spread_strays();
+        }
         match self {
             Command::SelectSame {
                 page,
@@ -901,6 +963,13 @@ impl Command {
             }
             Command::SetTitle { title } => doc.title = title.clone(),
             Command::SetDocumentData { data } => doc.data = data.clone(),
+            Command::SetLayerColor { layer, color } => {
+                doc.layer(*layer)?;
+                doc.layer_colors.retain(|(id, _)| id != layer);
+                if let Some(c) = color {
+                    doc.layer_colors.push((*layer, *c));
+                }
+            }
 
             Command::AddPage { name, size, layer } => {
                 let n = doc.pages.len() + 1;
@@ -990,6 +1059,16 @@ impl Command {
             Command::AddMasterLayer { name, scope } => {
                 let id = doc.ids_mut().layer();
                 doc.master.push(Layer::master(id, name.clone(), *scope));
+            }
+            Command::AddGuidesLayer { page, name } => {
+                let id = doc.ids_mut().layer();
+                let layers = match page {
+                    Some(p) => &mut doc.page_mut(*p)?.layers,
+                    None => &mut doc.master,
+                };
+                if !layers.iter().any(|l| l.guides) {
+                    layers.push(Layer::guides(id, name.clone()));
+                }
             }
             Command::AddDesktopLayer { name } => {
                 if !doc.master.iter().any(|l| l.desktop) {
@@ -1498,6 +1577,12 @@ impl Command {
                                 sp.fill = None;
                             }
                         }
+                        // A table is drawn from its cells: the fill is
+                        // the background of the cells without one of
+                        // their own (#6373).
+                        if let ShapeKind::Table(t) = &mut s.kind {
+                            t.cell_fill = fill.clone();
+                        }
                     });
                 }
             }
@@ -1517,6 +1602,11 @@ impl Command {
                             for sp in spans {
                                 sp.outline = None;
                             }
+                        }
+                        // A table's outline is its border, on the cell
+                        // edges without one of their own (#6373).
+                        if let ShapeKind::Table(t) = &mut s.kind {
+                            t.border = stroke.clone();
                         }
                     });
                 }
@@ -1545,6 +1635,11 @@ impl Command {
                                 }
                             }
                         }
+                        // A table's border, on the cell edges without one
+                        // of their own (#6373).
+                        if let ShapeKind::Table(t) = &mut s.kind {
+                            t.border = Some(crate::patch::patch_stroke(t.border.as_ref(), stroke, fields));
+                        }
                     });
                 }
             }
@@ -1558,7 +1653,12 @@ impl Command {
                 }
                 for id in shapes {
                     for_group_deep(any_mut(doc, *id)?, &mut |s| {
-                        s.fill = crate::patch::patch_fill(&s.fill, fill, fields)
+                        s.fill = crate::patch::patch_fill(&s.fill, fill, fields);
+                        // A table's background, for its cells without a
+                        // fill of their own (#6373).
+                        if let ShapeKind::Table(t) = &mut s.kind {
+                            t.cell_fill = crate::patch::patch_fill(&t.cell_fill, fill, fields);
+                        }
                     });
                 }
             }
@@ -1726,6 +1826,35 @@ impl Command {
 
             Command::Group { shapes } => {
                 if shapes.is_empty() {
+                    return Ok(());
+                }
+                // Objects of one group (picked in the Objects panel or in
+                // the group in focus) are grouped where they are: the new
+                // group goes in their group, at the place of the lowest of
+                // them (#6237: nothing happened).
+                if let Some(parent) = one_group_holding(doc, shapes) {
+                    let gid = doc.ids_mut().shape();
+                    let ShapeKind::Group { children } = &mut any_mut(doc, parent)?.kind else {
+                        return Err(Error::ShapeNotFound(parent));
+                    };
+                    let mut at: Vec<usize> = shapes
+                        .iter()
+                        .map(|id| {
+                            children
+                                .iter()
+                                .position(|c| c.id == *id)
+                                .ok_or(Error::ShapeNotFound(*id))
+                        })
+                        .collect::<Result<_>>()?;
+                    at.sort_unstable();
+                    at.dedup();
+                    let insert_at = at[0];
+                    let mut members: Vec<Shape> =
+                        at.iter().rev().map(|i| children.remove(*i)).collect();
+                    members.reverse();
+                    let mut group = Shape::new(gid, ShapeKind::Group { children: members });
+                    group.stroke = None;
+                    children.insert(insert_at.min(children.len()), group);
                     return Ok(());
                 }
                 // The group lives in the layer of the topmost member, at the
@@ -2002,7 +2131,7 @@ impl Command {
                     }
                 }
             }
-            Command::Combine { shapes } => {
+            Command::Combine { shapes, style } => {
                 if shapes.len() < 2 {
                     return Ok(());
                 }
@@ -2011,12 +2140,17 @@ impl Command {
                     .map(|id| doc.locate(*id).map(|(l, i)| (*id, l, i)))
                     .collect::<Result<_>>()?;
                 located.sort_by_key(|(_, _, i)| *i);
-                // Result takes the attributes of the topmost shape.
+                // The result keeps the id of the topmost shape and takes the
+                // attributes of `style` when it is one of the parts (the
+                // last picked, #5826), else of the topmost.
                 let top_id = located
                     .last()
                     .map(|(id, _, _)| *id)
                     .ok_or(Error::ShapeNotFound(shapes[0]))?;
-                let top = doc.shape(top_id)?.1.clone();
+                let look_id = style
+                    .filter(|id| located.iter().any(|(l, _, _)| l == id))
+                    .unwrap_or(top_id);
+                let top = doc.shape(look_id)?.1.clone();
                 let layer_id = located[0].1;
                 let insert_at = located[0].2;
                 // Open curves stay open (#1934): the result is an open
@@ -2254,8 +2388,17 @@ impl Command {
                 let (flid, fi) = doc.locate(*frame)?;
                 let mut frame_shape = doc.layer_mut(flid)?.shapes.remove(fi);
                 // A clip frame already: the objects join its contents,
-                // over the ones it holds.
+                // over the ones it holds, brought into its space where it
+                // was moved or sized since it was made (#6755: they landed
+                // as far off as the frame had moved, out of sight).
                 if let ShapeKind::ClipFrame { contents, .. } = &mut frame_shape.kind {
+                    let space = frame_shape.transform;
+                    if space != Affine::IDENTITY && space.determinant().abs() > 1e-12 {
+                        let back = space.inverse();
+                        for s in &mut inner {
+                            s.transform_by(back);
+                        }
+                    }
                     contents.extend(inner);
                     let target = &mut doc.layer_mut(flid)?.shapes;
                     target.insert(fi.min(target.len()), frame_shape);
@@ -2279,6 +2422,9 @@ impl Command {
                 clip.opacity = frame_shape.opacity;
                 let target = &mut doc.layer_mut(flid)?.shapes;
                 target.insert(fi.min(target.len()), clip);
+            }
+            Command::ExtractFromClip { clip, shapes } => {
+                extract_from_clip(doc, *clip, shapes)?;
             }
             Command::ExtractContents { clip } => {
                 // A clip frame inside a group (a template's): its contents
@@ -2418,6 +2564,14 @@ impl Command {
                     }
                     let layers = &mut doc.page_mut(*page)?.layers;
                     layers.insert((*index).min(layers.len()), moved);
+                }
+            }
+            Command::ScaleEffects { shapes, factor } => {
+                for id in shapes {
+                    any(doc, *id)?;
+                }
+                for id in shapes {
+                    any_mut(doc, *id)?.scale_effects(*factor);
                 }
             }
             Command::SetShadow { shapes, shadow } => {
@@ -2703,6 +2857,28 @@ fn link_text_content(doc: &mut Document, shapes: &[ShapeId]) -> Result<()> {
     Ok(())
 }
 
+/// The group all of `shapes` lie in directly, when they are not on a
+/// layer of their own (#6237); `None` for objects on a layer, in
+/// different groups, or in a clip frame.
+fn one_group_holding(doc: &Document, shapes: &[ShapeId]) -> Option<ShapeId> {
+    let mut parent = None;
+    for id in shapes {
+        let p = *doc.ancestors(*id).last()?;
+        if parent.is_some_and(|q| q != p) {
+            return None;
+        }
+        parent = Some(p);
+    }
+    let parent = parent?;
+    let ShapeKind::Group { children } = &doc.find_shape(parent)?.kind else {
+        return None;
+    };
+    shapes
+        .iter()
+        .all(|id| children.iter().any(|c| c.id == *id))
+        .then_some(parent)
+}
+
 fn any_mut(doc: &mut Document, id: ShapeId) -> Result<&mut Shape> {
     doc.find_shape_mut(id).ok_or(Error::ShapeNotFound(id))
 }
@@ -2777,6 +2953,65 @@ fn drop_empty_groups(shapes: &mut Vec<Shape>) {
 
 /// [`Command::PlaceBeside`] (`in_front` given) and
 /// [`Command::PlaceInGroup`] (`None`: into the group `target`, on top).
+/// Take `id` out of `shapes` or the groups and clip frame contents in
+/// them (not out of a frame's own outline).
+fn take_nested(shapes: &mut Vec<Shape>, id: ShapeId) -> Option<Shape> {
+    if let Some(i) = shapes.iter().position(|s| s.id == id) {
+        return Some(shapes.remove(i));
+    }
+    shapes.iter_mut().find_map(|s| match &mut s.kind {
+        ShapeKind::Group { children } => take_nested(children, id),
+        ShapeKind::ClipFrame { contents, .. } => take_nested(contents, id),
+        _ => None,
+    })
+}
+
+/// [`Command::ExtractFromClip`]: each of `shapes` inside the contents of
+/// `clip` comes out with its place on the page, in drawing order, just
+/// above the top object holding the frame.
+fn extract_from_clip(doc: &mut Document, clip: ShapeId, shapes: &[ShapeId]) -> Result<()> {
+    if !matches!(
+        doc.find_shape(clip).ok_or(Error::ShapeNotFound(clip))?.kind,
+        ShapeKind::ClipFrame { .. }
+    ) {
+        return Err(Error::ShapeNotFound(clip));
+    }
+    let top = doc.top_level_of(clip).ok_or(Error::ShapeNotFound(clip))?;
+    let mut moving: Vec<Shape> = Vec::new();
+    for id in shapes {
+        let inside = doc.ancestors(*id);
+        // Only the contents of this frame, each once, and not one whose
+        // holder also comes out.
+        if !inside.contains(&clip) || inside.iter().any(|a| shapes.contains(a)) {
+            continue;
+        }
+        if moving.iter().any(|m| m.id == *id) {
+            continue;
+        }
+        let space = doc.parent_transform(*id).unwrap_or(Affine::IDENTITY);
+        let taken = match doc.find_shape_mut(clip).map(|f| &mut f.kind) {
+            Some(ShapeKind::ClipFrame { contents, .. }) => take_nested(contents, *id),
+            _ => None,
+        };
+        if let Some(mut s) = taken {
+            s.transform_by(space);
+            moving.push(s);
+        }
+    }
+    if moving.is_empty() {
+        return Ok(());
+    }
+    if let Some(ShapeKind::ClipFrame { contents, .. }) = doc.find_shape_mut(clip).map(|f| &mut f.kind) {
+        drop_empty_groups(contents);
+    }
+    let (lid, i) = doc.locate(top)?;
+    let layer = doc.layer_mut(lid)?;
+    for (k, s) in moving.into_iter().enumerate() {
+        layer.shapes.insert(i + 1 + k, s);
+    }
+    Ok(())
+}
+
 fn place_nested(
     doc: &mut Document,
     shapes: &[ShapeId],
@@ -4467,11 +4702,51 @@ mod tests {
         // Combine of the loose ones, named back to front.
         let mut loose = want_rest.clone();
         loose.reverse();
-        Command::Combine { shapes: loose }.apply(&mut doc).unwrap();
+        Command::Combine {
+            shapes: loose,
+            style: None,
+        }
+        .apply(&mut doc)
+        .unwrap();
         let shapes = &doc.pages[0].layers[0].shapes;
         assert_eq!(shapes.len(), 3, "front, group and the combined curve");
         assert_eq!(shapes[0].id, fid);
         assert_eq!(shapes[1].id, g);
+    }
+
+    /// #6237: objects picked inside a group (in the Objects panel) are
+    /// grouped there: a new group in their group, at the place of the
+    /// lowest of them, the others staying where they were.
+    #[test]
+    fn objects_inside_a_group_are_grouped_inside_it() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let mut ids = Vec::new();
+        for k in 0..6 {
+            let s = rect(&mut doc, k as f64 * 20.0);
+            ids.push(s.id);
+            Command::AddShape { layer, shape: s }.apply(&mut doc).unwrap();
+        }
+        Command::Group { shapes: ids[..5].to_vec() }.apply(&mut doc).unwrap();
+        let outer = doc.pages[0].layers[0].shapes[0].id;
+        Command::Group { shapes: vec![ids[3], ids[1], ids[2]] }
+            .apply(&mut doc)
+            .unwrap();
+        let ShapeKind::Group { children } = &doc.find_shape(outer).unwrap().kind else {
+            panic!("the outer group");
+        };
+        assert_eq!(children.len(), 3);
+        assert_eq!(children[0].id, ids[0]);
+        assert_eq!(children[2].id, ids[4]);
+        let ShapeKind::Group { children: inner } = &children[1].kind else {
+            panic!("the new group in the outer one");
+        };
+        let inner: Vec<ShapeId> = inner.iter().map(|c| c.id).collect();
+        assert_eq!(inner, vec![ids[1], ids[2], ids[3]]);
+        // The layer keeps the outer group and the loose object.
+        assert_eq!(doc.pages[0].layers[0].shapes.len(), 2);
+        // An object of the group with one on the layer is not grouped.
+        assert!(Command::Group { shapes: vec![ids[0], ids[5]] }.apply(&mut doc).is_err());
     }
 
     /// Keeping only the objects still there checks nested ones and drops
@@ -5181,6 +5456,7 @@ mod tests {
             .unwrap();
         Command::Combine {
             shapes: vec![ia, ib],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();
@@ -5223,7 +5499,12 @@ mod tests {
             for shape in [under, top] {
                 Command::AddShape { layer, shape }.apply(&mut doc).unwrap();
             }
-            Command::Combine { shapes: ids }.apply(&mut doc).unwrap();
+            Command::Combine {
+                shapes: ids,
+                style: None,
+            }
+            .apply(&mut doc)
+            .unwrap();
             doc.layer(layer).unwrap().shapes[0].fill.clone()
         };
         // A part inside the mesh's square: the mesh, on the page.
@@ -5390,6 +5671,7 @@ mod tests {
         }
         Command::Combine {
             shapes: vec![ia, ib],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();
@@ -5407,6 +5689,7 @@ mod tests {
         assert!(!path.elements().contains(&PathEl::ClosePath));
         Command::Combine {
             shapes: vec![ib, ic],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();
@@ -5636,6 +5919,41 @@ mod tests {
         assert!(d.shape(group).is_ok());
     }
 
+    /// #6755: an object put into a clip frame that already holds one, the
+    /// frame moved and sized since it was made, stays where it showed; it
+    /// landed as far off as the frame had moved, out of sight.
+    #[test]
+    fn a_second_object_placed_in_a_moved_clip_frame_stays_where_it_was() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let frame = rect(&mut doc, 0.0);
+        let logo = rect(&mut doc, 2.0);
+        let shape = rect(&mut doc, 40.0);
+        let (fr, lg, sh) = (frame.id, logo.id, shape.id);
+        let mut e = crate::Engine::new(doc);
+        for s in [frame, logo, shape] {
+            e.run(&Command::AddShape { layer, shape: s }).unwrap();
+        }
+        e.run(&Command::PlaceInside { contents: vec![lg], frame: fr }).unwrap();
+        e.run(&Command::TransformShapes {
+            shapes: vec![fr],
+            transform: Affine::translate((30.0, 5.0)) * Affine::scale(1.5),
+        })
+        .unwrap();
+        let logo_shown = e.document().shape_on_page(lg).unwrap().bounds();
+        let shown = e.document().shape_on_page(sh).unwrap().bounds();
+        e.run(&Command::PlaceInside { contents: vec![sh], frame: fr }).unwrap();
+        let d = e.document();
+        assert!(d.shape(sh).is_err(), "off the layer");
+        let now = d.shape_on_page(sh).unwrap().bounds();
+        assert!(
+            (now.x0 - shown.x0).abs() < 1e-9 && (now.y0 - shown.y0).abs() < 1e-9 && (now.x1 - shown.x1).abs() < 1e-9,
+            "{now:?} {shown:?}"
+        );
+        let logo_now = d.shape_on_page(lg).unwrap().bounds();
+        assert!((logo_now.x0 - logo_shown.x0).abs() < 1e-9, "the first stays: {logo_now:?}");
+    }
+
     #[test]
     fn clip_frame_place_and_extract() {
         let mut doc = Document::default();
@@ -5665,6 +5983,63 @@ mod tests {
             .unwrap();
         assert_eq!(doc.layer(layer).unwrap().shapes.len(), 2);
         assert!(doc.shape(ia).is_ok());
+    }
+
+    /// #5617: only the chosen contents come out of a clip frame, where
+    /// they showed; the frame keeps the rest.
+    #[test]
+    fn extract_from_clip_takes_only_the_chosen_contents() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let a = rect(&mut doc, 0.0);
+        let c = rect(&mut doc, 2.0);
+        let b = rect(&mut doc, 5.0);
+        let (ia, ic, ib) = (a.id, c.id, b.id);
+        for shape in [a, c, b] {
+            Command::AddShape { layer, shape }.apply(&mut doc).unwrap();
+        }
+        Command::PlaceInside {
+            contents: vec![ia, ic],
+            frame: ib,
+        }
+        .apply(&mut doc)
+        .unwrap();
+        // The clip frame moved after the contents went in.
+        Command::TransformShapes {
+            shapes: vec![ib],
+            transform: Affine::translate((10.0, 0.0)),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let before = doc.shape_on_page(ia).unwrap().bounds();
+        Command::ExtractFromClip {
+            clip: ib,
+            shapes: vec![ia],
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let shapes = &doc.layer(layer).unwrap().shapes;
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[1].id, ia, "just above the frame");
+        assert!(doc.shape(ia).is_ok());
+        match &doc.shape(ib).unwrap().1.kind {
+            ShapeKind::ClipFrame { contents, .. } => {
+                assert_eq!(contents.len(), 1);
+                assert_eq!(contents[0].id, ic);
+            }
+            _ => panic!("still a clip frame"),
+        }
+        let after = doc.shape_on_page(ia).unwrap().bounds();
+        assert!((before.x0 - after.x0).abs() < 1e-9 && (before.y1 - after.y1).abs() < 1e-9);
+        // An object that is not in the frame is left alone.
+        let mut d = doc.clone();
+        Command::ExtractFromClip {
+            clip: ib,
+            shapes: vec![ia],
+        }
+        .apply(&mut d)
+        .unwrap();
+        assert_eq!(d.layer(layer).unwrap().shapes.len(), 2);
     }
 
     /// Objects placed inside a frame keep their stacking order, the
@@ -5829,6 +6204,7 @@ mod tests {
         }
         Command::Combine {
             shapes: vec![ia, ib],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();

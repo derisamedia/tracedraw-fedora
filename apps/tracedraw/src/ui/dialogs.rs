@@ -43,7 +43,9 @@ pub(crate) fn ico_size_combo(ui: &mut Ui, size: &mut u32, width: f32) -> egui::R
 /// The pixel size a raster export of `w_mm` by `h_mm` has at `dpi` (the
 /// renderer rounds up).
 pub fn export_pixels(w_mm: f64, h_mm: f64, dpi: f64) -> (u32, u32) {
-    let px = |mm: f64| (mm / 25.4 * dpi).ceil().clamp(1.0, f64::from(u32::MAX)) as u32;
+    let px = |mm: f64| {
+        tracedraw_render::whole_pixels(mm / 25.4 * dpi).clamp(1.0, f64::from(u32::MAX)) as u32
+    };
     (px(w_mm), px(h_mm))
 }
 
@@ -85,6 +87,10 @@ pub struct ExportState {
     /// number (#4674).
     pub page_names: bool,
     pub selection_only: bool,
+    /// Every shown object of the current page, those off the page too,
+    /// in a picture sized to fit them (#5524; the choice shows with
+    /// Options > Export `export_all_objects_choice`).
+    pub all_objects: bool,
     /// Plain PDF: convert process colours to CMYK for print.
     pub pdf_cmyk: bool,
     pub transparent: bool,
@@ -127,6 +133,9 @@ pub struct ExportState {
     pub tags: String,
     /// WebP without loss (else lossy at the quality, #592).
     pub webp_lossless: bool,
+    /// PNG, JPEG and TIFF in RGB, and a plain PDF, carry the RGB colour
+    /// profile their colours are in (#6566). Off at first: no profile.
+    pub embed_profile: bool,
     /// TIFF: how the pixels are compressed, an index (0 none, 1 LZW,
     /// 2 ZIP; #4802).
     pub tiff_compression: usize,
@@ -195,6 +204,7 @@ impl Default for ExportState {
             separate_pages: false,
             page_names: false,
             selection_only: false,
+            all_objects: false,
             pdf_cmyk: false,
             transparent: true,
             anti_alias: true,
@@ -218,6 +228,7 @@ impl Default for ExportState {
             title: String::new(),
             tags: String::new(),
             webp_lossless: false,
+            embed_profile: false,
             tiff_compression: 1,
             preset: String::new(),
             preset_name: None,
@@ -238,6 +249,45 @@ impl Default for ExportState {
             dxf_curves: 0,
             wmf_solid_dashes: false,
         }
+    }
+}
+
+impl ExportState {
+    pub(crate) fn set_selection_only(&mut self, selected: bool) {
+        self.selection_only = selected;
+        if selected {
+            self.all_objects = false;
+        }
+    }
+
+    fn set_all_objects(&mut self, all: bool) {
+        self.all_objects = all;
+        if all {
+            self.selection_only = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod export_scope_tests {
+    use super::ExportState;
+
+    #[test]
+    fn changing_the_export_scope_clears_the_other_choice() {
+        let mut st = ExportState::default();
+        st.set_selection_only(true);
+        st.set_all_objects(true);
+        assert!(!st.selection_only && st.all_objects);
+
+        st.set_selection_only(true);
+        assert!(st.selection_only && !st.all_objects);
+
+        st.set_selection_only(false);
+        assert!(!st.selection_only && !st.all_objects);
+
+        st.set_all_objects(true);
+        st.set_all_objects(false);
+        assert!(!st.selection_only && !st.all_objects);
     }
 }
 
@@ -415,7 +465,7 @@ impl ExportState {
     /// current page (#1382).
     pub fn page_indexes(&self, count: usize, current: usize) -> Vec<usize> {
         let current = vec![current.min(count.saturating_sub(1))];
-        if self.selection_only || !self.all_pages {
+        if self.selection_only || self.all_objects || !self.all_pages {
             return current;
         }
         if self.page_list {
@@ -521,6 +571,17 @@ impl ExportState {
             web: true,
             ..Default::default()
         }
+    }
+    /// Export for Web for a drawing in `units` whose pixels are `dpi`
+    /// dots per inch: a drawing measured in pixels comes out at its own
+    /// resolution, so a 1280 by 720 px page is 1280 by 720 pixels; at
+    /// 96 dpi a page of 72 dpi pixels came out a third larger (#5766).
+    pub fn web_for(units: crate::app::Units, dpi: f64) -> Self {
+        let mut st = Self::web();
+        if units == crate::app::Units::Pixels && dpi.is_finite() && dpi > 0.0 {
+            st.dpi = dpi.clamp(MIN_EXPORT_DPI, 2400.0);
+        }
+        st
     }
     pub fn office() -> Self {
         ExportState {
@@ -755,6 +816,8 @@ pub struct PrintState {
     /// The booklet bound at the top, a spread's pages one above the
     /// other (#4515).
     pub booklet_top: bool,
+    /// The booklet read right to left (#5592).
+    pub booklet_rtl: bool,
     /// What the preflight found when the dialog opened.
     pub preflight: Option<Vec<crate::preflight::Issue>>,
     /// The dialog's tab: 0 General, 1 Color, 2 Composite, 3 Layout,
@@ -968,6 +1031,7 @@ impl PrintState {
                 _ => 2,
             },
             top_bound: self.booklet_top,
+            right_to_left: self.booklet_rtl,
         }
     }
 
@@ -993,6 +1057,24 @@ impl PrintState {
         } else {
             s
         })
+    }
+
+    /// The paper chosen in the printer's own settings (Properties) as the
+    /// sheet, when that printer is the one printed to: the Custom sheet of
+    /// its size, turned as chosen there (#5812).
+    pub fn take_printer_paper(&mut self, paper: &crate::printers::ChosenPaper) {
+        let ours = self.destination == 0 && self.printer.as_deref() == Some(paper.printer.as_str());
+        let (w, h) = (paper.size.width, paper.size.height);
+        if !ours || !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
+            return;
+        }
+        self.sheet = CUSTOM_SHEET;
+        self.custom_sheet = Size::new(w.min(h), w.max(h));
+        match paper.landscape {
+            Some(true) => self.orientation = 2,
+            Some(false) => self.orientation = 1,
+            None => {}
+        }
     }
 
     /// The tiles' paper with Tile on: the Sheet field's size, or A4 when
@@ -1147,6 +1229,7 @@ impl Default for PrintState {
             creep: 0.0,
             booklet_gap: 0.0,
             booklet_top: false,
+            booklet_rtl: false,
             preflight: None,
             tab: 0,
             destination: 0,
@@ -1324,6 +1407,10 @@ pub struct PropertyFind {
     pub new_width: f64,
     pub set_font: bool,
     pub new_font: String,
+    /// The replaced text takes a new size too (#5597).
+    pub set_size: bool,
+    /// Points.
+    pub new_size: f64,
     /// The characters the new font goes to: all, numbers or letters
     /// (#2585).
     pub font_chars: tracedraw_core::find::CharClass,
@@ -1358,6 +1445,8 @@ impl Default for PropertyFind {
             new_width: 0.2,
             set_font: false,
             new_font: String::new(),
+            set_size: false,
+            new_size: 12.0,
             font_chars: Default::default(),
             western_digits: false,
             hits: Vec::new(),
@@ -1679,6 +1768,12 @@ pub enum Dialog {
         version: u16,
     },
     ConfirmClose,
+    /// The original CDR contains details this drawing could not keep.
+    ConfirmCdrOverwrite {
+        path: std::path::PathBuf,
+    },
+    /// A drawing could not be read, including from the Welcome Screen.
+    OpenDrawingError(String),
     /// A `.cdr` file refused as damaged (#4332): said plainly, with an
     /// offer to open it anyway, reading what can be read.
     DamagedFile {
@@ -1828,6 +1923,8 @@ pub enum Dialog {
     /// drawing uses?
     ConfirmResetPalette,
     NewDocument(crate::new_document::NewDocState),
+    /// The image editing mode's New Bitmap, Export Image and Batch boxes.
+    PixelFiles(Box<crate::ui::pixel_lotc::FilesDialog>),
     About,
     /// File > GitHub.
     GithubOpen(crate::github::GithubForm),
@@ -1927,6 +2024,18 @@ fn desktop_app_message(app: &mut App, ctx: &egui::Context, text: &str, close: &m
     *close = true;
 }
 
+/// The size of the bitmap Convert to Bitmap makes (#5989): whole KB under
+/// a megabyte, then MB with two decimals (1 MB is 1024 KB, as the KB are
+/// counted).
+fn uncompressed_size_text(bytes: u64) -> String {
+    let kb = bytes.div_ceil(1024);
+    if kb < 1024 {
+        format!("{kb} KB")
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 /// Convert to Bitmap: Resolution (a list and a value), Color mode,
 /// Dithered (256 colours or fewer), Always overprint black,
 /// Anti-aliasing, Transparent background and the uncompressed size.
@@ -2013,13 +2122,17 @@ fn convert_fields(app: &App, ui: &mut Ui, o: &mut crate::bitmap_modes::ConvertOp
     if let Some(b) = app.convert_to_bitmap_area() {
         let w = (b.width() / 25.4 * o.dpi).ceil().max(1.0) as u64;
         let h = (b.height() / 25.4 * o.dpi).ceil().max(1.0) as u64;
-        let kb = o.bytes(w, h).div_ceil(1024);
+        let size = if app.settings.bitmap_size_in_mb {
+            uncompressed_size_text(o.bytes(w, h))
+        } else {
+            format!("{} KB", o.bytes(w, h).div_ceil(1024))
+        };
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(trf(
                 "dialog.uncompressed_size",
                 &[
-                    ("size", &format!("{kb} KB")),
+                    ("size", &size),
                     ("w", &w.to_string()),
                     ("h", &h.to_string()),
                 ],
@@ -2286,7 +2399,8 @@ pub(crate) fn help_ok_cancel(ui: &mut Ui, close: &mut bool) -> (bool, bool) {
 /// The keyboard in the Change Case dialog's choices (#2304): the dialog
 /// opens with the chosen one focused, so the arrows pick another at once
 /// (Up and Left the one before, Down and Right the one after, going round
-/// at the ends) and Enter applies it, as a group of options does.
+/// at the ends), S/L/U/T jump directly to Sentence, Lower, Upper and Title
+/// case, and Enter applies the chosen option.
 fn case_radio_keys(
     ui: &mut Ui,
     ids: &[egui::Id],
@@ -2306,6 +2420,32 @@ fn case_radio_keys(
     if last.is_none_or(|l| l + 1 < pass) {
         ui.memory_mut(|m| m.request_focus(chosen_id));
         return;
+    }
+    let letter = ui.input_mut(|i| {
+        if i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt {
+            return None;
+        }
+        [
+            (egui::Key::S, crate::ops2::CaseMode::Sentence),
+            (egui::Key::L, crate::ops2::CaseMode::Lower),
+            (egui::Key::U, crate::ops2::CaseMode::Upper),
+            (egui::Key::T, crate::ops2::CaseMode::Title),
+        ]
+        .into_iter()
+        .find_map(|(key, m)| i.consume_key(egui::Modifiers::NONE, key).then_some(m))
+    });
+    if let Some(target) = letter {
+        if let Some(next) = modes.iter().position(|&m| m == target) {
+            *mode = target;
+            if let Some(&next_id) = ids.get(next) {
+                ui.memory_mut(|m| {
+                    m.request_focus(next_id);
+                    m.move_focus(egui::FocusDirection::None);
+                });
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
     }
     let focused = ui.memory(|m| m.focused());
     if !ids.iter().any(|id| Some(*id) == focused) {
@@ -2473,6 +2613,7 @@ pub fn show(app: &mut App, ctx: &Context) {
     // And for a bitmap effect's dialog: the effect leaves the drawing,
     // unless the Effects docker holds its settings now (#4253).
     crate::ui::fx_panel::watch(app);
+    crate::ui::fx_panel::window(app, ctx);
     if (app.fx_preview.shown.is_some() || app.fx_preview.busy())
         && !matches!(app.dialog, Dialog::Effect(_))
         && app.fx_panel.is_none()
@@ -2559,7 +2700,9 @@ pub fn show(app: &mut App, ctx: &Context) {
             window(ctx, tr("dialog.rename_page")).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(tr("dialog.page_name"));
-                    ui.text_edit_singleline(name)
+                    // Opens with the name selected, as Rename Layer does,
+                    // so a new name is typed straight over it (#6636).
+                    selected_name_field(ui, name)
                         .rich_tip(crate::ui::tips::keyed("dialog.page_name"));
                 });
                 if ok_cancel(ui, &mut close) {
@@ -3418,6 +3561,34 @@ pub fn show(app: &mut App, ctx: &Context) {
         }
         Dialog::DocumentProperties(st) => {
             crate::ui::doc_properties::dialog(app, ctx, st, &mut close)
+        }
+        Dialog::ConfirmCdrOverwrite { path } => {
+            let (replace, cancel) = (tr("dialog.replace"), tr("dialog.cancel"));
+            match crate::ui::chrome::message_box(
+                ctx,
+                crate::ui::chrome::MessageIcon::Question,
+                &tr("dialog.replace_incomplete_cdr"),
+                &[&replace, &cancel],
+            ) {
+                Some(0) => {
+                    app.save_to_confirmed(path.clone(), false);
+                    close = true;
+                }
+                Some(_) => close = true,
+                None => {}
+            }
+        }
+        Dialog::OpenDrawingError(message) => {
+            if crate::ui::chrome::message_box(
+                ctx,
+                crate::ui::chrome::MessageIcon::Info,
+                message,
+                &[&tr("dialog.ok")],
+            )
+            .is_some()
+            {
+                close = true;
+            }
         }
         Dialog::DamagedFile { path, reason } => {
             let name = path
@@ -4539,6 +4710,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         Dialog::NewDocument(st) => {
             crate::new_document::new_document_dialog(app, ctx, st, &mut close)
         }
+        Dialog::PixelFiles(st) => crate::ui::pixel_lotc::dialog(app, ctx, st, &mut close),
         Dialog::PageNumberSettings => {
             window(ctx, tr("dialog.page_number_settings")).show(ctx, |ui| {
                 let pn = &mut app.page_numbers;
@@ -5600,6 +5772,7 @@ fn export_preview_key(app: &App, st: &ExportState) -> u64 {
     st.transparent.hash(&mut h);
     st.anti_alias.hash(&mut h);
     st.selection_only.hash(&mut h);
+    st.all_objects.hash(&mut h);
     st.all_pages.hash(&mut h);
     st.page_list.hash(&mut h);
     st.pages.hash(&mut h);
@@ -5612,6 +5785,7 @@ fn export_preview_key(app: &App, st: &ExportState) -> u64 {
     st.ico_size.hash(&mut h);
     st.scale_or_one().to_bits().hash(&mut h);
     st.webp_lossless.hash(&mut h);
+    st.embed_profile.hash(&mut h);
     st.tiff_compression.hash(&mut h);
     st.color_mode.hash(&mut h);
     format!("{:?}", st.plt_options()).hash(&mut h);
@@ -6435,6 +6609,13 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                                 ));
                         });
                     }
+                    if crate::icc_embed::holds_profile(ext)
+                        && st.color_mode_for(ext) == ExportColorMode::Rgb
+                    {
+                        // The RGB profile goes into the file (#6566).
+                        ui.checkbox(&mut st.embed_profile, tr("dialog.embed_profile"))
+                            .rich_tip(crate::ui::tips::keyed("dialog.embed_profile"));
+                    }
                     let b = if st.selection_only {
                         app.selection_bounds().unwrap_or(app.page_rect())
                     } else {
@@ -6583,6 +6764,11 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                         .rich_tip(crate::ui::tips::keyed("dialog.bleed"));
                     });
                     pdf_compression_rows(ui, st);
+                    if st.pdf_standard == 0 {
+                        // A plain PDF carries its colour profile (#6566).
+                        ui.checkbox(&mut st.embed_profile, tr("dialog.embed_profile"))
+                            .rich_tip(crate::ui::tips::keyed("dialog.embed_profile"));
+                    }
                     if st.pdf_standard > 0 {
                         ui.horizontal(|ui| {
                             ui.label(tr("dialog.output_condition"));
@@ -6641,11 +6827,18 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                         .rich_tip(crate::ui::tips::keyed("dialog.wmf_solid_dashes"));
                 }
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut st.selection_only, tr("dialog.selected_only"))
+                    let mut selected = st.selection_only;
+                    if ui
+                        .checkbox(&mut selected, tr("dialog.selected_only"))
                         .rich_tip(crate::ui::tips::pair(
                             "dialog.selected_only",
                             "dialog.export_selected_desc",
-                        ));
+                        ))
+                        .changed()
+                    {
+                        st.set_selection_only(selected);
+                        ui.ctx().request_repaint();
+                    }
                     // Selected only from the start of every export with
                     // objects selected (#3208).
                     let mut always = app.settings.formats.export_selected_only;
@@ -6659,12 +6852,29 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                     {
                         app.settings.formats.export_selected_only = always;
                         if always {
-                            st.selection_only = true;
+                            st.set_selection_only(true);
+                            ui.ctx().request_repaint();
                         }
                         app.settings.save();
                     }
                 });
-                if !st.selection_only {
+                if app.settings.export_all_objects_choice {
+                    let mut all = st.all_objects;
+                    if ui
+                        .checkbox(&mut all, tr("dialog.export_all_objects"))
+                        .rich_tip(crate::ui::tips::pair(
+                            "dialog.export_all_objects",
+                            "dialog.export_all_objects_tip",
+                        ))
+                        .changed()
+                    {
+                        st.set_all_objects(all);
+                        ui.ctx().request_repaint();
+                    }
+                } else {
+                    st.set_all_objects(false);
+                }
+                if !st.selection_only && !st.all_objects {
                     export_range_fields(app, ui, st);
                 }
                 if !scripted && export_keeps_properties(EXPORT_FORMATS[st.format].1) {
@@ -7052,6 +7262,9 @@ pub(crate) fn delete_page_range(from: usize, to: usize, through: bool, n: usize)
 /// A layout preset saved, deleted, written to or read from a file in
 /// the layout fields is done here (#1796).
 pub(crate) fn take_saved_sheet(app: &mut App, st: &mut PrintState) {
+    if let Some(paper) = crate::printers::take_chosen_paper() {
+        st.take_printer_paper(&paper);
+    }
     if let Some((name, size)) = st.sheet_to_save.take() {
         let list = &mut app.settings.printing.sheet_presets;
         list.retain(|(n, _)| *n != name);
@@ -7705,6 +7918,19 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
         let doc_pages = printed_page_sizes(app, st);
         let options = crate::export::print_layout(app, st, app.doc());
         let plan = crate::imposition::plan(&doc_pages, &options);
+        // Tiled, each sheet prints as tiles of the paper (#5746: the
+        // sketch showed one sheet and "Sheets: 1" whatever the tiles).
+        let tiling = st.tile.then(|| st.tiling());
+        let sheet_count: usize = match &tiling {
+            Some(t) => plan
+                .iter()
+                .map(|s| {
+                    let (nx, ny) = t.count(s.size);
+                    nx * ny
+                })
+                .sum(),
+            None => plan.len(),
+        };
         ui.vertical_centered(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::vec2(220.0, 180.0), egui::Sense::hover());
             if let Some(sheet) = plan.first() {
@@ -7753,9 +7979,41 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
                         );
                     }
                 }
+                // The tiles over the sheet, each with its name, as they
+                // print (overlapping by the overlap).
+                if let Some(t) = &tiling {
+                    let parts = crate::imposition::tile_parts(t, sheet.size);
+                    if parts.len() > 1 {
+                        for (part, name) in parts {
+                            let tile = egui::Rect::from_min_max(
+                                egui::pos2(
+                                    o.x + part.x0 as f32 * k,
+                                    o.y + h - part.y1 as f32 * k,
+                                ),
+                                egui::pos2(
+                                    o.x + part.x1 as f32 * k,
+                                    o.y + h - part.y0 as f32 * k,
+                                ),
+                            );
+                            p.rect_stroke(
+                                tile,
+                                0.0,
+                                egui::Stroke::new(1.0, Tokens::text_dim()),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.text(
+                                tile.left_top() + egui::vec2(3.0, 2.0),
+                                egui::Align2::LEFT_TOP,
+                                name,
+                                egui::FontId::proportional(9.0),
+                                Tokens::text_dim(),
+                            );
+                        }
+                    }
+                }
             }
             ui.label(
-                egui::RichText::new(trf("print.sheets", &[("n", &plan.len().to_string())]))
+                egui::RichText::new(trf("print.sheets", &[("n", &sheet_count.to_string())]))
                     .color(Tokens::text_dim()),
             );
             if st.layout_kind == 2 {
@@ -7867,6 +8125,17 @@ fn booklet_rows(ui: &mut Ui, st: &mut PrintState) {
             .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
         ui.radio_value(&mut st.booklet_top, true, tr("print.booklet_bound_top"))
             .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
+    });
+    ui.end_row();
+    // Which way the pages turn: left to right, or right to left for
+    // Arabic, Hebrew and Urdu (#5592).
+    ui.label(tr("print.booklet_direction"))
+        .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut st.booklet_rtl, false, tr("print.booklet_ltr"))
+            .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
+        ui.radio_value(&mut st.booklet_rtl, true, tr("print.booklet_rtl"))
+            .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
     });
     ui.end_row();
     if st.booklet_binding == 1 && st.booklet_up == 0 {
@@ -10771,6 +11040,19 @@ fn selected_name_field(ui: &mut egui::Ui, name: &mut String) -> egui::Response {
 #[cfg(test)]
 pub(crate) mod tests {
 
+    /// #5989: Convert to Bitmap's size estimate is in KB under a
+    /// megabyte and in MB with two decimals from there.
+    #[test]
+    fn the_bitmap_size_shows_megabytes_from_one_megabyte() {
+        use super::uncompressed_size_text as text;
+        assert_eq!(text(1), "1 KB");
+        assert_eq!(text(7934 * 1024), "7.75 MB");
+        assert_eq!(text(1023 * 1024), "1023 KB");
+        assert_eq!(text(1024 * 1024), "1.00 MB");
+        assert_eq!(text(1024 * 1024 + 1), "1.00 MB");
+        assert_eq!(text(3 * 1024 * 1024 + 512 * 1024), "3.50 MB");
+    }
+
     /// #4837: the Print dialog's Preview pane button shows the sheets as
     /// they print beside the settings, a sheet at a time, built again
     /// when the drawing changes; turned off, the pane and its sheets go.
@@ -11136,6 +11418,38 @@ pub(crate) mod tests {
         assert_eq!(dpi_for_pixels(f64::NAN, 32), None);
         assert_eq!(dpi_for_pixels(1.0, 1_000_000), Some(2400.0));
     }
+
+    /// #5766: a page of 1280 by 720 pixels of 72 dpi, kept in millimetres,
+    /// comes out 1280 by 720 at 72 dpi, not 1281 by 721; a size really a
+    /// little over a pixel still rounds up.
+    #[test]
+    fn a_page_measured_in_pixels_exports_at_its_pixel_size() {
+        let mm = |px: f64, dpi: f64| px * 25.4 / dpi;
+        for dpi in [72.0, 96.0, 150.0, 300.0] {
+            for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (1707.0, 961.0), (3.0, 7.0)] {
+                assert_eq!(
+                    export_pixels(mm(w, dpi), mm(h, dpi), dpi),
+                    (w as u32, h as u32),
+                    "{w}x{h} at {dpi}"
+                );
+                let (pw, ph, _) = tracedraw_render::ViewTransform::whole_page(
+                    mm(w, dpi),
+                    mm(h, dpi),
+                    dpi / 25.4,
+                );
+                assert_eq!((pw, ph), (w as u32, h as u32), "{w}x{h} at {dpi}");
+            }
+        }
+        assert_eq!(export_pixels(mm(1280.01, 72.0), 10.0, 72.0).0, 1281);
+        // Export for Web takes the drawing's own pixels when it is
+        // measured in them, 96 dpi otherwise.
+        use crate::app::Units;
+        assert_eq!(ExportState::web_for(Units::Pixels, 72.0).dpi, 72.0);
+        assert_eq!(ExportState::web_for(Units::Millimeters, 300.0).dpi, 96.0);
+        assert_eq!(ExportState::web_for(Units::Pixels, f64::NAN).dpi, 96.0);
+        let st = ExportState::web_for(Units::Pixels, 72.0);
+        assert_eq!(export_pixels(mm(1280.0, 72.0), mm(720.0, 72.0), st.render_dpi()), (1280, 720));
+    }
     use super::*;
 
     #[test]
@@ -11260,10 +11574,15 @@ pub(crate) mod tests {
                 use_page_range: false,
                 page_range: "1".into(),
                 in_front: false,
+                color: None,
             }),
             Dialog::DocumentProperties(Box::default()),
             Dialog::OldCdrVersion { version: 9 },
+            Dialog::OpenDrawingError("Could not open a drawing".into()),
             Dialog::ConfirmClose,
+            Dialog::ConfirmCdrOverwrite {
+                path: "/nowhere/art.cdr".into(),
+            },
             Dialog::DamagedFile {
                 path: "/nowhere/art.cdr".into(),
                 reason: "content/riffData.cdr: Invalid checksum".into(),
@@ -11496,6 +11815,59 @@ pub(crate) mod tests {
         assert_eq!(mode(&app), Some(CaseMode::Sentence), "Down goes round");
         frame_texts(&ctx, &mut app, press(egui::Key::Enter));
         assert!(mode(&app).is_none(), "Enter applies and closes");
+    }
+
+    /// Pressing T, U, L or S in Change Case switches to Title, Upper,
+    /// Lower or Sentence case and moves focus to that choice; Enter then
+    /// applies it to the selected text.
+    #[test]
+    fn change_case_letter_keys_pick_the_case_and_enter_applies() {
+        use crate::ops2::CaseMode;
+        use tracedraw_core::document::ShapeKind;
+        let ctx = Context::default();
+        let mut app = App::headless();
+        tracedraw_text::install();
+        app.start_text(tracedraw_core::Point::new(20.0, 100.0), None);
+        app.text_insert("hello world");
+        let id = app.text_edit.as_ref().expect("editing").shape;
+        app.finish_text();
+        app.select(vec![id]);
+        app.dialog = Dialog::ChangeCase(CaseMode::Sentence);
+        let mode = |app: &App| match app.dialog {
+            Dialog::ChangeCase(m) => Some(m),
+            _ => None,
+        };
+        let press = |key: egui::Key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        for _ in 0..3 {
+            frame_texts(&ctx, &mut app, Vec::new());
+        }
+        frame_texts(&ctx, &mut app, press(egui::Key::U));
+        frame_texts(&ctx, &mut app, Vec::new());
+        assert_eq!(mode(&app), Some(CaseMode::Upper));
+        frame_texts(&ctx, &mut app, press(egui::Key::L));
+        frame_texts(&ctx, &mut app, Vec::new());
+        assert_eq!(mode(&app), Some(CaseMode::Lower));
+        frame_texts(&ctx, &mut app, press(egui::Key::S));
+        frame_texts(&ctx, &mut app, Vec::new());
+        assert_eq!(mode(&app), Some(CaseMode::Sentence));
+        frame_texts(&ctx, &mut app, press(egui::Key::T));
+        frame_texts(&ctx, &mut app, Vec::new());
+        assert_eq!(mode(&app), Some(CaseMode::Title));
+        frame_texts(&ctx, &mut app, press(egui::Key::Enter));
+        assert!(mode(&app).is_none(), "Enter applies and closes");
+        let text = match &app.doc().find_shape(id).expect("text").kind {
+            ShapeKind::Text { spans, .. } => tracedraw_core::spans_text(spans),
+            _ => String::new(),
+        };
+        assert_eq!(text, "Hello World");
     }
 
     /// Text > Tabs on a paragraph frame just drawn (no text yet, being
@@ -12435,6 +12807,43 @@ mod booklet_fields_tests {
             let o = crate::export::print_layout(&app, &st, app.doc());
             assert_eq!(o.booklet.up, up);
         }
+    }
+
+    /// #5746: tiled, the sketch counts the tiles that print, as many as
+    /// the print makes (it said "Sheets: 1" whatever the tiles), and
+    /// draws them with their names.
+    #[test]
+    fn the_sketch_counts_the_tiles_of_a_poster() {
+        let ctx = crate::theme::ui_context();
+        let app = App::headless();
+        let mut st = PrintState::default();
+        st.tile = true;
+        st.fit_to_page = false;
+        st.scale = 300.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| print_layout_fields(&app, ui, &mut st));
+        out.textures_delta.clear();
+        let shown: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        let printed = crate::export::print_sheets(&app, &st).pages.len();
+        assert!(printed > 1, "{printed}");
+        assert!(
+            shown.contains(&trf("print.sheets", &[("n", &printed.to_string())])),
+            "{printed}: {shown:?}"
+        );
+        assert!(shown.iter().any(|t| t == "A1") && shown.iter().any(|t| t == "B2"), "{shown:?}");
     }
 
     /// The summary under the sketch counts the pages that print, not the
@@ -13796,5 +14205,51 @@ mod edit_text_tests {
         };
         // The marks are drawn, never typed into the text.
         assert_eq!(text, "One two\tthree");
+    }
+}
+
+#[cfg(test)]
+mod printer_paper_tests {
+    use super::*;
+    use crate::printers::ChosenPaper;
+
+    /// The paper chosen in the printer's Properties becomes the sheet of
+    /// the print and its preview, for that printer only (#5812).
+    #[test]
+    fn the_printers_chosen_paper_becomes_the_sheet() {
+        let roll = ChosenPaper {
+            printer: "Plotter".into(),
+            size: Size::new(1067.0, 3000.0),
+            landscape: Some(false),
+        };
+        let mut other = PrintState {
+            printer: Some("Office".into()),
+            ..Default::default()
+        };
+        let before = (other.sheet, other.custom_sheet, other.orientation);
+        other.take_printer_paper(&roll);
+        assert_eq!((other.sheet, other.custom_sheet, other.orientation), before);
+
+        let mut st = PrintState {
+            printer: Some("Plotter".into()),
+            orientation: 2,
+            ..Default::default()
+        };
+        st.take_printer_paper(&roll);
+        assert_eq!(st.sheet, CUSTOM_SHEET);
+        assert_eq!(st.orientation, 1);
+        assert_eq!(
+            st.sheet_size_for(Size::new(210.0, 297.0)),
+            Some(Size::new(1067.0, 3000.0))
+        );
+
+        st.take_printer_paper(&ChosenPaper {
+            landscape: Some(true),
+            ..roll
+        });
+        assert_eq!(
+            st.sheet_size_for(Size::new(210.0, 297.0)),
+            Some(Size::new(3000.0, 1067.0))
+        );
     }
 }

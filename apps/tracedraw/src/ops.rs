@@ -23,6 +23,16 @@ impl PreparedImage {
     }
 }
 
+/// The side of the key object that Butt Shapes sets the others against
+/// (#5512).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtSide {
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Left,
@@ -405,6 +415,48 @@ impl App {
         self.align_with(how, crate::ops2::AlignTo::PageCenter);
     }
 
+    /// Object > Align and Distribute > Fit to Page (#6181): the selected
+    /// objects (`all` false), or every object of the page that Select All
+    /// reaches (`all` true), scaled together in proportion until they
+    /// fill the page across or down, whichever comes first, and centred
+    /// on it. Their places among each other stay. Nothing happens when
+    /// nothing is there or it has no size.
+    pub fn fit_to_page(&mut self, all: bool) {
+        let ids: Vec<ShapeId> = if all {
+            self.selectable_ids()
+        } else {
+            self.selected_shapes().iter().map(|s| s.id).collect()
+        };
+        let mut area: Option<Rect> = None;
+        for id in &ids {
+            if let Some(s) = self.doc().find_shape(*id) {
+                let b = self.align_box(s);
+                if b.is_finite() {
+                    area = Some(area.map_or(b, |m| m.union(b)));
+                }
+            }
+        }
+        let Some(m) = area else {
+            return;
+        };
+        let page = self.edited_clip_frame_box().unwrap_or_else(|| self.page_rect());
+        let k = fit_scale(m, page);
+        let Some(k) = k else {
+            return;
+        };
+        let t = Affine::translate(page.center().to_vec2())
+            * Affine::scale(k)
+            * Affine::translate(-m.center().to_vec2());
+        let cmds = [Command::TransformShapes {
+            shapes: ids.clone(),
+            transform: t,
+        }];
+        let _ = self.run_batch_keeping_lines("Fit to Page", &cmds);
+        if all {
+            self.select(ids);
+        }
+    }
+
     /// The line Align Text Baselines (`top` false) or Align Text Tops
     /// (`top` true) lines `s` up by, as a height on the page (#5192): a
     /// text's first baseline, or the top of its first line (the font's
@@ -463,6 +515,54 @@ impl App {
         if !cmds.is_empty() {
             let _ = self.run_batch_keeping_lines("Align", &cmds);
         }
+    }
+
+    /// Butt Shapes (#5512): the selected objects other than the key (or
+    /// last-selected) object move together, keeping their places among
+    /// themselves, until their box sits against `side` of the key
+    /// object's box with no gap: to the right or left their top edge
+    /// lines up with its top, above or below their left edge with its
+    /// left. Use Outline counts as it does for Align. One undo step;
+    /// needs two objects.
+    pub fn butt_shapes(&mut self, side: ButtSide) {
+        let shapes = self.selected_shapes();
+        if shapes.len() < 2 {
+            return;
+        }
+        let key = self.key_object_in_selection();
+        let anchor = shapes
+            .iter()
+            .position(|s| Some(s.id) == key)
+            .unwrap_or(shapes.len() - 1);
+        let a = self.align_box(&shapes[anchor]);
+        let mut moving: Option<Rect> = None;
+        let mut ids = Vec::new();
+        for (i, s) in shapes.iter().enumerate() {
+            if i == anchor {
+                continue;
+            }
+            let b = self.align_box(s);
+            moving = Some(moving.map_or(b, |m| m.union(b)));
+            ids.push(s.id);
+        }
+        let Some(m) = moving else {
+            return;
+        };
+        // Page y grows upwards: y1 is the top edge.
+        let d = match side {
+            ButtSide::Right => Vec2::new(a.x1 - m.x0, a.y1 - m.y1),
+            ButtSide::Left => Vec2::new(a.x0 - m.x1, a.y1 - m.y1),
+            ButtSide::Above => Vec2::new(a.x0 - m.x0, a.y1 - m.y0),
+            ButtSide::Below => Vec2::new(a.x0 - m.x0, a.y0 - m.y1),
+        };
+        if !(d.x.is_finite() && d.y.is_finite()) || d.hypot() <= 1e-9 {
+            return;
+        }
+        let cmds = [Command::TransformShapes {
+            shapes: ids,
+            transform: Affine::translate(d),
+        }];
+        let _ = self.run_batch_keeping_lines("Butt Shapes", &cmds);
     }
 
     /// The key object (#5033) while it is one of two or more selected
@@ -668,7 +768,7 @@ impl App {
             })
             .collect();
         if !cmds.is_empty() {
-            let _ = self.run_batch_keeping_lines("Space Rows and Columns", &cmds);
+            let _ = self.run_batch_keeping_lines(crate::quick_cmds::ROWS_COLUMNS_LABEL, &cmds);
         }
     }
 
@@ -1084,10 +1184,19 @@ impl App {
             return;
         }
         // Make everything a curve first so Combine has paths to merge.
+        // One step with the Combine: a rectangle combined with an
+        // ellipse took two Undos, the first leaving them as curves.
+        // The curve takes the look of the object picked last (picked
+        // with a marquee, the bottom one), as Weld does (#5826: it took
+        // the top one's).
+        let style = self.combine_style();
+        let mark = self.engine.begin_group();
         self.convert_to_curves();
         self.run(Command::Combine {
             shapes: shapes.clone(),
+            style,
         });
+        self.engine.end_group(mark, "Combine");
         // The result keeps the id of the part on top, which is not the
         // last one picked when they were picked from the top down: select
         // the one that is left. The selection named a part combined away,
@@ -1103,7 +1212,13 @@ impl App {
     /// lines, each part keeping its own look. The top left one keeps its
     /// place and id; false (nothing done) for other
     /// selections. Breaking the text apart gives its lines back.
+    ///
+    /// With Options > Edit "Combine keeps texts as text" on (#5574),
+    /// texts sized apart (one scaled bigger than the other) and texts
+    /// with the same effects combine as text too: each part's letters
+    /// take its scale into their size.
     fn combine_texts(&mut self, ids: &[tracedraw_core::ShapeId]) -> bool {
+        let loose = self.settings.combine_text_loose;
         let doc = self.doc();
         #[allow(clippy::type_complexity)]
         let mut parts: Vec<(
@@ -1129,8 +1244,14 @@ impl App {
             else {
                 return false;
             };
-            if spans.is_empty() || !s.effects.is_empty() {
+            if spans.is_empty() {
                 return false;
+            }
+            if !s.effects.is_empty() {
+                let same = loose && first.as_ref().is_none_or(|f| f.effects == s.effects);
+                if !same {
+                    return false;
+                }
             }
             let Ok((here, _)) = doc.locate(*id) else {
                 return false;
@@ -1138,6 +1259,7 @@ impl App {
             // Each text's place in the first one's own space: texts moved
             // apart (lines pasted from another program, each placed by its
             // own move, #5002) combine as well as texts typed in place.
+            let mut scale = 1.0;
             let origin = match (&first, parent) {
                 (None, _) => {
                     first = Some(s.clone());
@@ -1146,20 +1268,33 @@ impl App {
                 }
                 (Some(f), Some(p)) => {
                     let (a, b) = (f.transform.as_coeffs(), s.transform.as_coeffs());
-                    if p != here
-                        || !a[..4]
-                            .iter()
-                            .zip(&b[..4])
-                            .all(|(a, b)| (a - b).abs() < 1e-9)
-                    {
+                    if p != here {
                         return false;
+                    }
+                    if !a[..4]
+                        .iter()
+                        .zip(&b[..4])
+                        .all(|(a, b)| (a - b).abs() < 1e-9)
+                    {
+                        match loose.then(|| text_scale_ratio(&a, &b)).flatten() {
+                            Some(k) => scale = k,
+                            None => return false,
+                        }
                     }
                     f.transform.inverse() * s.transform * *own_origin
                 }
                 _ => return false,
             };
+            let spans: Vec<tracedraw_core::document::TextSpan> = spans
+                .iter()
+                .cloned()
+                .map(|mut t| {
+                    t.size_pt *= scale;
+                    t
+                })
+                .collect();
             let size = spans.iter().map(|t| t.size_pt).fold(0.0, f64::max) * 25.4 / 72.0;
-            parts.push((*id, spans.clone(), origin, size, *own_origin));
+            parts.push((*id, spans, origin, size, *own_origin));
         }
         if parts.len() < 2 {
             return false;
@@ -1210,10 +1345,19 @@ impl App {
         true
     }
 
+    /// The object whose look Combine gives the curve: the target of the
+    /// shaping commands, the one picked last or, picked with a marquee,
+    /// the bottom one (#5826).
+    fn combine_style(&self) -> Option<tracedraw_core::ShapeId> {
+        self.selected_shapes_target_last().last().map(|s| s.id)
+    }
+
     /// [`Self::combine`] on objects of one group: made curves, then one
-    /// curve of them all with the top one's fill and outline, in the
-    /// group where the bottom one was; one undo step.
+    /// curve of them all with the look of the object picked last (see
+    /// [`Self::combine_style`]), in the group where the bottom one was;
+    /// one undo step.
     fn combine_in_group(&mut self, ids: Vec<tracedraw_core::ShapeId>) {
+        let style = self.combine_style();
         let mark = self.engine.begin_group();
         self.convert_to_curves();
         let Some(group) = self.shared_group(&ids) else {
@@ -1247,9 +1391,12 @@ impl App {
                 closed: !any_open,
             },
         );
-        combined.fill = top.fill.for_result(top.transform, &combined.page_path());
-        combined.stroke = top.stroke.clone();
-        combined.opacity = top.opacity;
+        let look = style
+            .and_then(|id| parts.iter().find(|s| s.id == id))
+            .unwrap_or(&top);
+        combined.fill = look.fill.for_result(look.transform, &combined.page_path());
+        combined.stroke = look.stroke.clone();
+        combined.opacity = look.opacity;
         let gone: Vec<_> = parts.iter().map(|s| s.id).collect();
         if let Some(cmd) = self.regroup_command(group, &gone, bottom.id, vec![combined]) {
             if let Err(e) = self.engine.run(&cmd) {
@@ -1398,6 +1545,12 @@ impl App {
             return;
         }
         let ids = self.selection.clone();
+        // Objects picked inside a group break apart there (#6675: Break
+        // Apart did nothing on them).
+        if !ids.is_empty() && ids.iter().all(|id| self.shared_group(&[*id]).is_some()) {
+            self.break_apart_in_groups(&ids);
+            return;
+        }
         let before: std::collections::HashSet<tracedraw_core::ShapeId> = self
             .doc()
             .pages
@@ -1415,6 +1568,17 @@ impl App {
         let mut order = ids.clone();
         order.sort_by_key(|id| std::cmp::Reverse(self.doc().locate(*id).map_or(0, |(_, i)| i)));
         for id in &order {
+            // A QR code object comes apart into its plain curves, the
+            // background and the dark squares, for shaping (#6733: Break
+            // Apart did nothing on it).
+            if self
+                .doc()
+                .find_shape(*id)
+                .is_some_and(|s| s.qr.is_some() && matches!(s.kind, ShapeKind::Group { .. }))
+            {
+                cmds.push(Command::Ungroup { group: *id });
+                continue;
+            }
             // A dimension frees its lines, arrowheads and label (#644).
             if let Some(mut c) = self.dimension_break_commands(*id) {
                 cmds.append(&mut c);
@@ -1445,6 +1609,64 @@ impl App {
             .collect();
         pieces.sort_by_key(|id| id.0);
         self.select(pieces);
+    }
+
+    /// [`Self::break_apart`] on objects selected inside groups (#6675):
+    /// each one's pieces take its place in its group, in the group's
+    /// space, the pieces selected; one undo step.
+    fn break_apart_in_groups(&mut self, ids: &[tracedraw_core::ShapeId]) {
+        let mark = self.engine.begin_group();
+        let mut picked = Vec::new();
+        for id in ids {
+            let Some(group) = self.shared_group(&[*id]) else {
+                continue;
+            };
+            let Some(mut shape) = self.doc().shape_on_page(*id) else {
+                continue;
+            };
+            // Broken in a drawing of its own, then put back numbered for
+            // this one.
+            let mut scratch = tracedraw_core::Document::new("break", tracedraw_core::Size::new(100.0, 100.0));
+            let Some(layer) = scratch.pages.first().and_then(|p| p.layers.first()).map(|l| l.id) else {
+                continue;
+            };
+            let sid = scratch.ids_mut().shape();
+            shape.id = sid;
+            let broke = Command::AddShape { layer, shape }
+                .apply(&mut scratch)
+                .and_then(|_| Command::BreakApart { shape: sid }.apply(&mut scratch));
+            if broke.is_err() {
+                continue;
+            }
+            let pieces: Vec<Shape> = scratch
+                .pages
+                .iter()
+                .flat_map(|p| &p.layers)
+                .flat_map(|l| &l.shapes)
+                .cloned()
+                .collect();
+            if pieces.len() < 2 {
+                continue;
+            }
+            let pieces: Vec<Shape> = pieces
+                .into_iter()
+                .map(|p| {
+                    let nid = self.engine.new_shape_id();
+                    crate::app::reid_pub(p, nid, &mut self.engine)
+                })
+                .collect();
+            let made: Vec<_> = pieces.iter().map(|p| p.id).collect();
+            if let Some(cmd) = self.regroup_command(group, &[*id], *id, pieces) {
+                match self.engine.run(&cmd) {
+                    Ok(_) => picked.extend(made),
+                    Err(e) => self.status = e.to_string(),
+                }
+            }
+        }
+        self.engine.end_group(mark, "Break Apart");
+        if !picked.is_empty() {
+            self.select(picked);
+        }
     }
 
     /// Object > Break Apart Keeping Holes (#3700): each curve becomes one
@@ -1697,7 +1919,7 @@ impl App {
     /// text of more than one line, word or character.
     pub(crate) fn breaks_apart(shape: &Shape) -> bool {
         // A clip frame whose frame is a curve of several parts (#1607).
-        if shape.has_outline_warp() || shape.breaks_into_parts() {
+        if shape.has_outline_warp() || shape.breaks_into_parts() || shape.qr.is_some() {
             return true;
         }
         match &shape.kind {
@@ -1744,7 +1966,16 @@ impl App {
         for (k, (a, b)) in pieces.iter().enumerate() {
             let (head, _) = tracedraw_core::document::split_spans_at(spans, *b);
             let (_, piece) = tracedraw_core::document::split_spans_at(&head, *a);
-            let (x, baseline, _, _) = layout.caret(*a)?;
+            let (_, baseline, _, _) = layout.caret(*a)?;
+            // The piece's left edge on the line: of right-to-left words
+            // (Hebrew, Arabic) the first letter is on the right, and a
+            // piece placed from there ran over the next one (#6365).
+            let x = (*a..=*b)
+                .filter_map(|i| layout.caret(i).map(|c| c.0))
+                .fold(f64::INFINITY, f64::min);
+            if !x.is_finite() {
+                return None;
+            }
             // Where the piece starts in the text's own space: the written
             // line's place turned into a column for vertical text, so its
             // pieces go down the column (and its lines to the left)
@@ -1778,7 +2009,17 @@ impl App {
     }
 
     /// Import a raster image as a bitmap object at the page centre (96 dpi).
+    /// One undo step, named Import: the picture, its inks, its link to the
+    /// file and the pages of a TIFF's other pictures come and go together
+    /// (#5882: the link was a step of its own, so the first Ctrl+Z seemed
+    /// to do nothing and Ctrl+Shift+Z had two steps to bring back).
     pub fn import_bitmap(&mut self, path: &std::path::Path) {
+        let mark = self.engine.begin_group();
+        self.import_bitmap_steps(path);
+        self.engine.end_group(mark, "Import");
+    }
+
+    fn import_bitmap_steps(&mut self, path: &std::path::Path) {
         let bytes = match crate::files::read(path) {
             Ok(b) => b,
             Err(e) => {
@@ -1974,7 +2215,7 @@ impl App {
                 corners: None,
             },
         );
-        self.doc().defaults.apply_to(&mut shape);
+        self.apply_defaults(&mut shape);
         let cmds = [
             Command::AddShape { layer, shape },
             Command::Reorder {
@@ -2801,7 +3042,11 @@ impl App {
                                 overlay(&acc, p, Op::Weld)
                             }
                         });
-                    if any_open && !welded.elements().is_empty() {
+                    // The outer edge alone, as a lasso round the
+                    // objects: holes inside it (the cut-outs of a badge
+                    // whose letters are holes) are not part of it (#6811).
+                    // White Underbase keeps them.
+                    if (any_open || !self.boundary_keeps_holes) && !welded.elements().is_empty() {
                         tracedraw_core::shaping::outer_cover(&welded, 0.0)
                     } else {
                         welded
@@ -3623,6 +3868,61 @@ mod smoke_tests {
         let result = app.selected_shapes().first().cloned().expect("result");
         assert_eq!(result.fill, Fill::Solid(purple));
         assert_eq!(colour_at(&app, 145.0, 110.0), (128, 0, 128));
+    }
+
+    /// #5826: Combine gives the curve the look of the object picked last,
+    /// as Weld does, wherever it lies; picked with a marquee, the bottom
+    /// one's. Inside a group too.
+    #[test]
+    fn combine_takes_the_look_of_the_object_picked_last() {
+        use tracedraw_core::{Color, Fill};
+        let red = Fill::Solid(Color::rgb8(255, 0, 0));
+        let blue = Fill::Solid(Color::rgb8(0, 0, 255));
+        let two = |app: &mut App| {
+            let mut ids = Vec::new();
+            for (x, f) in [(10.0, &red), (40.0, &blue)] {
+                let id = app
+                    .new_shape(ShapeKind::Rect {
+                        rect: Rect::new(x, 10.0, x + 20.0, 30.0),
+                        radius: 0.0,
+                        corners: None,
+                    })
+                    .expect("rectangle");
+                app.select(vec![id]);
+                app.apply_fill(f.clone());
+                ids.push(id);
+            }
+            (ids[0], ids[1])
+        };
+        let fill_after = |app: &App| app.selected_shapes().first().map(|s| s.fill.clone());
+        // The bottom (red) one picked last: red, though blue is on top.
+        let mut app = App::headless();
+        let (bottom, top) = two(&mut app);
+        app.select(vec![top, bottom]);
+        app.combine();
+        assert_eq!(app.selection.len(), 1);
+        assert_eq!(fill_after(&app), Some(red.clone()));
+        // The top one picked last: blue.
+        let mut app = App::headless();
+        let (bottom, top) = two(&mut app);
+        app.select(vec![bottom, top]);
+        app.combine();
+        assert_eq!(fill_after(&app), Some(blue.clone()));
+        // A marquee: the bottom one's look, as Weld takes.
+        let mut app = App::headless();
+        let (bottom, top) = two(&mut app);
+        app.select(vec![bottom, top]);
+        app.marquee_selection = Some(app.selection.clone());
+        app.combine();
+        assert_eq!(fill_after(&app), Some(red.clone()));
+        // Objects of one group, picked inside it.
+        let mut app = App::headless();
+        let (bottom, top) = two(&mut app);
+        app.select(vec![bottom, top]);
+        app.group_selection();
+        app.select(vec![top, bottom]);
+        app.combine();
+        assert_eq!(fill_after(&app), Some(red));
     }
 
     /// The sequence a user runs through: draw one of everything, then
@@ -5000,4 +5300,35 @@ pub(crate) fn open_curve(s: &Shape) -> bool {
     }
     check(start, last);
     !ends_meet
+}
+
+/// How many times bigger a text turned by `b` is than one turned by `a`
+/// (#5574): `Some(k)` when `b`'s turn is `a`'s scaled evenly by `k` (the
+/// same rotation and slant, sized apart), so its letters can take `k`
+/// into their size; `None` otherwise.
+pub(crate) fn text_scale_ratio(a: &[f64; 6], b: &[f64; 6]) -> Option<f64> {
+    let na = a[..4].iter().map(|v| v * v).sum::<f64>().sqrt();
+    let nb = b[..4].iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !(na > 1e-12 && nb > 1e-12) {
+        return None;
+    }
+    let k = nb / na;
+    let even = a[..4]
+        .iter()
+        .zip(&b[..4])
+        .all(|(a, b)| (a * k - b).abs() < 1e-6 * nb.max(1.0));
+    (even && k.is_finite() && k > 0.0).then_some(k)
+}
+
+/// The scale that makes `area` as large as `page` lets it, in proportion
+/// (#6181); none for an area or page without size.
+pub(crate) fn fit_scale(area: Rect, page: Rect) -> Option<f64> {
+    let (w, h) = (area.width(), area.height());
+    let k = match (w > 1e-9, h > 1e-9) {
+        (true, true) => (page.width() / w).min(page.height() / h),
+        (true, false) => page.width() / w,
+        (false, true) => page.height() / h,
+        (false, false) => return None,
+    };
+    (k.is_finite() && k > 0.0).then_some(k)
 }

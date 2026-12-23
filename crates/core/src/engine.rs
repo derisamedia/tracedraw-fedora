@@ -150,8 +150,23 @@ fn isolated_text_shape(doc: &Document, cmd: &Command) -> Option<ShapeId> {
     else {
         return None;
     };
-    (o1 == o2
-        && f1 == f2
+    // The frame grown or shrunk to its text, its width and top edge kept
+    // (Options > Text > Frames grow with their text): its own lines are
+    // all that change while nothing wraps around it and no other text
+    // follows it (#6066: every new line made a full step).
+    let grown_alone = || match (f1, f2) {
+        (Some(a), Some(b)) => {
+            let top = o1.y + a.height;
+            a.width == b.width
+                && o1.x == o2.x
+                && (o2.y + b.height - top).abs() <= 1e-9 * top.abs().max(1.0)
+                && p1.inside.is_none()
+                && p2.inside.is_none()
+                && doc.frame_stands_alone(*shape)
+        }
+        _ => false,
+    };
+    (((o1 == o2 && f1 == f2) || grown_alone())
         && op1 == op2
         && p1.baseline_grid_mm == p2.baseline_grid_mm
         && p1.flow == p2.flow)
@@ -290,6 +305,19 @@ impl Engine {
             || self.single_shape_run.is_some_and(|(id, base, now)| {
                 id == shape && base <= since_revision && now == self.revision
             })
+    }
+
+    /// True when every revision recorded since `since_revision` changed
+    /// one and the same object in its place: its characters or styles,
+    /// its outline, its paint or its link. No object came, went, moved to
+    /// another slot, was shown or hidden, or became another kind of
+    /// object, so an index of where objects of a kind sit still holds
+    /// (#6076).
+    pub fn slots_unchanged_since(&self, since_revision: u64) -> bool {
+        self.revision == since_revision
+            || self
+                .single_shape_run
+                .is_some_and(|(_, base, now)| base <= since_revision && now == self.revision)
     }
 
     fn note_single_shape_edit(&mut self, shape: ShapeId, before_rev: u64) {
@@ -506,6 +534,23 @@ impl Engine {
         }
         let single = single_shape_paint_or_link(&self.doc, cmd);
         let palette_only = matches!(cmd, Command::SetDocumentPalette { .. });
+        // The drawing's palette, palette names or inks set (a colour
+        // applied joins the palette, #6622): such a command cannot fail
+        // and touches no object, so the drawing is changed in place, not
+        // copied whole first (a copy of a drawing of 40,000 objects is a
+        // long wait on every colour applied).
+        if matches!(
+            cmd,
+            Command::SetDocumentPalette { .. }
+                | Command::SetDocumentPaletteNames { .. }
+                | Command::SetInks { .. }
+        ) {
+            cmd.apply(self.doc_mut())?;
+            self.revision += 1;
+            self.step_revision = self.revision;
+            self.record_run_for(single, palette_only, before_rev);
+            return Ok(());
+        }
         // The step keeps the drawing from before it; the change joins it.
         let mut doc = Document::clone(&self.doc);
         if let Some(ids) = self.ids_ahead.clone() {
@@ -668,10 +713,25 @@ impl Engine {
         let tracker = self.doc.time_tracker.clone();
         let saved_view = self.doc.saved_view;
         std::mem::swap(&mut self.doc, slot);
-        let doc = self.doc_mut();
-        doc.set_ids(ids);
-        doc.time_tracker = tracker;
-        doc.saved_view = saved_view;
+        if Arc::get_mut(&mut self.doc).is_some() {
+            let doc = self.doc_mut();
+            doc.set_ids(ids);
+            doc.time_tracker = tracker;
+            doc.saved_view = saved_view;
+        } else {
+            // The drawing put back is shared (with the render that drew
+            // it): the id counters wait aside, and it is copied only for a
+            // tracker or view that differ, not for every Undo and Redo
+            // (a whole copy of a drawing of 40,000 objects, #6622).
+            if *self.doc.ids() != ids {
+                self.ids_ahead = Some(ids);
+            }
+            if self.doc.time_tracker != tracker || self.doc.saved_view != saved_view {
+                let doc = self.doc_mut();
+                doc.time_tracker = tracker;
+                doc.saved_view = saved_view;
+            }
+        }
         // The copy kept for the other stack needs neither (they are put
         // back from the drawing when it returns); one a render still
         // shares is left as it is rather than copied for that.
@@ -1149,6 +1209,60 @@ mod tests {
         drop(shared);
         let z = e.new_shape_id();
         assert!(z != x && z != y && z.0 > y.0, "{x:?} {y:?} {z:?}");
+    }
+
+    /// #6622: on a large drawing a whole copy is a long wait. A colour
+    /// joining the palette after the step that applied it, and an Undo or
+    /// Redo putting back a drawing a render still holds, change the
+    /// drawing without copying its objects; the ids still never rewind.
+    #[test]
+    fn a_palette_change_and_an_undo_copy_no_objects() {
+        use crate::style::Fill;
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let id = e.new_shape_id();
+        e.run(&Command::AddShape {
+            layer,
+            shape: Shape::new(
+                id,
+                ShapeKind::Rect {
+                    rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            ),
+        })
+        .unwrap();
+        let objects = |e: &Engine| e.document().pages[0].layers[0].shapes.as_ptr();
+        // The render holds the drawing as it was before the fill.
+        let drawn = e.shared_document();
+        e.run(&Command::SetFill {
+            shapes: vec![id],
+            fill: Fill::Solid(crate::Color::BLACK),
+        })
+        .unwrap();
+        let filled = objects(&e);
+        let steps = e.undo_len();
+        e.amend(&Command::SetDocumentPalette {
+            colors: vec![crate::Color::BLACK],
+        })
+        .unwrap();
+        assert_eq!(objects(&e), filled, "the palette joined in place");
+        assert_eq!(e.undo_len(), steps, "as part of the fill's step");
+        assert_eq!(e.document().palette, vec![crate::Color::BLACK]);
+        let minted = e.new_shape_id();
+        e.undo().unwrap();
+        assert_eq!(
+            objects(&e),
+            drawn.pages[0].layers[0].shapes.as_ptr(),
+            "the drawing the render holds is put back as it is"
+        );
+        assert!(e.document().palette.is_empty() && e.document() == &*drawn);
+        let after = e.new_shape_id();
+        assert!(after.0 > minted.0, "{minted:?} {after:?}");
+        e.redo().unwrap();
+        assert_eq!(e.document().palette, vec![crate::Color::BLACK]);
+        assert_eq!(objects(&e), filled);
     }
 
     /// #3474 follow-up: an engine whose drawing renders keep taking (and
@@ -2123,6 +2237,88 @@ mod tests {
         assert!(e.redo_label().is_none());
     }
 
+    /// #6066: a paragraph frame that grows with its text (width and top
+    /// edge kept) stays an edit of that text alone, so the editing
+    /// overlay keeps its background; with an object wrapping text in the
+    /// drawing the flow is worked out again, the frame now reaching it.
+    #[test]
+    fn a_frame_growing_with_its_text_stays_a_lone_text_edit() {
+        use crate::document::{ParagraphStyle, TextAlign, TextSpan};
+        use crate::geometry::{rect_path, Point, Size};
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let text_id = e.new_shape_id();
+        // Top edge at y = 200 (y up): each line takes 5 mm more.
+        let kind = |lines: usize| {
+            let h = 5.0 * lines as f64;
+            ShapeKind::Text {
+                spans: vec![TextSpan::new(&"line\n".repeat(lines), "Sans", 12.0)],
+                origin: Point::new(10.0, 200.0 - h),
+                frame: Some(Size::new(60.0, h)),
+                align: TextAlign::Left,
+                para: ParagraphStyle::default(),
+                on_path: None,
+            }
+        };
+        e.run(&Command::AddShape {
+            layer,
+            shape: Shape::new(text_id, kind(1)),
+        })
+        .unwrap();
+        let start_rev = e.revision();
+        e.run_with_label(
+            &Command::SetShapeKind {
+                shape: text_id,
+                kind: kind(2),
+            },
+            "Edit Text",
+        )
+        .unwrap();
+        crate::text_flow::refreshes_for_test(true);
+        for n in 3..8 {
+            e.amend(&Command::SetShapeKind {
+                shape: text_id,
+                kind: kind(n),
+            })
+            .unwrap();
+            assert!(e.unchanged_except(text_id, start_rev), "line {n}");
+        }
+        assert_eq!(crate::text_flow::refreshes_for_test(true), 0);
+        // A width change is no growth with the text.
+        let mut wider = kind(8);
+        if let ShapeKind::Text { frame, .. } = &mut wider {
+            *frame = Some(Size::new(70.0, 40.0));
+        }
+        let cmd = Command::SetShapeKind {
+            shape: text_id,
+            kind: wider,
+        };
+        assert!(isolated_text_shape(e.document(), &cmd).is_none());
+        // Something wrapping text in the drawing: the frame may reach it.
+        let wrap_id = e.new_shape_id();
+        let mut block = Shape::new(
+            wrap_id,
+            ShapeKind::Path {
+                path: rect_path(Rect::new(0.0, 100.0, 100.0, 120.0), 0.0),
+                closed: true,
+            },
+        );
+        block.wrap_text = true;
+        e.run(&Command::AddShape {
+            layer,
+            shape: block,
+        })
+        .unwrap();
+        let cmd = Command::SetShapeKind {
+            shape: text_id,
+            kind: kind(8),
+        };
+        assert!(isolated_text_shape(e.document(), &cmd).is_none());
+        let rev = e.revision();
+        e.run(&cmd).unwrap();
+        assert!(!e.unchanged_except(text_id, rev));
+    }
+
     /// #3902, #3904: amending an isolated text object mutates in place
     /// without cloning unrelated curves on the page when the document is
     /// unshared, tracks single-shape runs across characters, and still
@@ -2190,6 +2386,8 @@ mod tests {
                 "unshared amend should not clone bystander paths"
             );
             assert!(e.unchanged_except(text_id, start_rev));
+            // #6076: every object is still in its slot.
+            assert!(e.slots_unchanged_since(start_rev));
         }
         // Editing another shape breaks the single-shape run.
         assert!(!e.unchanged_except(curve_id, start_rev));
@@ -2199,6 +2397,7 @@ mod tests {
         })
         .unwrap();
         assert!(!e.unchanged_except(text_id, start_rev));
+        assert!(!e.slots_unchanged_since(start_rev));
 
         // Undo the fill, then one Undo takes all four characters back.
         e.undo().unwrap();

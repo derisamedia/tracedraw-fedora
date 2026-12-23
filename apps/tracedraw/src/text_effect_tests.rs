@@ -218,6 +218,48 @@ fn break_apart_keeps_vertical_text_in_its_columns() {
     assert!((got[1].1.x - got[0].1.x).abs() < 1e-6, "{got:?}");
 }
 
+/// Hebrew (right-to-left) text broken apart keeps its words where they
+/// were, side by side from the right (#6365): each piece was placed from
+/// where its first letter starts, its right edge, so the words ran over
+/// one another.
+#[test]
+fn break_apart_keeps_right_to_left_words_in_their_places() {
+    let mut app = App::headless();
+    let id = text(&mut app, Point::new(20.0, 100.0), "שלום עולם טוב");
+    let drawn = |app: &App, id: ShapeId| {
+        let s = app.doc().find_shape(id).expect("text").clone();
+        (s.transform * tracedraw_core::live::evaluate(&s).main.local_path()).bounding_box()
+    };
+    let whole = drawn(&app, id);
+    app.select(vec![id]);
+    app.break_apart();
+    let mut words: Vec<(String, tracedraw_core::geometry::Rect)> = app
+        .selection
+        .iter()
+        .filter_map(|id| {
+            let s = app.doc().find_shape(*id)?;
+            match &s.kind {
+                ShapeKind::Text { spans, .. } => Some((spans_text(spans), drawn(&app, *id))),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(words.len(), 3, "{words:?}");
+    // From the right: the first word read is the rightmost.
+    words.sort_by(|a, b| b.1.x1.total_cmp(&a.1.x1));
+    assert_eq!(
+        words.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(),
+        ["שלום", "עולם", "טוב"],
+        "{words:?}"
+    );
+    for pair in words.windows(2) {
+        assert!(pair[1].1.x1 < pair[0].1.x0, "the words overlap: {words:?}");
+    }
+    // Together they cover what the text did.
+    assert!((words[0].1.x1 - whole.x1).abs() < 0.5, "{words:?} {whole:?}");
+    assert!((words[2].1.x0 - whole.x0).abs() < 0.5, "{words:?} {whole:?}");
+}
+
 #[test]
 fn text_pieces_follow_lines_words_and_characters() {
     use crate::ops::text_pieces;
@@ -1147,4 +1189,59 @@ fn combine_joins_texts_placed_by_their_own_moves() {
         (b.x0 - place.x0).abs() < 0.5 && (b.y1 - place.y1).abs() < 0.5,
         "{b:?} {place:?}"
     );
+}
+
+/// #5574: words broken apart, one of them scaled to twice its size; with
+/// the option on Combine makes one text of them (the scaled word's
+/// letters twice the size), with it off the old way (curves) stays.
+#[test]
+fn combine_keeps_texts_sized_apart_as_text_with_the_option() {
+    let setup = |loose: bool| -> (App, Vec<ShapeId>) {
+        let mut app = App::headless();
+        app.settings.combine_text_loose = loose;
+        let id = text(&mut app, Point::new(20.0, 200.0), "big small");
+        app.select(vec![id]);
+        app.break_apart();
+        let words = app.selection.clone();
+        let c = center(&app, words[0]);
+        app.run(tracedraw_core::Command::TransformShapes {
+            shapes: vec![words[0]],
+            transform: tracedraw_core::geometry::Affine::translate(c.to_vec2())
+                * tracedraw_core::geometry::Affine::scale(2.0)
+                * tracedraw_core::geometry::Affine::translate(-c.to_vec2()),
+        });
+        (app, words)
+    };
+    let (mut app, words) = setup(false);
+    app.select(words.clone());
+    app.combine();
+    let one = app.doc().find_shape(app.selection[0]).expect("combined");
+    assert!(!matches!(one.kind, ShapeKind::Text { .. }), "off: as before");
+
+    let (mut app, words) = setup(true);
+    let size = |app: &App, id: ShapeId| match &app.doc().find_shape(id).expect("t").kind {
+        ShapeKind::Text { spans, .. } => spans[0].size_pt,
+        _ => 0.0,
+    };
+    let small = size(&app, words[1]);
+    app.select(words.clone());
+    app.combine();
+    let one = app.doc().find_shape(app.selection[0]).expect("combined").clone();
+    let ShapeKind::Text { spans, .. } = &one.kind else {
+        panic!("still text: {:?}", one.kind);
+    };
+    assert_eq!(spans_text(spans), "big small");
+    let big = spans.iter().find(|s| s.text.contains("big")).expect("big").size_pt;
+    // The word kept its look on the page: twice the small word's size.
+    let small_now = spans.iter().find(|s| s.text.contains("small")).expect("small").size_pt;
+    assert!((big / small_now - 2.0).abs() < 1e-6, "{big} {small_now} {small}");
+}
+
+#[test]
+fn text_scale_ratio_takes_only_even_scales() {
+    use crate::ops::text_scale_ratio;
+    let a = [1.0, 0.0, 0.0, 1.0, 5.0, 5.0];
+    assert_eq!(text_scale_ratio(&a, &[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]), Some(2.0));
+    assert_eq!(text_scale_ratio(&a, &[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), None);
+    assert_eq!(text_scale_ratio(&a, &[0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), None);
 }

@@ -1,5 +1,5 @@
 //! Keyboard shortcuts as text ("Ctrl+Shift+E", "F5", "Alt+Enter"), the
-//! way the menus show them and the preferences keep them
+//! way the preferences keep them
 //! (`Settings::shortcuts`: a tool id or a menu item's key, and its
 //! shortcut). Menu commands with a shortcut of the user's run through
 //! `ui::menus::run_command`.
@@ -129,6 +129,36 @@ pub fn keys_for(user: &[(String, String)], id: &str, built_in: Option<&str>) -> 
         .collect()
 }
 
+/// The keys Options > Customization > Commands > "Ctrl+W closes the
+/// drawing, Ctrl+Q exits" gives (#5853), as the user's own: Close Window
+/// on Ctrl+W (Ctrl+F4 kept), Exit on Ctrl+Q (Alt+F4 kept), and the
+/// commands those keys ran on keys of their own, Refresh Window on Ctrl+F5
+/// and Convert to Curves on Alt+Shift+C.
+pub const CLOSE_QUIT_KEYS: &[(&str, &str)] = &[
+    ("menu.window.close_window", "Ctrl+W"),
+    ("menu.window.close_window", "Ctrl+F4"),
+    ("menu.file.exit", "Ctrl+Q"),
+    ("menu.file.exit", "Alt+F4"),
+    ("menu.window.refresh_window", "Ctrl+F5"),
+    ("menu.object.convert_to_curves", "Alt+Shift+C"),
+];
+
+/// Add [`CLOSE_QUIT_KEYS`] to the user's keys (`on`), or take them away
+/// again, leaving every other key of the user's as it was (#5853).
+pub fn set_close_quit_keys(user: &mut Vec<(String, String)>, on: bool) {
+    let ours = |k: &str, v: &str| {
+        CLOSE_QUIT_KEYS
+            .iter()
+            .any(|(id, key)| *id == k && same(key, v))
+    };
+    user.retain(|(k, v)| !ours(k, v));
+    if on {
+        for (id, key) in CLOSE_QUIT_KEYS {
+            user.push((id.to_string(), key.to_string()));
+        }
+    }
+}
+
 /// The editor's shortcuts a browser may keep for itself (#1409), with the
 /// key that runs the same command in the browser version: `None` where
 /// the command needs none there (Exit: close the tab). The page keeps
@@ -242,23 +272,23 @@ const EXIT_KEY: &str = "Alt+F4";
 
 #[cfg(test)]
 thread_local! {
-    /// Tests switch the macOS desktop app's shortcuts on elsewhere.
-    static MAC_KEYS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests can choose either desktop shortcut scheme on any host.
+    static MAC_KEYS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the macOS desktop app's shortcuts apply: in the desktop build
 /// for macOS, and in tests that ask for them.
 pub fn mac_keys() -> bool {
     #[cfg(test)]
-    if MAC_KEYS_FOR_TEST.with(|w| w.get()) {
-        return true;
+    if let Some(on) = MAC_KEYS_FOR_TEST.with(|w| w.get()) {
+        return on;
     }
     cfg!(target_os = "macos") && !crate::files::WEB
 }
 
 #[cfg(test)]
 pub fn set_mac_keys_for_test(on: bool) {
-    MAC_KEYS_FOR_TEST.with(|w| w.set(on));
+    MAC_KEYS_FOR_TEST.with(|w| w.set(Some(on)));
 }
 
 /// Whether `shortcut` is one of the Command keys macOS keeps
@@ -305,13 +335,33 @@ pub fn shown(shortcut: String) -> String {
             .map(str::to_string)
             .unwrap_or(shortcut);
     }
-    mac_shown(shortcut)
+    display(mac_shown(shortcut))
+}
+
+/// Label of an already resolved binding. On the Mac, the stored Ctrl
+/// means Command. Use the key names supported by the bundled UI fonts.
+/// The label is for display only; settings and key matching use the
+/// original shortcut text.
+pub fn display(shortcut: String) -> String {
+    if web_keys() || !mac_keys() {
+        return shortcut;
+    }
+    let Some((mods, key)) = parse(&shortcut) else {
+        return shortcut;
+    };
+    let names = egui::ModifierNames::NAMES;
+    let mut label = names.format(&mods, true);
+    if !label.is_empty() {
+        label.push_str(names.concat);
+    }
+    label.push_str(&key_name(key));
+    label
 }
 
 /// The key a command's built-in `shortcut` stands for in the macOS
 /// desktop app: the alternative of a key macOS keeps, Exit's Command+Q
 /// ([`MAC_QUIT`]), else `shortcut` itself. Other builds keep `shortcut`.
-/// The menus and Options > Customization > Commands show it there.
+/// This still uses the stored shortcut notation for key matching.
 pub fn mac_shown(shortcut: String) -> String {
     if !mac_keys() {
         return shortcut;
@@ -326,8 +376,8 @@ pub fn mac_shown(shortcut: String) -> String {
 
 /// A tip that names its shortcut in brackets ("New (Ctrl+N)", "(Ctrl+Q
 /// converts to curves)"): in the browser version the alternative of a
-/// key the browser keeps takes its place ("New (Alt+Shift+N)"), in the
-/// macOS desktop app the alternative of a key macOS keeps.
+/// key the browser keeps takes its place ("New (Alt+Shift+N)"). The
+/// macOS desktop app shows the resolved key with Mac modifier names.
 pub fn shown_in(text: String) -> String {
     let swap = |t: String, k: &str, alt: &str| {
         t.replace(&format!("({k})"), &format!("({alt})"))
@@ -339,11 +389,29 @@ pub fn shown_in(text: String) -> String {
             None => t,
         });
     }
-    if mac_keys() {
-        let text = swap(text, EXIT_KEY, MAC_QUIT);
-        return MAC_KEYS.iter().fold(text, |t, (k, alt)| swap(t, k, alt));
+    if !mac_keys() {
+        return text;
     }
-    text
+    let mut parts = text.split('(');
+    let mut label = String::with_capacity(text.len());
+    label.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        label.push('(');
+        let end = part
+            .find(|c: char| c == ')' || c.is_whitespace())
+            .unwrap_or(part.len());
+        let (key, tail) = part.split_at(end);
+        if let Some(rest) = key.strip_prefix("Strg+") {
+            // German toolbar titles name Ctrl as Strg.
+            label.push_str(&shown(format!("Ctrl+{rest}")));
+        } else if key.contains('+') {
+            label.push_str(&shown(key.to_string()));
+        } else {
+            label.push_str(key);
+        }
+        label.push_str(tail);
+    }
+    label
 }
 
 /// The browser's keys and their alternatives as the Options notice lists
@@ -441,6 +509,37 @@ pub fn allowed_with(mods: Modifiers, key: Key, space: bool) -> bool {
 mod tests {
     use super::*;
 
+    /// #5853: the option gives Ctrl+W to Close Window and Ctrl+Q to Exit,
+    /// keeps their old keys, moves Refresh Window and Convert to Curves,
+    /// and turned off leaves the user's other keys as they were.
+    #[test]
+    fn close_quit_keys_come_and_go() {
+        let mine = ("menu.file.export".to_string(), "Ctrl+Shift+X".to_string());
+        let mut user = vec![mine.clone()];
+        set_close_quit_keys(&mut user, true);
+        assert_eq!(
+            keys_for(&user, "menu.window.close_window", Some("Ctrl+F4")),
+            vec!["Ctrl+W", "Ctrl+F4"]
+        );
+        assert_eq!(
+            keys_for(&user, "menu.file.exit", Some("Alt+F4")),
+            vec!["Ctrl+Q", "Alt+F4"]
+        );
+        assert_eq!(
+            keys_for(&user, "menu.window.refresh_window", Some("Ctrl+W")),
+            vec!["Ctrl+F5"]
+        );
+        assert_eq!(
+            keys_for(&user, "menu.object.convert_to_curves", Some("Ctrl+Q")),
+            vec!["Alt+Shift+C"]
+        );
+        // Twice on adds nothing twice.
+        set_close_quit_keys(&mut user, true);
+        assert_eq!(user.len(), CLOSE_QUIT_KEYS.len() + 1);
+        set_close_quit_keys(&mut user, false);
+        assert_eq!(user, vec![mine]);
+    }
+
     #[test]
     fn shortcut_text_round_trips() {
         let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -477,6 +576,40 @@ mod tests {
         assert!(
             !allowed(Modifiers::ALT, Key::AltLeft)
                 && !allowed(Modifiers::COMMAND, Key::ControlRight)
+        );
+    }
+
+    #[test]
+    fn mac_shortcut_labels_use_mac_modifier_names() {
+        set_mac_keys_for_test(true);
+        for (shortcut, label) in [
+            ("Ctrl+S", "Cmd+S"),
+            ("Ctrl+Shift+Z", "Shift+Cmd+Z"),
+            ("Alt+Up", "Option+Up"),
+            ("Ctrl++", "Cmd++"),
+            ("Ctrl+Q", "Shift+Option+C"),
+            ("Alt+F4", "Cmd+Q"),
+            ("F6", "F6"),
+            ("", ""),
+        ] {
+            assert_eq!(shown(shortcut.into()), label);
+        }
+        assert_eq!(display("Alt+F4".into()), "Option+F4");
+        assert_eq!(mac_shown("Ctrl+Q".into()), "Alt+Shift+C");
+        assert_eq!(
+            shown_in("Redo (Ctrl+Shift+Z), Exit (Alt+F4 quits), Page (A4)".into()),
+            "Redo (Shift+Cmd+Z), Exit (Cmd+Q quits), Page (A4)"
+        );
+        assert_eq!(shown_in("Speichern (Strg+S)".into()), "Speichern (Cmd+S)");
+        set_web_keys_for_test(true);
+        assert_eq!(shown("Ctrl+N".into()), "Alt+Shift+N");
+        assert_eq!(shown_in("New (Ctrl+N)".into()), "New (Alt+Shift+N)");
+        set_web_keys_for_test(false);
+        set_mac_keys_for_test(false);
+        assert_eq!(shown("Ctrl+Shift+Z".into()), "Ctrl+Shift+Z");
+        assert_eq!(
+            shown_in("Redo (Ctrl+Shift+Z)".into()),
+            "Redo (Ctrl+Shift+Z)"
         );
     }
 
@@ -540,6 +673,7 @@ mod tests {
         assert_eq!(browser_key_for(Key::PageUp, None, Modifiers::COMMAND), None);
         assert_eq!(browser_key_for(Key::E, None, Modifiers::ALT), None);
         // The menus show the alternative in the browser version only.
+        set_mac_keys_for_test(false);
         set_web_keys_for_test(false);
         assert_eq!(shown("Ctrl+PgUp".into()), "Ctrl+PgUp");
         set_web_keys_for_test(true);

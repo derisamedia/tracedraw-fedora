@@ -42,6 +42,9 @@ pub enum ToolCursor {
     },
     Pipette,
     Bucket,
+    /// The paint bucket with a hollow square: the Color Eyedropper's
+    /// click would colour the outline (#5464).
+    BucketOutline,
     /// Turning the selection (rotate mode, corner handles).
     Rotate,
     /// Slanting the selection (rotate mode, side handles): sideways for
@@ -206,10 +209,7 @@ fn pick_cursor(app: &App, pos: Option<Pos2>) -> Option<ToolCursor> {
     let pos = pos?;
     // Node tracking: over a node of a selected curve, the Shape tool's
     // arrow with the node mark.
-    if app.settings.node_tracking
-        && !app.rotate_mode
-        && app.node_at(app.view.to_page(pos)).is_some()
-    {
+    if !app.rotate_mode && app.tracks_node_at(app.view.to_page(pos)) {
         return Some(ToolCursor::ShapeArrow(ShapeMark::Node));
     }
     if app.pivot_at(pos) || app.center_mark_at(pos) {
@@ -432,16 +432,18 @@ pub fn for_tool_with_ctrl(
             return ToolCursor::System(resize_icon(*handle));
         }
         if let Some(h) = pos
-            .filter(|_| matches!(app.drag, Drag::None) && app.three_point_base.is_none())
+            .filter(|_| matches!(app.drag, Drag::None)
+                    && app.three_point_base.is_none()
+                    && app.three_point_first.is_none())
             .and_then(|at| app.handle_at(at))
         {
             return ToolCursor::System(resize_icon(h));
         }
     }
     // The Crop tool over a handle of its area (or dragging one): the
-    // resize arrows of the way it goes, with the Options > Display choice
-    // on (#4918).
-    if app.tool == Tool::Crop && app.settings.crop_handle_arrows {
+    // resize arrows of the way it goes (#4918, #5833), unless Options >
+    // Display keeps the crosshair.
+    if app.tool == Tool::Crop && !app.settings.crop_handle_crosshair {
         let which = match app.crop_drag {
             Some(crate::crop_tool::CropDrag::Handle { which, .. }) => Some(which),
             Some(_) => None,
@@ -458,11 +460,17 @@ pub fn for_tool_with_ctrl(
             closed: primary_down,
         },
         // Apply mode paints what was sampled: the bucket (Ctrl, and Shift
-        // with the attributes eyedropper, samples again: the pipette).
+        // with the attributes eyedropper, samples again: the pipette),
+        // marked where the colour goes to the outline (#5464).
         Tool::ColorEyedropper
             if app.eyedropper_apply && app.eyedropper_color.is_some() && !ctrl =>
         {
-            ToolCursor::Bucket
+            let page = pos.map(|s| app.view.to_page(s));
+            if app.applies_to_outline(page, shift) {
+                ToolCursor::BucketOutline
+            } else {
+                ToolCursor::Bucket
+            }
         }
         Tool::AttributesEyedropper
             if app.eyedropper_apply && app.eyedropper_attrs.is_some() && !shift && !ctrl =>
@@ -477,6 +485,19 @@ pub fn for_tool_with_ctrl(
         // tool's sign (a click starts a new text, a drag a frame).
         Tool::Text if over_text(app, pos) => ToolCursor::IBeam,
         Tool::Text => ToolCursor::Badge(Tool::Text),
+        // A table's row or column pointer (#6359).
+        Tool::Pick
+            if pos.is_some_and(|at| {
+                app.any_table_header_at(app.view.to_page(at)).is_some()
+            }) =>
+        {
+            match pos.and_then(|at| app.any_table_header_at(app.view.to_page(at))) {
+                Some((_, tracedraw_core::table::TableHit::RowHeader(_))) => {
+                    ToolCursor::TableArrow { down: false }
+                }
+                _ => ToolCursor::TableArrow { down: true },
+            }
+        }
         Tool::Pick | Tool::FreeformPick if app.settings.crosshair_cursor => ToolCursor::Cross,
         Tool::Pick | Tool::FreeformPick => ToolCursor::System(egui::CursorIcon::Default),
         Tool::Shape => shape_cursor(app, pos),
@@ -984,6 +1005,7 @@ pub fn system_icon(cursor: ToolCursor) -> egui::CursorIcon {
         ToolCursor::FlowText => C::Alias,
         ToolCursor::Pipette
         | ToolCursor::Bucket
+        | ToolCursor::BucketOutline
         | ToolCursor::Badge(_)
         | ToolCursor::BuilderMinus
         | ToolCursor::CurveBadge(..)
@@ -1007,6 +1029,10 @@ pub fn paint(painter: &Painter, cursor: ToolCursor, p: Pos2) {
         ToolCursor::Hand { closed } => hand(painter, p, closed),
         ToolCursor::Pipette => pipette(painter, p),
         ToolCursor::Bucket => bucket(painter, p),
+        ToolCursor::BucketOutline => {
+            bucket(painter, p);
+            outline_mark(painter, p);
+        }
         ToolCursor::Rotate => rotate_arrows(painter, p),
         ToolCursor::Skew { horizontal } => skew_arrows(painter, p, horizontal),
         ToolCursor::ShapeArrow(mark) => shape_arrow(painter, p, mark),
@@ -1788,6 +1814,23 @@ fn pipette(painter: &Painter, tip: Pos2) {
     painter.circle_filled(tip, 1.4, INK);
 }
 
+/// A hollow square below and to the right of the hot spot `spot`: the
+/// outline is what gets painted.
+fn outline_mark(painter: &Painter, spot: Pos2) {
+    let o = spot + Vec2::new(5.0, 4.0);
+    let corners = [
+        o,
+        o + Vec2::new(9.0, 0.0),
+        o + Vec2::new(9.0, 9.0),
+        o + Vec2::new(0.0, 9.0),
+    ];
+    for (width, color) in [(4.0, HALO), (1.8, INK)] {
+        for (from, to) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            painter.line_segment([*from, *to], Stroke::new(width, color));
+        }
+    }
+}
+
 /// A tipped paint bucket pouring onto the hot spot.
 fn bucket(painter: &Painter, spot: Pos2) {
     // The bucket body, a slanted box above and to the right of the spot.
@@ -1893,6 +1936,7 @@ mod tests {
         for c in [
             ToolCursor::Pipette,
             ToolCursor::Bucket,
+            ToolCursor::BucketOutline,
             ToolCursor::Rotate,
             ToolCursor::Skew { horizontal: false },
             ToolCursor::TargetArrow,
@@ -2169,6 +2213,7 @@ mod tests {
             ToolCursor::Hand { closed: true },
             ToolCursor::Pipette,
             ToolCursor::Bucket,
+            ToolCursor::BucketOutline,
             ToolCursor::Rotate,
             ToolCursor::Skew { horizontal: true },
             ToolCursor::Skew { horizontal: false },
@@ -2414,7 +2459,7 @@ mod tests {
     }
 
     #[test]
-    fn crop_handles_show_resize_arrows_only_with_the_option() {
+    fn crop_handles_show_resize_arrows_unless_the_crosshair_is_kept() {
         use tracedraw_core::geometry::Rect as R;
         let mut app = App::headless();
         app.tool = Tool::Crop;
@@ -2422,9 +2467,10 @@ mod tests {
         // The top right corner (page y up) and the right side's middle.
         let corner = app.view.to_screen(tracedraw_core::geometry::Point::new(100.0, 50.0));
         let side = app.view.to_screen(tracedraw_core::geometry::Point::new(100.0, 25.0));
+        app.settings.crop_handle_crosshair = true;
         let off = for_tool(&app, false, false, false, Some(corner));
         assert!(!matches!(off, ToolCursor::System(egui::CursorIcon::ResizeNeSw)));
-        app.settings.crop_handle_arrows = true;
+        app.settings.crop_handle_crosshair = false;
         assert_eq!(
             for_tool(&app, false, false, false, Some(corner)),
             ToolCursor::System(egui::CursorIcon::ResizeNeSw)
@@ -2492,6 +2538,11 @@ mod tests {
             for_tool(&app, false, false, false, None),
             ToolCursor::Bucket
         );
+        // Shift colours the outline: the marked bucket (#5464).
+        assert_eq!(
+            for_tool(&app, true, false, false, None),
+            ToolCursor::BucketOutline
+        );
         // Ctrl samples again in Apply mode: the pipette (#1302).
         assert_eq!(
             for_tool_with_ctrl(&app, false, true, false, false, None),
@@ -2510,6 +2561,7 @@ mod tests {
             shadow: None,
             effects: Vec::new(),
             fill_source: None,
+            from_picture: false,
         });
         app.eyedropper_apply = true;
         assert_eq!(

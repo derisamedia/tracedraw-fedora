@@ -199,7 +199,9 @@ scale is the whole drawing's (#3450,
   `guidelines_copy_paste_in_place_and_take_the_transformations_docker`).
 - A click on the only selected guideline shows its rotation handles: a
   pivot where it was clicked and two curved arrows 70 px along it.
-  Dragging an arrow turns the guideline about the pivot in whole degrees;
+  Dragging an arrow turns the guideline about the pivot in whole degrees,
+  or with Shift held to the pointer's own angle (#5847,
+  `pick_drag_tests::shift_turns_a_guideline_to_any_angle_while_rotating`);
   0 and 180 make it horizontal, 90 and 270 vertical. The pivot (the
   pointer shows the move arrows over it) can be dragged anywhere: it
   snaps as a drawing tool's point does (to objects' nodes and other
@@ -235,6 +237,15 @@ scale is the whole drawing's (#3450,
   guideline only follows up and down, a vertical one only sideways, and a
   press that moves none of them adds no step (#781,
   `pick_drag_tests::arrow_keys_nudge_the_selected_guidelines`).
+- With the Pick tool, guidelines selected and no object, the align keys
+  put the ones that are not locked on the middle of the page, as they do
+  for objects (with another tool they stay its shortcuts):
+  <kbd>C</kbd> moves vertical and slanted guidelines to the page's
+  vertical middle line, <kbd>E</kbd> moves horizontal and slanted ones to
+  its horizontal middle line, <kbd>P</kbd> centres each on the page. One
+  undo step "Centre Guidelines" per press; a press that moves none adds no
+  step (#5594,
+  `pick_drag_tests::align_keys_centre_the_selected_guidelines_on_the_page`).
 - Right-click on a guideline: Undo, Delete, Lock or Unlock, Properties
   (opens the Guidelines panel with the guideline's values). A double
   click on a guideline (where no object is) does the same: the panel

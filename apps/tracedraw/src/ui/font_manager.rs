@@ -329,6 +329,9 @@ pub enum Library {
     Folder(PathBuf),
     Favorites,
     Collection(usize),
+    /// The faces in none of the user's collections (#6529), listed under
+    /// the collections once there is one.
+    NoCollection,
 }
 
 /// One check box of the filters. Within a section any checked box lets a
@@ -597,6 +600,7 @@ impl Catalog {
                 .get(*i)
                 .map(|c| keep(self.all(), &c.fonts))
                 .unwrap_or_default(),
+            Library::NoCollection => outside_collections(self.all(), &prefs.collections),
         }
     }
 
@@ -650,6 +654,22 @@ impl Catalog {
 }
 
 /// The faces of `all` whose key is in `keys`, each once.
+/// The faces of `all` that no collection names, each once (#6529).
+fn outside_collections(all: Vec<FaceRecord>, collections: &[FontCollection]) -> Vec<FaceRecord> {
+    let named: BTreeSet<&str> = collections
+        .iter()
+        .flat_map(|c| c.fonts.iter().map(String::as_str))
+        .collect();
+    let mut seen = BTreeSet::new();
+    all.into_iter()
+        .filter(|r| {
+            !named.contains(r.key().as_str())
+                && !named.contains(alias_key(r).as_str())
+                && seen.insert(r.key())
+        })
+        .collect()
+}
+
 fn keep(all: Vec<FaceRecord>, keys: &[String]) -> Vec<FaceRecord> {
     let mut seen = BTreeSet::new();
     all.into_iter()
@@ -834,6 +854,7 @@ fn library_name(library: &Library, prefs: &FontManagerPrefs) -> String {
             .get(*i)
             .map(|c| c.name.clone())
             .unwrap_or_default(),
+        Library::NoCollection => tr("font_manager.no_collection"),
     }
 }
 
@@ -846,6 +867,8 @@ struct DragFonts(Vec<String>);
 enum Action {
     AddFolder,
     AddFont,
+    /// Free Font Gallery (#5454).
+    Gallery,
     Install(Vec<FaceRecord>),
     /// Into the system's font folder, for the user or every user (#4650).
     InstallOs(Vec<FaceRecord>, crate::font_install::Scope),
@@ -880,6 +903,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
     let gone = match &st.library {
         Library::Folder(p) => !prefs.folders.contains(p),
         Library::Collection(i) => *i >= prefs.collections.len(),
+        Library::NoCollection => prefs.collections.is_empty(),
         _ => false,
     };
     if gone {
@@ -910,6 +934,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
     let mut actions: Vec<Action> = Vec::new();
     let mut open = true;
     let mut prefs = prefs;
+    let gallery = app.settings.font_gallery && !crate::files::WEB;
     egui::Window::new(tr("font_manager.title"))
         .id(egui::Id::new("font_manager_window"))
         .order(egui::Order::Foreground)
@@ -921,7 +946,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {
-            menu_row(ui, st, &selected, &prefs, &mut actions);
+            menu_row(ui, st, &selected, &prefs, gallery, &mut actions);
             toolbar(ui, st, &selected, &mut prefs, &mut actions);
             ui.separator();
             let body = ui.available_size();
@@ -1001,6 +1026,11 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
     }
     let changed = prefs != app.settings.font_manager;
     app.settings.font_manager = prefs;
+    if gallery {
+        let mut g = std::mem::take(&mut app.font_gallery);
+        g.window(app, ctx);
+        app.font_gallery = g;
+    }
     for a in actions {
         run(app, st, a);
     }
@@ -1322,6 +1352,7 @@ fn run(app: &mut App, st: &mut FontManagerState, a: Action) {
             app.save_settings();
         }
         Action::Help => app.open_dialog_help(),
+        Action::Gallery => app.font_gallery.show(),
     }
 }
 
@@ -1331,6 +1362,7 @@ fn menu_row(
     st: &mut FontManagerState,
     selected: &[FaceRecord],
     prefs: &FontManagerPrefs,
+    gallery: bool,
     actions: &mut Vec<Action>,
 ) {
     let keys: Vec<String> = selected.iter().map(|r| r.key()).collect();
@@ -1351,6 +1383,15 @@ fn menu_row(
             }
             if ui.ibutton("font_manager.add_font").clicked() {
                 actions.push(Action::AddFont);
+                ui.close();
+            }
+            if gallery
+                && ui
+                    .ibutton("font_gallery.open")
+                    .rich_tip(crate::ui::tips::pair("font_gallery.open", "font_gallery.open_tip"))
+                    .clicked()
+            {
+                actions.push(Action::Gallery);
                 ui.close();
             }
             ui.separator();
@@ -2079,6 +2120,21 @@ fn left_panes(
                                         }
                                     }
                                 });
+                            }
+                            if !prefs.collections.is_empty() {
+                                let lib = Library::NoCollection;
+                                let r = library_row(
+                                    ui,
+                                    &tr("font_manager.no_collection"),
+                                    st.library == lib,
+                                )
+                                .rich_tip(crate::ui::tips::pair(
+                                    "font_manager.no_collection",
+                                    "font_manager.no_collection_tip",
+                                ));
+                                if r.clicked() {
+                                    st.library = lib;
+                                }
                             }
                             if ui
                                 .small_button(tr("font_manager.new_collection"))
@@ -3013,6 +3069,10 @@ mod tests {
         assert_eq!(col[0].family, "Alpha");
         assert!(cat.faces(&Library::Collection(5), &prefs).is_empty());
         assert_eq!(cat.faces(&Library::MyFonts, &prefs).len(), 2);
+        // #6529: the faces of no collection.
+        let rest = cat.faces(&Library::NoCollection, &prefs);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].family, "Beta");
         // Kept in the settings file.
         let json = serde_json::to_string(&prefs).expect("json");
         let back: FontManagerPrefs = serde_json::from_str(&json).expect("back");

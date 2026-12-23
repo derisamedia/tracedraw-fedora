@@ -52,6 +52,7 @@ pub fn dialog(ctx: &Context, id: &str, title: &str, size: Vec2, add: impl FnOnce
                     .inner_margin(Margin::ZERO),
             )
             .show(ctx, |ui| {
+                hold_body(ui, egui::Id::new(id));
                 ui.set_min_size(shown);
                 let (bar, _) =
                     ui.allocate_exact_size(Vec2::new(shown.x, TITLE_BAR), Sense::hover());
@@ -109,6 +110,7 @@ pub fn dialog(ctx: &Context, id: &str, title: &str, size: Vec2, add: impl FnOnce
                 .inner_margin(Margin::ZERO),
         )
         .show(ctx, |ui| {
+            hold_body(ui, egui::Id::new(id));
             ui.set_min_size(size);
             let (bar, _) = ui.allocate_exact_size(Vec2::new(size.x, TITLE_BAR), Sense::hover());
             if title_bar(ui, bar, title, id) {
@@ -240,10 +242,13 @@ fn placed_with<'a>(
             return window.current_pos(r.center());
         }
     }
-    if opened && center_dialogs(ctx) {
-        window.current_pos(ctx.content_rect().center())
-    } else {
-        window
+    // Opened in the middle; with Center dialogs off, where it was left
+    // once it has a place of its own (the first time in the middle too).
+    let left_at = ctx.memory(|m| m.area_rect(id)).filter(|r| r.is_finite());
+    match left_at {
+        _ if !opened => window,
+        Some(r) if !center_dialogs(ctx) => window.current_pos(r.center()),
+        _ => window.current_pos(ctx.content_rect().center()),
     }
 }
 
@@ -447,6 +452,21 @@ impl Window {
         self
     }
 
+    /// The place and size the resizable window of `salt` (see
+    /// [`Window::id_salt`]) had last frame, when it has been shown.
+    pub fn salted_rect(ctx: &Context, salt: &'static str) -> Option<Rect> {
+        let id = egui::Id::new(("chrome_dialog_salt", salt));
+        ctx.memory(|m| m.area_rect(id)).filter(|r| r.is_finite())
+    }
+
+    /// Puts the resizable window of `salt` at `rect` next frame, after
+    /// which the user sizes it again as before: a window that fits its
+    /// body once it has been laid out.
+    pub fn set_salted_rect(ctx: &Context, salt: &'static str, rect: Rect) {
+        let id = egui::Id::new(("chrome_dialog_salt", salt));
+        ctx.data_mut(|d| d.insert_temp(id.with("chrome_restore"), rect));
+    }
+
     /// Draw the window with `add` as its body. Returns what `add` returned.
     pub fn show<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         if self.resize.is_some() {
@@ -503,6 +523,7 @@ impl Window {
             .map_or(0.0, |(_, w)| w);
         let mut width_now = 0.0;
         window.show(ctx, |ui| {
+            hold_body(ui, self.id);
             ui.spacing_mut().item_spacing.y = 6.0;
             let min_w = title_width(ui, &self.title).max(280.0);
             ui.set_min_width(min_w.max(widest));
@@ -604,6 +625,7 @@ impl Window {
             // Restored: this frame puts it back, the next ones size it
             // again as the user likes.
             ctx.data_mut(|d| d.remove::<Rect>(restore_key));
+            ctx.data_mut(|d| d.insert_temp(self.id.with("chrome_put_back"), r));
             window = window.resizable(false).fixed_rect(r);
         } else {
             window = placed(
@@ -615,8 +637,16 @@ impl Window {
                 ctx,
                 self.id,
             );
+            // The frame after it was put back keeps it there, whether
+            // dialogs open in the middle or where they were left.
+            let put_back = self.id.with("chrome_put_back");
+            if let Some(r) = ctx.data(|d| d.get_temp::<Rect>(put_back)) {
+                ctx.data_mut(|d| d.remove::<Rect>(put_back));
+                window = window.current_pos(r.center());
+            }
         }
         window.show(ctx, |ui| {
+            hold_body(ui, self.id);
             ui.spacing_mut().item_spacing.y = 6.0;
             let min_w = title_width(ui, &self.title).max(min.x);
             ui.set_min_width(min_w);
@@ -777,7 +807,7 @@ pub fn set_center_dialogs(ctx: &Context, on: bool) {
 
 /// Dialogs open in the middle and stay there (the default).
 pub fn center_dialogs(ctx: &Context) -> bool {
-    ctx.data(|d| d.get_temp(center_id())).unwrap_or(true)
+    ctx.data(|d| d.get_temp(center_id())).unwrap_or(false)
 }
 
 fn close_request_id() -> egui::Id {
@@ -1085,6 +1115,29 @@ fn message_job(ui: &Ui, text: &str) -> egui::text::LayoutJob {
         }
     }
     job
+}
+
+/// Only the title bar moves a dialog (#6473): the window under it is
+/// dragged from anywhere on its surface (it has no title bar of egui's
+/// own), so a drag that began on a button, a label or the empty body
+/// carried the whole dialog along. The body, as laid out last frame,
+/// takes such drags first; the widgets drawn on it after this still get
+/// their own.
+fn hold_body(ui: &mut Ui, id: egui::Id) {
+    let Some(r) = ui
+        .ctx()
+        .memory(|m| m.area_rect(id))
+        .filter(|r| r.is_finite())
+    else {
+        return;
+    };
+    let body = Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_BAR), r.max);
+    if body.height() > 0.0 {
+        // Not focusable: Tab still goes from field to field. Part of
+        // the window, as its move handle is.
+        ui.interact(body, id.with("chrome_body_hold"), Sense::DRAG)
+            .widget_info(|| egui::WidgetInfo::new(egui::WidgetType::Window));
+    }
 }
 
 /// The white title bar: title at the left, the close button at the right.
@@ -1549,6 +1602,7 @@ mod tests {
     #[test]
     fn dialogs_open_centred_and_move_by_their_title_bar() {
         let ctx = crate::theme::ui_context();
+        set_center_dialogs(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
         let run = |ctx: &Context, events: Vec<egui::Event>, show: bool| -> Option<Rect> {
             let input = egui::RawInput {
@@ -1607,6 +1661,75 @@ mod tests {
         assert!(
             (again.center() - screen.center()).length() < 2.0,
             "{again:?}"
+        );
+    }
+
+    /// Only the title bar moves a dialog: a drag that starts on one of its
+    /// buttons or on the empty body leaves it where it is (#6473), as a
+    /// drag on the title bar still moves it.
+    #[test]
+    fn a_drag_inside_a_dialog_leaves_it_in_place() {
+        let ctx = crate::theme::ui_context();
+        set_center_dialogs(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let button = std::cell::Cell::new(Rect::NOTHING);
+        let run = |ctx: &Context, events: Vec<egui::Event>| -> Option<Rect> {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut rect = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                window("Held")
+                    .show(ui.ctx(), |ui| {
+                        button.set(ui.button("OK").rect);
+                        ui.add_space(80.0);
+                    })
+                    .map(|_| ());
+                rect = ui
+                    .ctx()
+                    .memory(|m| m.area_rect(egui::Id::new(("chrome_dialog", "Held".to_string()))));
+            });
+            out.textures_delta.clear();
+            rect
+        };
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let drag = |from: Pos2| {
+            let to = from + Vec2::new(150.0, 90.0);
+            run(&ctx, vec![egui::Event::PointerMoved(from)]);
+            run(&ctx, vec![press(from, true)]);
+            for i in 1..=5 {
+                let p = from + (to - from) * (i as f32 / 5.0);
+                run(&ctx, vec![egui::Event::PointerMoved(p)]);
+            }
+            run(&ctx, vec![press(to, false)]);
+            run(&ctx, Vec::new()).expect("shown")
+        };
+        for _ in 0..3 {
+            run(&ctx, Vec::new());
+        }
+        let r = run(&ctx, Vec::new()).expect("shown");
+        let on_button = drag(button.get().center());
+        assert!(
+            (on_button.min - r.min).length() < 0.5,
+            "a drag from the button moved it: {r:?} -> {on_button:?}"
+        );
+        let empty = Pos2::new(r.center().x, r.bottom() - 30.0);
+        let on_body = drag(empty);
+        assert!(
+            (on_body.min - r.min).length() < 0.5,
+            "a drag from the body moved it: {r:?} -> {on_body:?}"
+        );
+        let moved = drag(Pos2::new(r.left() + 40.0, r.top() + TITLE_BAR / 2.0));
+        assert!(
+            (moved.min - (r.min + Vec2::new(150.0, 90.0))).length() < 3.0,
+            "the title bar still moves it: {r:?} -> {moved:?}"
         );
     }
 

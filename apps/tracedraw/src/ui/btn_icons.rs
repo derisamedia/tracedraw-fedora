@@ -189,7 +189,15 @@ fn exact(key: &str) -> Option<Src> {
         "docker.mockup_zoom_fit" => Src::Pic(Pic::ZoomAll),
         "docker.mockup_enlarge" => Src::Pic(Pic::ZoomPage),
         "guides.unlock" => Src::Pic(Pic::Lock(false)),
-        "pixel.cancel" => Src::B(B::Cross),
+        "pixel.cancel" | "docker.rows_columns_cancel" => Src::B(B::Cross),
+        "docker.rows_columns_ok" => Src::B(B::Check),
+        "pixel.xf.cancel" | "pixel.batch.clear" => Src::B(B::Cross),
+        "pixel.batch.add" => Src::B(B::Plus),
+        "pixel.batch.choose" => Src::B(B::Folder),
+        "pixel.batch.run" => Src::B(B::Play),
+        "pixel.actions.record" => Src::B(B::Target),
+        "pixel.actions.delete" => Src::B(B::Minus),
+        "pixel.fill.new" => Src::B(B::Layer),
         "harmony.analogous" => Src::B(B::Harmony(1)),
         "harmony.complementary" => Src::B(B::Harmony(2)),
         "harmony.split_complementary" => Src::B(B::Harmony(3)),
@@ -198,9 +206,16 @@ fn exact(key: &str) -> Option<Src> {
         "harmony.monochromatic" => Src::B(B::Harmony(0)),
         "palgen.generate" => Src::B(B::Dice),
         "path_pattern.unlink" => Src::B(B::Plug),
-        "palgen.to_document" | "palgen.as_styles" => Src::B(B::Palette),
+        "palgen.to_document" | "palgen.as_styles" | "palgen.insert_swatches" => Src::B(B::Palette),
         "palgen.add_palette" => Src::B(B::PaletteAdd),
+        "palgen.base_from_selection" => Src::Tool(Tool::ColorEyedropper),
+        "palgen.apply_fill" => Src::B(B::Check),
+        "palgen.apply_outline" => Src::B(B::Border),
+        "palgen.set_base" => Src::B(B::Target),
+        "palgen.back" => Src::B(B::FindPrev),
+        "palgen.forward" => Src::B(B::FindNext),
         "palgen.lock" => Src::Pic(Pic::Lock(true)),
+        "palgen.unlock" => Src::Pic(Pic::Lock(false)),
         "pixel.sel.shadows" => Src::B(B::Tone(0)),
         "pixel.sel.midtones" => Src::B(B::Tone(1)),
         "pixel.sel.highlights" => Src::B(B::Tone(2)),
@@ -244,6 +259,14 @@ fn exact(key: &str) -> Option<Src> {
         "recolor.pick_none" => Src::B(B::SelectNone),
         "recolor.pick_similar" => Src::Tool(Tool::ColorEyedropper),
         "recolor.replace_picked" => Src::B(B::Swap),
+        "recolor.apply_harmony" => Src::B(B::Harmony(2)),
+        "recolor.reduce" => Src::B(B::Minus),
+        "recolor.by_use" => Src::Glyph(Glyph::ReverseOrder),
+        "recolor.replace_family" => Src::B(B::Swap),
+        "recolor.map_palette" => Src::B(B::Palette),
+        "recolor.shuffle" => Src::B(B::Shuffle),
+        "recolor.invert" => Src::B(B::Invert),
+        "recolor.keep_neutrals" => Src::B(B::Pin),
         "shelf.new_folder" => Src::B(B::FolderPlus),
         "shelf.rename_folder" => Src::B(B::Rename),
         "shelf.delete_folder" => Src::Action(Action::Delete),
@@ -346,6 +369,8 @@ fn exact(key: &str) -> Option<Src> {
         "toolbar.clockwise" => Src::B(B::Clockwise),
         "toolbar.counterclockwise" => Src::B(B::CounterClockwise),
         "toolbar.line_arc" => Src::Pic(Pic::Arc),
+        "toolbar.freehand_click_ends" => Src::Pic(Pic::ToLine),
+        "toolbar.clip_contents_outline" => Src::B(B::Border),
         "toolbar.line_arc_flip" => Src::B(B::FlipArc),
         "toolbar.parallel" | "toolbar.parallel_lines" | "toolbar.parallel_both" => Src::B(B::Parallel),
         "toolbar.radial" | "toolbar.graph_radial" => Src::B(B::Radial),
@@ -386,7 +411,7 @@ fn exact(key: &str) -> Option<Src> {
         "docker.fill" | "docker.add_fill" => Src::Tool(Tool::InteractiveFill),
         "docker.outline" | "docker.add_outline" | "docker.outline_pen_dialog"
         | "docker.outline_from_fill" | "outline_pen.default" => Src::Tool(Tool::OutlinePen),
-        "docker.edit_fill_dialog" => Src::Tool(Tool::InteractiveFill),
+        "docker.edit_fill_dialog" | "docker.ink_set_color" => Src::Tool(Tool::InteractiveFill),
         "docker.edit_line_style" | "line_style.add" | "line_style.replace" => Src::Tool(Tool::OutlinePen),
         "docker.edit_with_text_tool" | "menu.text.edit_text" => Src::Pic(Pic::EditText),
         "docker.swap_fills" | "docker.swap_colors" | "transparency.swap" | "dialog.swap" => Src::B(B::Swap),
@@ -417,9 +442,11 @@ fn exact(key: &str) -> Option<Src> {
         "docker.font_axes_reset" => Src::Glyph(Glyph::FontManager),
         "docker.select_layer_objects" => Src::Glyph(Glyph::SelectAll),
         "docker.delete_layer"
+        | "docker.delete_empty_layers"
         | "docker.collapse_layers"
         | "docker.expand_layers"
-        | "docker.layers_start_collapsed" => Src::B(B::Layer),
+        | "docker.layers_start_collapsed"
+        | "docker.layers_only" => Src::B(B::Layer),
         "docker.layer_to_master" | "docker.master_to_page" | "docker.move_to_page" => Src::B(B::MoveTo),
         "docker.go_to_page" => Src::Glyph(Glyph::PageGoto),
         "docker.show_on" | "command_search.hide_field" => Src::B(B::Eye),
@@ -441,14 +468,18 @@ fn exact(key: &str) -> Option<Src> {
         "docker.step" => Src::B(B::FindNext),
         "docker.reset_panel" | "toolbox.reset" => Src::B(B::Reset),
         // Pages, guides and the grid.
-        "menu.layout.insert_page" | "export_docker.add_pages" => Src::B(B::PagePlus),
+        "menu.layout.insert_page" | "export_docker.add_pages" | "export_docker.add_current_page" => {
+            Src::B(B::PagePlus)
+        }
         "options.add_page_frame" => Src::B(B::Border),
         "guides.add" | "guides.apply_presets" => Src::Action(Action::ShowGuidelines),
         "guides.show" | "print.view" => Src::B(B::Eye),
         "guides.move_to" => Src::B(B::MoveTo),
         "guides.modify" => Src::B(B::Pencil),
         "guides.duplicate" => Src::Glyph(Glyph::Duplicate),
-        "guides.clear" | "docker.data_clear_all" => Src::B(B::Clear),
+        "guides.clear" | "docker.data_clear_all" | "tracecut.weed_click_clear" => {
+            Src::B(B::Clear)
+        }
         "docker.data_format" => Src::B(B::Field),
         "fill_gallery.add" => Src::B(B::Plus),
         "qr.logo_pick" => Src::B(B::Picture),
@@ -486,7 +517,10 @@ fn exact(key: &str) -> Option<Src> {
         "font_list.filter_clear" | "font_manager.clear_filters" => Src::B(B::Clear),
         "font_manager.favorites" | "font_manager.add_favorite" => Src::B(B::Star),
         "font_manager.remove_favorite" => Src::B(B::StarOff),
-        "font_manager.add_font" | "missing_fonts.add_font" | "font_manager.install" => {
+        "font_manager.add_font"
+        | "missing_fonts.add_font"
+        | "font_manager.install"
+        | "font_gallery.open" => {
             Src::Glyph(Glyph::FontManager)
         }
         "font_manager.uninstall" => Src::B(B::Uninstall),
@@ -527,7 +561,12 @@ fn exact(key: &str) -> Option<Src> {
         "pixel.light.add" | "pixel.light.remove" | "pixel.light.clear" | "pixel.light.fill" => {
             Src::B(B::Light)
         }
-        "pixel.opt.tip" => Src::Tool(Tool::BrushStrokes),
+        "pixel.opt.tip" | "pixel.opt.brushes" => Src::Tool(Tool::BrushStrokes),
+        "pixel.opt.pen" => Src::Tool(Tool::OutlinePen),
+        "pixel.opt.symmetry" => Src::Pic(Pic::MirrorH),
+        "pixel.preset.delete" => Src::Action(Action::Delete),
+        "pixel.preset.save" => Src::Action(Action::Save),
+        "pixel.sym.recenter" => Src::B(B::Target),
         "pixel.opt.surface" => Src::Fill(4),
         "pixel.warp.start" => Src::B(B::Play),
         "dialog.lab_auto_adjust" | "dialog.auto_balance_tone" => Src::B(B::Wand),
@@ -570,6 +609,9 @@ fn exact(key: &str) -> Option<Src> {
         "tracker.export_text" => Src::Action(Action::Export),
         // Cutting.
         "tracecut.test_cut" => Src::B(B::Flask),
+        "tracecut.send_to_cutter" => Src::B(B::Play),
+        "font_gallery.download" => Src::B(B::Download),
+        "font_gallery.retry" => Src::B(B::Refresh),
         "tracecut.laser_frame" => Src::B(B::Border),
         "tracecut.laser_test" => Src::B(B::Cells),
         "tracecut.laser_dxf" => Src::Action(Action::Export),
@@ -619,6 +661,8 @@ fn exact(key: &str) -> Option<Src> {
         "coords.create" => Src::B(B::Plus),
         "coords.auto_close" => Src::Pic(Pic::CloseCurve),
         "edit_fill.reverse" => Src::B(B::Swap),
+        "edit_fill.distribute" => Src::Glyph(Glyph::DistSpaceH),
+        "edit_fill.duplicate" => Src::Glyph(Glyph::Duplicate),
         "edit_fill.reset_nodes" => Src::B(B::Reset),
         "effects.preset_apply" => Src::B(B::Check),
         "shapegen.warp_clear" => Src::B(B::Pin),
@@ -780,7 +824,7 @@ pub fn draw(painter: &Painter, r: Rect, key: &str, color: Color32) -> bool {
 
 /// The side of a button's picture: the text's height, so a button
 /// with a picture is no taller than one without.
-fn icon_side(ui: &Ui) -> f32 {
+pub fn icon_side(ui: &Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Button).clamp(12.0, 16.0)
 }
 
@@ -957,6 +1001,14 @@ pub trait IconUi {
         key: &str,
         add: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<Option<R>>;
+    /// [`Self::imenu_button`] for a menu of fields to type into: a click
+    /// inside it keeps it open, only a click outside, Esc or the button
+    /// again closes it (#6112: a click in a field closed it).
+    fn imenu_button_of_fields<R>(
+        &mut self,
+        key: &str,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>>;
 }
 
 impl IconUi for Ui {
@@ -982,36 +1034,64 @@ impl IconUi for Ui {
         key: &str,
         add: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<Option<R>> {
-        let side = icon_side(self);
-        let alone = picture_alone(key);
-        let atoms = b_atoms(key, side, tr(key).into());
-        let (response, inner) = if egui::containers::menu::is_in_menu(self) {
-            egui::containers::menu::SubMenuButton::new(atoms).ui(self, add)
-        } else {
-            let (response, inner) = egui::containers::menu::MenuButton::new(atoms).ui(self, add);
-            // Options > Display > Open lists on hover.
-            crate::ui::hover_open::button_list(&response);
-            (response, inner)
-        };
-        if has(key) {
-            // The picture sits first, after the button's padding.
-            let pad = self.spacing().button_padding;
-            let r = Rect::from_min_size(
-                Pos2::new(
-                    response.rect.min.x + pad.x,
-                    response.rect.center().y - side / 2.0,
-                ),
-                Vec2::splat(side),
-            );
-            paint(self, r, key, response.enabled());
-        }
-        let response = if alone {
-            response.on_hover_text(tr(key))
-        } else {
-            response
-        };
-        egui::InnerResponse::new(inner.map(|i| i.inner), response)
+        menu_button_with(self, key, None, add)
     }
+
+    fn imenu_button_of_fields<R>(
+        &mut self,
+        key: &str,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>> {
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        menu_button_with(self, key, Some(config), add)
+    }
+}
+
+/// [`IconUi::imenu_button`] with the menu's own `config`, when given.
+fn menu_button_with<R>(
+    this: &mut Ui,
+    key: &str,
+    config: Option<egui::containers::menu::MenuConfig>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let side = icon_side(this);
+    let alone = picture_alone(key);
+    let atoms = b_atoms(key, side, tr(key).into());
+    let (response, inner) = if egui::containers::menu::is_in_menu(this) {
+        let mut b = egui::containers::menu::SubMenuButton::new(atoms);
+        if let Some(c) = config {
+            b = b.config(c);
+        }
+        b.ui(this, add)
+    } else {
+        let mut b = egui::containers::menu::MenuButton::new(atoms);
+        if let Some(c) = config {
+            b = b.config(c);
+        }
+        let (response, inner) = b.ui(this, add);
+        // Options > Display > Open lists on hover.
+        crate::ui::hover_open::button_list(&response);
+        (response, inner)
+    };
+    if has(key) {
+        // The picture sits first, after the button's padding.
+        let pad = this.spacing().button_padding;
+        let r = Rect::from_min_size(
+            Pos2::new(
+                response.rect.min.x + pad.x,
+                response.rect.center().y - side / 2.0,
+            ),
+            Vec2::splat(side),
+        );
+        paint(this, r, key, response.enabled());
+    }
+    let response = if alone {
+        response.on_hover_text(tr(key))
+    } else {
+        response
+    };
+    egui::InnerResponse::new(inner.map(|i| i.inner), response)
 }
 
 fn q(r: Rect, x: f32, y: f32) -> Pos2 {

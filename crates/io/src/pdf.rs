@@ -216,6 +216,10 @@ pub struct PdfOptions {
     pub text: PdfText,
     /// Bitmap resolution and compression (#550).
     pub images: PdfImages,
+    /// A plain PDF (no standard) carries `output_profile` as its output
+    /// intent, the colour space its colours are meant in (#6566). Off:
+    /// a plain PDF carries no profile, as before.
+    pub embed_profile: bool,
 }
 
 /// What went into a file besides the drawing: its fonts.
@@ -247,9 +251,62 @@ struct Pdf {
     bad_fonts: Vec<(usize, u32, fonts::SlotKind)>,
     report: PdfReport,
     images: PdfImages,
+    /// Whether CMYK (process or ink) and RGB colours were painted since
+    /// it was last cleared: what a transparency group holds (#6462).
+    painted: std::cell::Cell<Painted>,
+}
+
+/// The colours a stretch of page content paints (#6462).
+#[derive(Clone, Copy, Default)]
+struct Painted {
+    cmyk: bool,
+    rgb: bool,
+}
+
+impl Painted {
+    fn and(self, other: Painted) -> Painted {
+        Painted {
+            cmyk: self.cmyk || other.cmyk,
+            rgb: self.rgb || other.rgb,
+        }
+    }
 }
 
 impl Pdf {
+    /// Note the colour space a colour operator `op` paints in.
+    fn note_painted(&self, op: &str) {
+        let mut p = self.painted.get();
+        match op.rsplit(' ').next() {
+            Some("k" | "K" | "scn" | "SCN") => p.cmyk = true,
+            Some("rg" | "RG") => p.rgb = true,
+            _ => {}
+        }
+        self.painted.set(p);
+    }
+
+    /// Note a picture or a shading painted in the colour space `cs`.
+    fn note_space(&self, cs: &str) {
+        let mut p = self.painted.get();
+        match cs {
+            "/DeviceCMYK" => p.cmyk = true,
+            "/DeviceRGB" => p.rgb = true,
+            _ => {}
+        }
+        self.painted.set(p);
+    }
+
+    /// The blending space of a transparency group that painted `p`:
+    /// CMYK in a CMYK file, and in a plain one when the group paints
+    /// only CMYK colours and inks. A group of CMYK black blended in RGB
+    /// came out of a RIP as a washed-out four-colour grey (#6462).
+    fn group_space(&self, p: Painted) -> &'static str {
+        if self.cmyk_only || (p.cmyk && !p.rgb) {
+            "/DeviceCMYK"
+        } else {
+            "/DeviceRGB"
+        }
+    }
+
     fn add(&mut self, body: Vec<u8>) -> usize {
         self.objects.push(body);
         self.objects.len()
@@ -270,6 +327,7 @@ impl Pdf {
                 format!(" /SMask {id} 0 R")
             })
             .unwrap_or_default();
+        self.note_space(self.color_space());
         if self.cmyk_only {
             let cmyk = rgb_to_cmyk_bytes(rgb);
             let data = flate(&cmyk);
@@ -687,7 +745,9 @@ impl PageWriter<'_> {
                 };
             }
         }
-        color_op_in(c.process(), fill, self.pdf.cmyk_only)
+        let op = color_op_in(c.process(), fill, self.pdf.cmyk_only);
+        self.pdf.note_painted(&op);
+        op
     }
 
     fn path_ops(&mut self, path: &tracedraw_core::BezPath) {
@@ -805,6 +865,12 @@ impl PageWriter<'_> {
                 if func.is_empty() {
                     func = self.fountain_function(ft, cmyk);
                 }
+                // A spot ink's separation counts as CMYK, its alternate.
+                self.pdf.note_space(if cmyk || !space.starts_with('/') {
+                    "/DeviceCMYK"
+                } else {
+                    "/DeviceRGB"
+                });
                 // Nodes placed freely (Interactive Fill): a unit shading
                 // drawn through the fill's own frame.
                 if let Some(frame) = ft.frame(bounds) {
@@ -1024,21 +1090,16 @@ impl PageWriter<'_> {
             c => c,
         };
         let cmyk_only = self.pdf.cmyk_only;
+        let op = |c: Color| {
+            let op = color_op_in(plain(c), true, cmyk_only);
+            self.pdf.note_painted(&op);
+            op
+        };
         let mut body = String::new();
         if let Some(bg) = p.background {
-            let _ = writeln!(
-                body,
-                "{} 0 0 {} {} re f",
-                color_op_in(plain(bg), true, cmyk_only),
-                f(w),
-                f(h)
-            );
+            let _ = writeln!(body, "{} 0 0 {} {} re f", op(bg), f(w), f(h));
         }
-        let _ = writeln!(
-            body,
-            "{}",
-            color_op_in(plain(p.foreground), true, cmyk_only)
-        );
+        let _ = writeln!(body, "{}", op(p.foreground));
         // The tile's paths through `path_ops`, which writes in points.
         let saved = std::mem::take(&mut self.content);
         for path in &tile.paths {
@@ -1093,6 +1154,21 @@ impl PageWriter<'_> {
             return;
         }
         if !shape.effects.is_empty() {
+            // A blur, an inner glow, a soft edge, a halftone or grain on
+            // the object's own pixels has no PDF form: the object goes in
+            // as a picture of it with its effects, as the drawing window
+            // draws it (they were left out, the object sharp and plain).
+            // Without transparency in the file the page flattening draws
+            // it.
+            if self.pdf.allow_alpha && drawn_on_its_pixels(shape) {
+                let reach = crate::drawn_effects_reach(shape);
+                if let Some(raster) =
+                    raster_within(shape, parent, self.symbols, SHADOW_DPI, reach)
+                {
+                    self.shape(&raster, Affine::IDENTITY);
+                }
+                return;
+            }
             let ev = tracedraw_core::live::evaluate_with(shape, self.symbols);
             // An object whose effects draw objects of their own (the body
             // of an extrusion, a contour's steps) casts the shadow of all
@@ -1103,6 +1179,15 @@ impl PageWriter<'_> {
                 && !matches!(ev.main.kind, ShapeKind::Bitmap { .. });
             if whole {
                 self.drop_shadow(shape, parent);
+            }
+            // Outer shadows and glows beneath the object, as pictures
+            // like its drop shadow (they were left out of the file).
+            for sh in effect_shadows(&shape.effects) {
+                let mut caster = ev.main.clone();
+                caster.effects.clear();
+                caster.shadow = Some(sh);
+                caster.opacity = shape.opacity;
+                self.drop_shadow(&caster, parent);
             }
             for b in &ev.below {
                 let mut b = b.clone();
@@ -1134,6 +1219,23 @@ impl PageWriter<'_> {
                         fade = Some((crate::svg::average_luminance(mask) as f64, *target));
                         mask_fill = Some(mask.clone());
                         blend = pdf_blend_mode(*merge);
+                        // Invert lays the object's opposite colours over
+                        // what lies beneath (#5778): its colours go out
+                        // turned round and drawn normally. A picture has
+                        // pixels no colour reaches, so an object holding
+                        // one keeps the nearest blend.
+                        if *merge == tracedraw_core::live::MergeMode::Invert
+                            && !holds_picture(&main)
+                        {
+                            tracedraw_core::color_convert::map_shape_colors(
+                                &mut main,
+                                &|c: Color| {
+                                    let [r, g, b] = c.to_rgb8();
+                                    Color::rgb8(255 - r, 255 - g, 255 - b)
+                                },
+                            );
+                            blend = "Normal";
+                        }
                     }
                     tracedraw_core::live::Effect::Lens(
                         tracedraw_core::live::Lens::Transparency { rate, color },
@@ -1218,8 +1320,16 @@ impl PageWriter<'_> {
             }
             return;
         }
-        // Characters with their own fill or outline: one text a look.
-        if let Some(parts) = shape.text_parts() {
+        // Characters with their own fill or outline: one text a look,
+        // over the whole text's drop shadow (the first part kept it, so
+        // only its characters cast one, #6408).
+        if let Some(mut parts) = shape.text_parts() {
+            if shape.shadow.is_some() {
+                self.drop_shadow(shape, parent);
+                for p in &mut parts {
+                    p.shadow = None;
+                }
+            }
             for p in &parts {
                 self.shape(p, parent);
             }
@@ -1466,6 +1576,7 @@ impl PageWriter<'_> {
                 } else {
                     self.pdf.color_space()
                 };
+                self.pdf.note_space(cs);
                 if channels == 3 && self.pdf.cmyk_only {
                     data = rgb_to_cmyk_bytes(&data);
                     channels = 4;
@@ -1540,8 +1651,11 @@ impl PageWriter<'_> {
             return;
         }
         let saved = std::mem::take(&mut self.content);
+        let outside = self.pdf.painted.take();
         self.shape(part, parent);
         let body = std::mem::replace(&mut self.content, saved);
+        let inside = self.pdf.painted.replace(outside);
+        self.pdf.painted.set(outside.and(inside));
         let res = resource_dict(
             &self.shadings,
             &self.patterns,
@@ -1557,7 +1671,7 @@ impl PageWriter<'_> {
             f(m.y0 * MM_PT),
             f(m.x1 * MM_PT),
             f(m.y1 * MM_PT),
-            self.pdf.color_space()
+            self.pdf.group_space(inside)
         );
         let form = if self.pdf.images.compress_content {
             let data = flate(body.as_bytes());
@@ -2836,6 +2950,77 @@ const MASK_DPI: f64 = 300.0;
 /// The resolution drop shadows are drawn at in PDF output.
 const SHADOW_DPI: f64 = 300.0;
 
+/// The outer shadows and glows among `effects`, as the drop shadows the
+/// drawing window draws them with beneath the object.
+pub(crate) fn effect_shadows(
+    effects: &[tracedraw_core::live::Effect],
+) -> Vec<tracedraw_core::Shadow> {
+    use tracedraw_core::live::Effect;
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::OuterShadow {
+                offset,
+                color,
+                opacity,
+                blur,
+                merge,
+            } => Some(tracedraw_core::Shadow {
+                offset: *offset,
+                opacity: *opacity,
+                blur: *blur,
+                color: *color,
+                merge: *merge,
+                ..Default::default()
+            }),
+            Effect::Glow {
+                inner: false,
+                color,
+                opacity,
+                blur,
+                merge,
+            } => Some(tracedraw_core::Shadow {
+                offset: tracedraw_core::geometry::Vec2::ZERO,
+                opacity: *opacity,
+                blur: *blur,
+                color: *color,
+                merge: *merge,
+                feather_direction: tracedraw_core::shadow::FeatherDirection::Outside,
+                ..Default::default()
+            }),
+            _ => None,
+        })
+        .filter(|sh| sh.opacity.is_finite() && sh.opacity > 0.0)
+        .collect()
+}
+
+/// Effects drawn on the object's own pixels that a PDF has no form for:
+/// a blur, an inner glow, a soft edge, a halftone, grain.
+fn drawn_on_its_pixels(s: &Shape) -> bool {
+    use tracedraw_core::live::Effect;
+    crate::needs_picture(s)
+        || s.effects.iter().any(|e| match e {
+            Effect::GaussianBlur { radius, pins } => {
+                tracedraw_core::live::blur_reach(*radius, pins) > 0.0
+            }
+            Effect::Glow { inner: true, opacity, .. } => *opacity > 0.0,
+            Effect::Feather { radius } => *radius > 0.0,
+            _ => false,
+        })
+}
+
+/// Whether `s` is or holds a picture (at any depth).
+fn holds_picture(s: &Shape) -> bool {
+    match &s.kind {
+        ShapeKind::Bitmap { .. } => true,
+        ShapeKind::Group { children } => children.iter().any(holds_picture),
+        ShapeKind::ClipFrame { frame, contents } => {
+            holds_picture(frame) || contents.iter().any(holds_picture)
+        }
+        _ => false,
+    }
+}
+
 /// The PDF blend mode closest to a merge mode (the drawing window's blend
 /// for it, see `tracedraw_render::merge_blend`), of a shadow or a
 /// transparency. Modes with no PDF blend draw normally.
@@ -2873,7 +3058,21 @@ pub(crate) fn raster_of(
     symbols: &[tracedraw_core::Symbol],
     dpi: f64,
 ) -> Option<Shape> {
-    let b = parent.transform_rect_bbox(shape.bounds());
+    raster_within(shape, parent, symbols, dpi, 0.0)
+}
+
+/// [`raster_of`] covering `reach` mm more each way, for what the object's
+/// effects draw past its outline (a shadow, a glow, a blur).
+pub(crate) fn raster_within(
+    shape: &Shape,
+    parent: Affine,
+    symbols: &[tracedraw_core::Symbol],
+    dpi: f64,
+    reach: f64,
+) -> Option<Shape> {
+    let b = parent
+        .transform_rect_bbox(shape.bounds())
+        .inflate(reach.max(0.0), reach.max(0.0));
     if !(b.width() > 0.0 && b.height() > 0.0 && b.width().is_finite() && b.height().is_finite()) {
         return None;
     }
@@ -2944,6 +3143,7 @@ pub fn document_to_pdf_report(doc: &Document, opts: &PdfOptions) -> (Vec<u8>, Pd
         bad_fonts: Vec::new(),
         report: PdfReport::default(),
         images: opts.images,
+        painted: Default::default(),
     };
     // PDF/X wants every font in the file.
     let text_mode = (!opts.text.as_curves).then_some(TextMode {
@@ -3237,6 +3437,19 @@ pub fn document_to_pdf_report(doc: &Document, opts: &PdfOptions) -> (Vec<u8>, Pd
         // AES-256 (revision 6) came with PDF 1.7, extension level 8.
         catalog.push_str(" /Extensions << /ADBE << /BaseVersion /1.7 /ExtensionLevel 8 >> >>");
     }
+    if std_ == PdfStandard::None && opts.embed_profile {
+        if let Some(icc) = opts.output_profile.as_deref().filter(|i| icc_channels(i) > 0) {
+            let condition = profile_condition(icc);
+            let n = icc_channels(icc);
+            let id = pdf.stream(&format!("/N {n}"), icc);
+            let intent = pdf.add_str(format!(
+                "<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier {} /Info {} /DestOutputProfile {id} 0 R >>",
+                pdf_text_any(&condition),
+                pdf_text_any(&condition),
+            ));
+            let _ = write!(catalog, " /OutputIntents [{intent} 0 R]");
+        }
+    }
     if std_ != PdfStandard::None {
         let profile = output_profile(opts, doc);
         let condition = if !opts.output_condition.trim().is_empty() {
@@ -3246,7 +3459,7 @@ pub fn document_to_pdf_report(doc: &Document, opts: &PdfOptions) -> (Vec<u8>, Pd
             // would describe another press.
             profile_condition(icc)
         } else {
-            "CGATS TR 001".to_string()
+            DEFAULT_CONDITION.to_string()
         };
         let profile_ref = profile.map(|icc| {
             let n = icc_channels(icc);
@@ -3256,7 +3469,16 @@ pub fn document_to_pdf_report(doc: &Document, opts: &PdfOptions) -> (Vec<u8>, Pd
         // A press the ICC registry names goes by its registered name, the
         // condition as given (a profile's name, say) staying beside it
         // (#3829).
-        let identifier = registered_condition(&condition).unwrap_or(&condition);
+        // Without a profile the identifier must be a press the registry
+        // names, or the file is no PDF/X (#5545): a condition that names
+        // none (the built-in "Generic CMYK (open)" conversion, a profile
+        // whose file is not on this computer) goes out for the default
+        // press, its own name kept as the condition.
+        let identifier = match (registered_condition(&condition), profile) {
+            (Some(id), _) => id,
+            (None, Some(_)) => condition.as_str(),
+            (None, None) => DEFAULT_CONDITION,
+        };
         let intent = pdf.add_str(format!(
             "<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier {} /OutputCondition {} /RegistryName (http://www.color.org) /Info {}{} >>",
             pdf_text_any(identifier),
@@ -3324,6 +3546,10 @@ fn output_profile<'a>(opts: &'a PdfOptions, doc: &'a Document) -> Option<&'a [u8
             .filter(|icc| icc_channels(icc) == 4)
     })
 }
+
+/// The press a PDF/X file is made for when none is given, or the one
+/// given is not registered and no profile goes with it (#5545).
+const DEFAULT_CONDITION: &str = "CGATS TR 001";
 
 /// The name the ICC characterization data registry gives the printing
 /// condition `name` stands for: a registered name itself, or the name of
@@ -4327,6 +4553,43 @@ mod tests {
         assert!(!text.contains("/SMask << /S /Luminosity"), "{text}");
     }
 
+    /// #6462: in a plain PDF a transparency group that paints only CMYK
+    /// colours blends in CMYK: blended in RGB, a CMYK black came out of a
+    /// RIP as a washed-out four-colour grey. A group of RGB colours stays
+    /// RGB.
+    #[test]
+    fn a_group_of_cmyk_colours_blends_in_cmyk() {
+        let group_space = |cmyk: bool| {
+            let mut doc = crate::svg::tests::doc_with_targeted_transparency(2);
+            let layer = doc.pages[0].layers[0].id;
+            let s = &mut doc.layer_mut(layer).unwrap().shapes[0];
+            if cmyk {
+                let cmyk = |c, m, y, k| Color::Cmyk { c, m, y, k };
+                s.fill = Fill::Solid(cmyk(0.0, 0.0, 0.0, 1.0));
+                if let Some(st) = s.stroke.as_mut() {
+                    st.color = cmyk(0.6, 0.4, 0.4, 1.0);
+                }
+            }
+            s.effects = vec![tracedraw_core::live::Effect::Transparency {
+                mask: Fill::Fountain(tracedraw_core::Fountain::two(
+                    FountainKind::Linear,
+                    Color::WHITE,
+                    Color::BLACK,
+                    0.0,
+                )),
+                merge: tracedraw_core::live::MergeMode::Normal,
+                target: 2,
+            }];
+            let text = String::from_utf8_lossy(&document_to_pdf(&doc)).into_owned();
+            let group = "/Group << /S /Transparency /I true /CS ";
+            let at = text.find(group).expect("the group");
+            text[at..].split(" >>").next().unwrap_or("").to_string()
+        };
+        let (cmyk, rgb) = (group_space(true), group_space(false));
+        assert!(cmyk.ends_with("/DeviceCMYK"), "{cmyk}");
+        assert!(rgb.ends_with("/DeviceRGB"), "{rgb}");
+    }
+
     /// d#2596: a see-through object with a drop shadow fades as one
     /// group, its shadow hidden under it, as the drawing window draws it
     /// in a layer of its own. Faded apart, the shadow showed dark through
@@ -5021,6 +5284,13 @@ mod pdfx_tests {
             let fill = content.find("0 0 1 rg").expect("the blue fill");
             assert!(gs < fill, "{merge:?}: the state before the object");
         }
+        // #5778: Invert goes out as the opposite colour drawn normally
+        // (the blue rectangle yellow), as the drawing window lays it over.
+        let bytes = document_to_pdf(&doc_with(MergeMode::Invert));
+        assert!(!String::from_utf8_lossy(&bytes).contains("/BM"));
+        let content = page_content(&bytes);
+        assert!(content.contains("1 1 0 rg"), "{content}");
+        assert!(!content.contains("0 0 1 rg"), "{content}");
         // #1238: Add goes out as Screen, the nearest blend.
         let bytes = document_to_pdf(&doc_with(MergeMode::Add));
         assert!(String::from_utf8_lossy(&bytes).contains("/BM /Screen"));
@@ -5038,6 +5308,39 @@ mod pdfx_tests {
         };
         let bytes = document_to_pdf_with(&doc_with(MergeMode::Screen), &opts);
         assert!(!String::from_utf8_lossy(&bytes).contains("/BM"));
+    }
+
+    /// An outer shadow or glow goes in as a picture beneath the object, as
+    /// a drop shadow does, the object drawn over it as it is; a blur
+    /// makes the object a picture of it. Both were left out of the file.
+    #[test]
+    fn outer_shadows_and_blurs_go_in_as_pictures() {
+        use tracedraw_core::live::Effect;
+        let doc_with = |e: Effect| {
+            let mut doc = doc_with_transparent_rect();
+            let top = &mut doc.pages[0].layers[0].shapes[1];
+            top.opacity = 1.0;
+            top.effects.push(e);
+            doc
+        };
+        let images = |bytes: &[u8]| String::from_utf8_lossy(bytes).matches("/Subtype /Image").count();
+        let plain = document_to_pdf(&doc_with_transparent_rect());
+        assert_eq!(images(&plain), 0);
+        let bytes = document_to_pdf(&doc_with(Effect::OuterShadow {
+            offset: tracedraw_core::geometry::Vec2::new(2.0, -2.0),
+            color: Color::BLACK,
+            opacity: 0.6,
+            blur: 3.0,
+            merge: Default::default(),
+        }));
+        assert!(images(&bytes) >= 1);
+        let content = page_content(&bytes);
+        let pic = content.find(" Do").expect("the shadow");
+        let fill = content.find("0 0 1 rg").expect("the blue object, still drawn");
+        assert!(pic < fill, "the shadow beneath: {content}");
+        let bytes = document_to_pdf(&doc_with(Effect::GaussianBlur { radius: 2.0, pins: Vec::new() }));
+        assert!(images(&bytes) >= 1);
+        assert!(!page_content(&bytes).contains("0 0 1 rg"), "the object as a picture");
     }
 
     /// #5540: a picture's pixels go to CMYK as the drawing's colours do,
@@ -5396,6 +5699,19 @@ mod pdfx_tests {
         // A plain PDF still has no output intent.
         let text = pdfx(&doc, PdfOptions::default());
         assert!(!text.contains("/OutputIntents"));
+        // #6566: unless it is to carry its profile.
+        let text = pdfx(
+            &doc,
+            PdfOptions {
+                embed_profile: true,
+                output_profile: Some(tracedraw_core::icc::srgb_icc_bytes()),
+                ..Default::default()
+            },
+        );
+        assert!(text.contains("/OutputIntents"));
+        assert!(text.contains("/GTS_PDFA1"));
+        assert!(text.contains("/N 3"));
+        assert!(text.contains("(sRGB IEC61966-2.1)"));
     }
 
     #[test]
@@ -5464,7 +5780,11 @@ mod pdfx_tests {
                 ..Default::default()
             },
         );
-        assert!(text.contains("/OutputConditionIdentifier (House press)"));
+        // A press the registry does not name, with no profile, cannot be
+        // the identifier of a PDF/X file (#5545): the default press is,
+        // the name staying as the condition.
+        assert!(text.contains("/OutputConditionIdentifier (CGATS TR 001)"), "{text}");
+        assert!(text.contains("/OutputCondition (House press)"), "{text}");
     }
 
     #[test]
@@ -6297,6 +6617,7 @@ pub(crate) mod text_tests {
             bad_fonts: Vec::new(),
             report: PdfReport::default(),
             images: PdfImages::default(),
+            painted: Default::default(),
         };
         let mut w = PageWriter {
             content: String::new(),

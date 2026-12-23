@@ -26,6 +26,41 @@ pub const SLOW_NOTCHES_PER_SECOND: f32 = 8.0;
 /// seconds: a notch after a longer pause counts as slow.
 const TURN_GAP: f32 = 0.25;
 
+/// The most a notch zooms, in steps, when the wheel turns fast with
+/// Options > Tools > Zoom/Pan "Zoom more when the wheel turns fast" on
+/// (#1648).
+pub const MAX_WHEEL_BOOST: f32 = 4.0;
+
+/// How many steps a notch zooms for a wheel turning `notches_per_second`
+/// with that option on: one up to [`SLOW_NOTCHES_PER_SECOND`], then in
+/// proportion to the speed, up to [`MAX_WHEEL_BOOST`].
+pub fn wheel_boost(notches_per_second: f32) -> f32 {
+    let s = notches_per_second.abs();
+    if !s.is_finite() {
+        return 1.0;
+    }
+    (s / SLOW_NOTCHES_PER_SECOND).clamp(1.0, MAX_WHEEL_BOOST)
+}
+
+/// The pointer for "Center mouse when zooming with the mouse wheel"
+/// (#5839): a notch pans the point under the pointer to the middle and
+/// sends the pointer there, but the system moves it a frame or more
+/// later. Until then the pointer still reads where it was (`warp` holds
+/// that place and the middle), and is taken as at the middle: read
+/// where it was, the next notch panned the drawing a second time, so a
+/// fast wheel left the point the zoom began on away from the pointer.
+/// A pointer read anywhere else (moved by the system or the hand) ends
+/// the wait.
+pub fn pointer_after_warp(at: Pos2, warp: &mut Option<(Pos2, Pos2)>) -> Pos2 {
+    if let Some((from, to)) = *warp {
+        if (at - from).length() < 0.5 {
+            return to;
+        }
+        *warp = None;
+    }
+    at
+}
+
 /// How long a glide takes to reach 90 % of its zoom for a wheel turning
 /// `notches_per_second`.
 pub fn glide_time(notches_per_second: f32) -> f32 {
@@ -63,9 +98,30 @@ pub struct ZoomGlide {
     /// by something else (a pan, a pinch) from one the glide itself
     /// moved.
     applied: Option<View>,
+    /// Input time of the last notch read for the wheel's speed (#1648).
+    last_boost: Option<f64>,
 }
 
 impl ZoomGlide {
+    /// The steps the `notches` of a wheel event at input time `now` zoom
+    /// with "Zoom more when the wheel turns fast" on (#1648): the
+    /// notches times [`wheel_boost`] of the wheel's speed, the notches
+    /// over the time since the last event; a notch after a pause zooms
+    /// one step.
+    pub fn boosted_notches(&mut self, notches: f32, now: f64) -> f32 {
+        if notches == 0.0 || !notches.is_finite() {
+            return notches;
+        }
+        let gap = self
+            .last_boost
+            .map(|t| (now - t) as f32)
+            .filter(|g| g.is_finite() && *g >= 0.0)
+            .unwrap_or(TURN_GAP)
+            .clamp(1.0 / 240.0, TURN_GAP);
+        self.last_boost = Some(now);
+        notches * wheel_boost(notches.abs() / gap)
+    }
+
     /// Wheel `notches` at input time `now`, each zooming `step` times
     /// (above 1), about `anchor`, the view `view` where it is. The glide
     /// gets as long as the wheel's speed asks: the notches of this event
@@ -329,6 +385,53 @@ impl App {
         self.pan_inertia.track(delta, dt, now);
     }
 
+    /// A middle-button drag pans the view by every bit the pointer went:
+    /// from the press (not from where the drag began, a few pixels on)
+    /// to the release, also when the last move comes in the frame of the
+    /// release (#6394). True on the frames of the drag.
+    pub fn middle_pan(&mut self, response: &egui::Response) -> bool {
+        let dragging = response.dragged_by(egui::PointerButton::Middle);
+        let stopped = response.drag_stopped_by(egui::PointerButton::Middle);
+        if !dragging && !stopped {
+            // A press, moves and release that came in one go: no drag was
+            // seen, but the page still goes from the press to the release
+            // (#6438: the whole drag was dropped). A press still held is
+            // kept for the frame where its release comes.
+            let (delta, held) = middle_burst(response, self.middle_pan_at.take());
+            self.middle_pan_at = held;
+            if let Some(delta) = delta {
+                self.pan_drag(delta, &response.ctx);
+                return true;
+            }
+            return false;
+        }
+        let (origin, latest, release) = response.ctx.input(|i| {
+            let release = i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Middle,
+                    pressed: false,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            });
+            (i.pointer.press_origin(), i.pointer.latest_pos(), release)
+        });
+        if self.middle_pan_at.is_none() && response.drag_started_by(egui::PointerButton::Middle) {
+            self.middle_pan_at = origin;
+        }
+        let now = if stopped { release.or(latest) } else { latest };
+        let delta = match (self.middle_pan_at, now) {
+            (Some(at), Some(now)) => now - at,
+            _ => response.drag_delta(),
+        };
+        if delta != Vec2::ZERO {
+            self.pan_drag(delta, &response.ctx);
+        }
+        self.middle_pan_at = if stopped { None } else { now };
+        true
+    }
+
     /// Once a frame: the slide after a flick goes on (Options > Tools >
     /// Zoom/Pan > Pan inertia); a press or a wheel turn ends it.
     pub fn pan_inertia_tick(&mut self, ctx: &egui::Context) {
@@ -358,9 +461,63 @@ impl App {
     }
 }
 
+/// How far a middle-button drag went that egui saw as no drag: its press
+/// (in this frame, else `earlier`, a press of a frame before) and its
+/// release both seen, the press on `response`'s area and the release
+/// farther from it than a click goes. With it, the press of this frame
+/// still held, if any.
+fn middle_burst(response: &egui::Response, earlier: Option<Pos2>) -> (Option<Vec2>, Option<Pos2>) {
+    let max_click = response.ctx.options(|o| o.input_options.max_click_dist);
+    response.ctx.input(|i| {
+        let mut press = earlier;
+        let mut released = None;
+        for e in &i.events {
+            if let egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Middle,
+                pressed,
+                ..
+            } = e
+            {
+                if *pressed {
+                    press = response.rect.contains(*pos).then_some(*pos);
+                    released = None;
+                } else {
+                    released = Some(*pos);
+                }
+            }
+        }
+        let Some(release) = released else {
+            return (None, press.filter(|_| i.pointer.middle_down()));
+        };
+        let delta = press
+            .map(|p| release - p)
+            .filter(|d| d.length() > max_click);
+        (delta, None)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1648: with the option on, a slow wheel zooms a step a notch and a
+    /// fast one more, up to four steps; a notch after a pause is one step.
+    #[test]
+    fn a_fast_wheel_zooms_more_a_notch() {
+        assert_eq!(wheel_boost(2.0), 1.0);
+        assert_eq!(wheel_boost(SLOW_NOTCHES_PER_SECOND), 1.0);
+        assert_eq!(wheel_boost(16.0), 2.0);
+        assert_eq!(wheel_boost(200.0), MAX_WHEEL_BOOST);
+        assert_eq!(wheel_boost(f32::NAN), 1.0);
+        let mut g = ZoomGlide::default();
+        assert_eq!(g.boosted_notches(1.0, 10.0), 1.0);
+        // Notches 1/40 s apart: 40 a second, the most.
+        assert_eq!(g.boosted_notches(1.0, 10.025), MAX_WHEEL_BOOST);
+        assert_eq!(g.boosted_notches(-1.0, 10.05), -MAX_WHEEL_BOOST);
+        // After a pause, one step again.
+        assert_eq!(g.boosted_notches(1.0, 12.0), 1.0);
+    }
 
     /// A drag at `speed` points a second for a few frames, let go at once.
     fn flick(p: &mut PanInertia, speed: f32, t: &mut f64) {

@@ -270,7 +270,11 @@ pub fn apply_effect(img: &RgbaImage, e: &BitmapEffect) -> RgbaImage {
                 spec: s,
                 values: &e.params,
             };
-            let out = (s.apply)(img, &p);
+            // What shows must not depend on the colour kept under fully
+            // transparent pixels: the effect sees the nearest colour that
+            // shows there.
+            let filled = util::shown_colour_under_clear(img);
+            let out = (s.apply)(filled.as_ref().unwrap_or(img), &p);
             if out.dimensions() == img.dimensions() {
                 out
             } else {
@@ -429,9 +433,12 @@ pub fn vector_base(
     }
     let mut c = shape.clone();
     c.raster_fx = None;
-    // A blend's steps are drawn beside the picture, not in it.
-    c.effects
-        .retain(|e| !tracedraw_core::document::beside_picture(e));
+    // A blend's steps are drawn beside the picture, not in it; a merge
+    // mode is drawn with the picture, over what lies beneath it (#6144).
+    c.effects.retain(|e| {
+        !tracedraw_core::document::beside_picture(e)
+            && !tracedraw_core::document::mixes_with_backdrop(e)
+    });
     // Fountain fills lie on the page box, so they are turned and mirrored
     // the way the picture will be turned back on the page, or a turned or
     // mirrored object's gradient ran the wrong way in its picture (#3983).
@@ -539,6 +546,37 @@ fn takes_vector_fx(kind: &tracedraw_core::document::ShapeKind) -> bool {
     !matches!(kind, tracedraw_core::document::ShapeKind::Bitmap { .. })
 }
 
+/// The negative of `c` in its own colour model: a CMYK colour stays
+/// CMYK (white turns to black ink alone, black ink to no ink, cyan to
+/// red) and a grey stays grey; other colours are inverted in RGB.
+fn inverted_color(c: tracedraw_core::Color) -> tracedraw_core::Color {
+    use tracedraw_core::Color;
+    match c {
+        Color::Cmyk { c, m, y, k } => {
+            let [r, g, b] = [c, m, y].map(|v| 1.0 - (1.0 - v) * (1.0 - k));
+            let k = 1.0 - r.max(g).max(b);
+            let ink = |v: f32| {
+                if k >= 1.0 {
+                    0.0
+                } else {
+                    ((1.0 - v - k) / (1.0 - k)).clamp(0.0, 1.0)
+                }
+            };
+            Color::Cmyk {
+                c: ink(r),
+                m: ink(g),
+                y: ink(b),
+                k,
+            }
+        }
+        Color::Gray { v } => Color::Gray { v: 1.0 - v },
+        c => {
+            let [r, g, b] = c.to_rgb8();
+            Color::rgb8(255 - r, 255 - g, 255 - b)
+        }
+    }
+}
+
 impl crate::app::App {
     /// Change the effects of the object `id`: a bitmap's (its original
     /// kept aside), or a vector object's (drawn as their picture).
@@ -616,10 +654,7 @@ impl crate::app::App {
             return None;
         }
         let mut s = s.clone();
-        crate::export::map_colors(&mut s, &|c: tracedraw_core::Color| {
-            let [r, g, b] = c.to_rgb8();
-            tracedraw_core::Color::rgb8(255 - r, 255 - g, 255 - b)
-        });
+        crate::export::map_colors(&mut s, &inverted_color);
         Some(s)
     }
 
@@ -872,6 +907,13 @@ impl crate::app::App {
         if !self.has_document() {
             return;
         }
+        // What the check reads (the objects, their sources, the drawing's
+        // resolution and auto-inflate setting) changes only with a new
+        // revision, an undo or redo included, or another drawing.
+        let state = (self.engine.instance(), self.engine.revision());
+        if state == self.raster_fx_checked {
+            return;
+        }
         let dpi = vector_fx_dpi(&self.doc().metadata);
         let mut stale = Vec::new();
         for layer in self.doc().all_layers() {
@@ -904,6 +946,8 @@ impl crate::app::App {
                 self.status = e.to_string();
             }
         }
+        // The pictures just made are what the check would find next.
+        self.raster_fx_checked = (self.engine.instance(), self.engine.revision());
     }
 }
 
@@ -916,6 +960,84 @@ mod tests {
         ImageBuffer::from_fn(24, 20, |x, y| {
             Rgba([(x * 10) as u8, (y * 12) as u8, ((x + y) * 5) as u8, 255])
         })
+    }
+
+    /// Local Equalization at its first settings turned a picture of even
+    /// colour near black, and darkened the even parts of a photo: what
+    /// its tiles clipped off their histograms was dropped whenever it
+    /// came to less than a pixel a level, which is always so for tiles
+    /// of 20 pixels. An even picture stays about as light as it was, and
+    /// a soft ramp keeps its light end.
+    #[test]
+    fn local_equalization_keeps_even_colour_as_light_as_it_was() {
+        let e = new_effect("local_equalization");
+        let mean = |i: &RgbaImage| {
+            i.pixels().map(|p| p[0] as f64 + p[1] as f64 + p[2] as f64).sum::<f64>()
+                / (i.width() * i.height() * 3) as f64
+        };
+        for level in [40u8, 128, 220] {
+            let even: RgbaImage = ImageBuffer::from_pixel(120, 80, Rgba([level, level, level, 255]));
+            let out = apply_effect(&even, &e);
+            assert!(
+                (mean(&out) - level as f64).abs() < 12.0,
+                "level {level} came out {}",
+                mean(&out)
+            );
+        }
+        // A ramp with a little grain, as a photo's sky has.
+        let ramp: RgbaImage = ImageBuffer::from_fn(200, 120, |x, y| {
+            let g = (60 + x / 2 + (x * 7 + y * 13) % 5) as u8;
+            Rgba([g, g, g, 255])
+        });
+        let out = apply_effect(&ramp, &e);
+        assert!(mean(&out) > mean(&ramp) - 25.0, "{} from {}", mean(&out), mean(&ramp));
+        let light = out.get_pixel(195, 60)[0];
+        assert!(light > 120, "the light end came out {light}");
+    }
+
+    /// What an effect shows does not depend on the colour kept under
+    /// fully transparent pixels. A cut-out whose clear part held green
+    /// or black came out of 45 of the effects (Median, Emboss, Find
+    /// Edges, Halftone, Crystallize, Mosaic and others) with that colour
+    /// drawn into its edge as a fringe. Every effect gives the same
+    /// picture whatever the clear pixels hold.
+    #[test]
+    fn the_colour_under_clear_pixels_does_not_show_in_any_effect() {
+        let cut_out = |hidden: [u8; 3]| -> RgbaImage {
+            ImageBuffer::from_fn(64, 48, |x, y| {
+                let hole = (20..44).contains(&x) && (14..34).contains(&y);
+                if hole || x >= 56 {
+                    Rgba([hidden[0], hidden[1], hidden[2], 0])
+                } else {
+                    Rgba([(40 + x * 3) as u8, (60 + y * 4) as u8, (200 - x * 2) as u8, 255])
+                }
+            })
+        };
+        let (a, b) = (cut_out([0, 255, 0]), cut_out([255, 0, 255]));
+        for s in catalog() {
+            let e = new_effect(s.id);
+            let (oa, ob) = (apply_effect(&a, &e), apply_effect(&b, &e));
+            for (x, y, p) in oa.enumerate_pixels() {
+                let q = ob.get_pixel(x, y);
+                assert_eq!(p[3], q[3], "{}: alpha at {x},{y}", s.id);
+                if p[3] > 0 {
+                    assert_eq!(p, q, "{}: colour at {x},{y}", s.id);
+                }
+            }
+        }
+        // Nothing clear, or nothing showing: the picture goes as it is.
+        assert!(util::shown_colour_under_clear(&img()).is_none());
+        let clear: RgbaImage = ImageBuffer::from_pixel(8, 8, Rgba([9, 9, 9, 0]));
+        assert!(util::shown_colour_under_clear(&clear).is_none());
+        // The nearest colour that shows goes under each clear pixel.
+        let two: RgbaImage = ImageBuffer::from_fn(9, 1, |x, _| match x {
+            0 => Rgba([200, 0, 0, 255]),
+            8 => Rgba([0, 0, 200, 255]),
+            _ => Rgba([7, 7, 7, 0]),
+        });
+        let f = util::shown_colour_under_clear(&two).expect("filled");
+        assert_eq!(*f.get_pixel(2, 0), Rgba([200, 0, 0, 0]));
+        assert_eq!(*f.get_pixel(6, 0), Rgba([0, 0, 200, 0]));
     }
 
     #[test]
@@ -1280,6 +1402,64 @@ mod tests {
         );
     }
 
+    /// Found by running every effect with every setting changed: with
+    /// the samples left at black and white, the low and high targets of
+    /// Target Balance did nothing (the ends of the line won over them),
+    /// and the flips of Frame changed no frame.
+    #[test]
+    fn end_targets_and_frame_flips_do_something() {
+        let ramp: RgbaImage = ImageBuffer::from_fn(256, 1, |x, _| {
+            let v = x as u8;
+            Rgba([v, v, v, 255])
+        });
+        let out = run(
+            &ramp,
+            "target_balance",
+            &[
+                ("high_target", 0xC0C0C0 as f64),
+                ("low_target", 0x202020 as f64),
+            ],
+        );
+        assert_eq!(out.get_pixel(255, 0).0, [192, 192, 192, 255]);
+        assert_eq!(out.get_pixel(0, 0).0, [32, 32, 32, 255]);
+        // Samples away from the ends leave black and white where they are.
+        let out = run(
+            &ramp,
+            "target_balance",
+            &[
+                ("low_sample", 0x404040 as f64),
+                ("low_target", 0x202020 as f64),
+            ],
+        );
+        assert_eq!(out.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(out.get_pixel(64, 0).0, [32, 32, 32, 255]);
+        assert_eq!(out.get_pixel(255, 0).0, [255, 255, 255, 255]);
+
+        let flat: RgbaImage = ImageBuffer::from_pixel(60, 40, Rgba([10, 20, 30, 255]));
+        let (w, h) = flat.dimensions();
+        for style in [2.0, 4.0] {
+            let plain = run(&flat, "frame", &[("frame_style", style)]);
+            let across = run(
+                &flat,
+                "frame",
+                &[("frame_style", style), ("flip_horizontal", 1.0)],
+            );
+            let down = run(
+                &flat,
+                "frame",
+                &[("frame_style", style), ("flip_vertical", 1.0)],
+            );
+            assert!(plain != across && plain != down, "style {style}");
+            // The same frame, mirrored about the picture's middle.
+            for y in 1..h {
+                for x in 1..w {
+                    assert_eq!(across.get_pixel(x, y), plain.get_pixel(w - x, y));
+                    assert_eq!(down.get_pixel(x, y), plain.get_pixel(x, h - y));
+                }
+            }
+        }
+    }
+
     #[test]
     fn previews_scale_pixel_sizes_only() {
         let mut e = new_effect("unsharp_mask");
@@ -1386,6 +1566,52 @@ mod tests {
         app.sync_raster_fx();
         let s = app.doc().find_shape(sq).expect("square");
         assert_eq!(s.raster_fx.as_ref().unwrap().source, s.raster_source());
+    }
+
+    /// The bitmap effects check runs once per drawing state, not on
+    /// every frame, and still follows an edit and its undo (#5910).
+    #[test]
+    fn the_bitmap_effects_check_runs_once_per_drawing_state() {
+        use tracedraw_core::document::ShapeKind;
+        use tracedraw_core::Rect;
+        let mut app = crate::app::App::headless();
+        let sq = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(40.0, 40.0, 60.0, 60.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("square");
+        let cmd = app
+            .bitmap_fx_command(sq, |v| {
+                let mut blur = new_effect("gaussian_blur");
+                blur.params.insert("radius".into(), 10.0);
+                v.push(blur);
+            })
+            .expect("blur");
+        app.run(cmd);
+        app.sync_raster_fx();
+        let state = (app.engine.instance(), app.engine.revision());
+        assert_eq!(app.raster_fx_checked, state);
+        // An unchanged frame leaves the drawing alone.
+        app.sync_raster_fx();
+        assert_eq!(app.engine.revision(), state.1);
+        let fresh = |app: &crate::app::App| {
+            let s = app.doc().find_shape(sq).expect("square");
+            s.raster_fx.as_ref().unwrap().source == s.raster_source()
+        };
+        assert!(fresh(&app));
+        let mut moved = app.doc().find_shape(sq).expect("square").clone();
+        moved.transform = tracedraw_core::geometry::Affine::scale(0.5);
+        app.run(tracedraw_core::Command::ReplaceShapes {
+            replacements: vec![(sq, moved)],
+        });
+        assert!(!fresh(&app));
+        app.sync_raster_fx();
+        assert!(fresh(&app));
+        app.undo();
+        app.sync_raster_fx();
+        assert!(fresh(&app));
     }
 
     /// A Gaussian blur on a vector object spreads past the object's box
@@ -1553,6 +1779,61 @@ mod tests {
         [px.red(), px.green(), px.blue(), px.alpha()]
     }
 
+    /// #6144: an object with a bitmap Gaussian blur and a uniform
+    /// transparency in a merge mode mixes with what lies beneath it in
+    /// that mode: each mode its own colour, the blur kept. The picture
+    /// was made with the merge mode on nothing, so every mode looked like
+    /// Normal.
+    #[test]
+    fn a_blurred_pictures_merge_mode_mixes_with_the_backdrop() {
+        use tracedraw_core::geometry::Rect;
+        use tracedraw_core::live::MergeMode;
+        use tracedraw_core::{Color, Fill, ShapeKind};
+        let mut app = crate::app::App::headless();
+        let rect = |app: &mut crate::app::App, r: Rect, c: Color| {
+            let id = app
+                .new_shape(ShapeKind::Rect {
+                    rect: r,
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("rect");
+            app.select(vec![id]);
+            app.apply_fill(Fill::Solid(c));
+            app.apply_outline_color(None);
+            id
+        };
+        rect(&mut app, Rect::new(10.0, 10.0, 90.0, 90.0), Color::rgb8(120, 40, 30));
+        let top = rect(&mut app, Rect::new(30.0, 30.0, 70.0, 70.0), Color::rgb8(200, 120, 100));
+        let mut blur = super::new_effect("gaussian_blur");
+        blur.params.insert("radius".into(), 6.0);
+        app.add_bitmap_effect(blur);
+        let mut seen = Vec::new();
+        for merge in [MergeMode::Normal, MergeMode::Multiply, MergeMode::Add, MergeMode::Difference] {
+            app.select(vec![top]);
+            let set = crate::effects_ui::TransparencySettings {
+                kind: 0,
+                amount: 50.0,
+                merge,
+                target: 2,
+                ..Default::default()
+            };
+            use crate::mixed::TransparencyField as F;
+            app.patch_transparency(&set, &[F::Kind, F::Amount, F::Merge, F::Target]);
+            app.sync_raster_fx();
+            assert!(app.doc().find_shape(top).and_then(|s| s.picture()).is_some());
+            seen.push((merge, pixel_at(&app, 50.0, 50.0)));
+        }
+        for (i, (m, p)) in seen.iter().enumerate() {
+            for (n, q) in &seen[i + 1..] {
+                assert_ne!(p[..3], q[..3], "{m:?} and {n:?} look alike: {seen:?}");
+            }
+        }
+        // Multiply darkens the backdrop, Add lightens it.
+        let (normal, multiply, add) = (seen[0].1, seen[1].1, seen[2].1);
+        assert!(multiply[0] < normal[0] && add[0] > normal[0], "{seen:?}");
+    }
+
     #[test]
     fn imported_gaussian_blur_is_listed_editable_and_cached() {
         let (doc, _) = tracedraw_cdr::open_bytes(
@@ -1618,6 +1899,24 @@ mod tests {
         app.undo();
         assert!(app.doc().find_shape(id).expect("shape").raster_fx.is_none());
         assert_eq!(pixel_at(&app, 40.0, 30.0)[..3], [220, 20, 20]);
+    }
+
+    /// A CMYK or grey colour inverts in its own model: white to black
+    /// ink alone and back, cyan to red, no turn to RGB (#6765).
+    #[test]
+    fn inverting_cmyk_colours_keeps_them_cmyk() {
+        use tracedraw_core::Color;
+        let cmyk = |c, m, y, k| Color::Cmyk { c, m, y, k };
+        let pairs = [
+            (cmyk(0.0, 0.0, 0.0, 0.0), cmyk(0.0, 0.0, 0.0, 1.0)),
+            (cmyk(0.0, 0.0, 0.0, 1.0), cmyk(0.0, 0.0, 0.0, 0.0)),
+            (cmyk(1.0, 0.0, 0.0, 0.0), cmyk(0.0, 1.0, 1.0, 0.0)),
+            (cmyk(0.0, 0.0, 0.0, 0.25), cmyk(0.0, 0.0, 0.0, 0.75)),
+        ];
+        for (c, negative) in pairs {
+            assert_eq!(inverted_color(c), negative);
+        }
+        assert_eq!(inverted_color(Color::Gray { v: 0.2 }), Color::Gray { v: 0.8 });
     }
 
     /// Invert Colors on a vector object inverts its colours and keeps it

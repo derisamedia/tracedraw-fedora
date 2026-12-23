@@ -14,7 +14,10 @@
   40 px margin: `zoom = min((W - 80) / w, (H - 80) / h)`. Zoom to fit
   (F4) takes what the page draws, objects with their shadows, contours
   and other live effects (`App::drawn_bounds`), 5 % wider on each side,
-  so a shadow keeps a margin too (#2898).
+  so a shadow keeps a margin too (#2898). Zoom to Fit and Zoom to
+  Selection leave a thin edge that is wide enough for the selection
+  handles, which stand outside the selection box (#5717,
+  `pick_drag_tests::zoom_to_fit_keeps_the_selection_handles_whole`).
 - The zoom box (Standard toolbar, Zoom tool bar) shows the zoom as it
   is, also while it has the focus and the wheel zooms on; what it shows
   is applied when it lets go only if something was typed into it.
@@ -93,13 +96,18 @@
   the kept pixels exactly, and the edge is at most a quarter of the
   picture; otherwise, and for a zoom, the usual render follows. The
   picture shown is kept as pixels for it while the option is on (memory
-  the size of the picture); the whole picture is uploaded again
+  the size of the picture). The GPU texture wraps on both axes. A pan
+  shifts its sampling origin and uploads only the newly exposed strips.
+  Each corner is uploaded once, including when a strip wraps around
   (`raster::tests::a_pan_at_one_zoom_draws_only_the_uncovered_edge`:
   the result is the whole render of the new view, pixel for pixel).
   The strips of the edge are drawn together with the page's object boxes
   worked out once (`tracedraw_render::render_page_parts`, #5460), so an
   object that cannot reach a strip is passed over, and so is a plain
-  polygon with a flat shadow when neither it nor its shadow reaches it;
+  polygon with a flat shadow when neither it nor its shadow reaches it,
+  also when it has a live contour and nothing of its steps reaches it
+  either (#6297,
+  `render::tests::offscreen_contoured_shadows_are_left_out_without_changing_a_pixel`);
   a strip as large as a picture drawn in bands is drawn in bands
   (`render::tests::parts_skip_shadowed_polygons_that_cannot_reach_them`).
 - Light zoom (Options > Tools > Zoom/Pan, off at first; Help >

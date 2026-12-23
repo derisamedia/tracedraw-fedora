@@ -55,6 +55,34 @@ fn contours_within(path: &BezPath, tol: f64) -> Vec<Vec<[f64; 2]>> {
     out
 }
 
+/// Rings of more than [`DENSE_RING`] points thinned to the points that
+/// matter within `tol`: a curve of tens of thousands of nodes (a traced
+/// picture, a drawn line kept node for node) put as many tiny pieces
+/// into an offset, each overlapping hundreds of others, and a contour of
+/// it took seconds to minutes a step and gigabytes of memory, freezing
+/// the computer (D#5257).
+fn thin_dense_rings(rings: Vec<Vec<[f64; 2]>>, tol: f64) -> Vec<Vec<[f64; 2]>> {
+    rings
+        .into_iter()
+        .map(|ring| {
+            if ring.len() <= DENSE_RING {
+                return ring;
+            }
+            let mut pts: Vec<Point> = ring.iter().map(|p| Point::new(p[0], p[1])).collect();
+            pts.push(pts[0]);
+            let mut few = crate::geometry::simplify(&pts, tol);
+            few.pop();
+            if few.len() < 3 {
+                return ring;
+            }
+            few.iter().map(|p| [p.x, p.y]).collect()
+        })
+        .collect()
+}
+
+/// The points a ring may have before an offset thins it.
+const DENSE_RING: usize = 256;
+
 /// Build a path from shapes (outer contour + holes each).
 fn from_shapes(shapes: Vec<Vec<Vec<[f64; 2]>>>) -> BezPath {
     let mut path = BezPath::new();
@@ -121,6 +149,21 @@ pub fn overlay_with(subject: &BezPath, clip: &BezPath, op: Op, fill: FillRule) -
     };
     let result = subj.overlay(&clp, rule, fill);
     recover_curves(&from_shapes(result), &[subject, clip])
+}
+
+/// The area all of `parts` cover together, each read with its own rule,
+/// with their curves where it follows them: one overlay for them all.
+/// Welding them one by one into a growing area went over that area
+/// again for each, so a group of a thousand objects took seconds (and a
+/// contour round it, a step or a hundred, as long again; D#5257).
+pub fn weld_all(parts: &[(BezPath, FillRule)]) -> BezPath {
+    let mut all = BezPath::new();
+    for (p, rule) in parts {
+        all.extend(oriented_area(p, *rule).elements().iter().copied());
+    }
+    let union = oriented_area(&all, FillRule::NonZero);
+    let sources: Vec<&BezPath> = parts.iter().map(|(p, _)| p).collect();
+    recover_curves(&union, &sources)
 }
 
 /// Which parts of an open path [`cut_open`] keeps.
@@ -1431,7 +1474,8 @@ pub fn offset_filled(path: &BezPath, d: f64, join: Join, fill: FillRule) -> BezP
     if !d.is_finite() {
         return BezPath::new();
     }
-    fit_polygon_curves(&offset_polygon_with(path, d, join, fill), fit_tolerance(d))
+    let poly = offset_polygon_with(path, d, join, fill);
+    fit_polygon_curves_with_sides(&poly, fit_tolerance(d), &moved_sides(path, d))
 }
 
 /// One of a run of contour steps `spacing` mm apart: `path` offset like
@@ -1454,7 +1498,90 @@ pub fn offset_step(path: &BezPath, d: f64, spacing: f64, join: Join, fill: FillR
     };
     let floor = (size / 100_000.0).max(STEP_TOL_MIN);
     let tol = fit_tolerance(d).min(spacing.abs() / 10.0).max(floor);
-    fit_polygon_curves(&offset_polygon_within(path, d, join, fill, (tol / 2.0).min(TOL)), tol)
+    let poly = offset_polygon_within(path, d, join, fill, (tol / 2.0).min(TOL));
+    fit_polygon_curves_with_sides(&poly, tol, &moved_sides(path, d))
+}
+
+/// The straight sides of `path` with how far out its offset puts them
+/// (`d`), for [`fit_polygon_curves_with_sides`].
+fn moved_sides(path: &BezPath, d: f64) -> MovedSides {
+    let lines: Vec<kurbo::Line> = path
+        .segments()
+        .filter_map(|s| match s {
+            kurbo::PathSeg::Line(l) if l.length() > 1e-9 => Some(l),
+            _ => None,
+        })
+        .collect();
+    let d = d.abs();
+    // A grid of cells about twice the offset across (never so fine that
+    // a long side covers too many), each listing the sides whose moved
+    // copies may pass through it: text holds hundreds of sides, and
+    // looking through them all for every piece of every step made a
+    // contour on it half as slow again.
+    let b = kurbo::Shape::bounding_box(path);
+    let reach = d + FIT_TOL;
+    let cell = (2.0 * reach).max(b.width().max(b.height()) / 256.0).max(1e-3);
+    if !(cell.is_finite() && b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite())
+    {
+        return MovedSides::none();
+    }
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<u32>> = std::collections::HashMap::new();
+    for (k, l) in lines.iter().enumerate() {
+        let r = kurbo::Rect::from_points(l.p0, l.p1).inflate(reach, reach);
+        let (x0, x1) = ((r.x0 / cell).floor() as i64, (r.x1 / cell).floor() as i64);
+        let (y0, y1) = ((r.y0 / cell).floor() as i64, (r.y1 / cell).floor() as i64);
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                grid.entry((x, y)).or_default().push(k as u32);
+            }
+        }
+    }
+    MovedSides { lines, d, cell, grid }
+}
+
+/// The straight sides of an outline and the distance its offset moved
+/// them: a piece of the offset along one of them, at that distance, is a
+/// side of the offset too, which stays a line.
+struct MovedSides {
+    lines: Vec<kurbo::Line>,
+    d: f64,
+    /// The sides near each cell of a grid `cell` across.
+    cell: f64,
+    grid: std::collections::HashMap<(i64, i64), Vec<u32>>,
+}
+
+impl MovedSides {
+    /// No sides.
+    fn none() -> Self {
+        MovedSides { lines: Vec::new(), d: 0.0, cell: 1.0, grid: Default::default() }
+    }
+
+    /// Whether the piece from `a` to `b` runs along one of the sides,
+    /// `d` from it and within its length, give or take `tol`.
+    fn along(&self, a: Point, b: Point, tol: f64) -> bool {
+        let ab = b - a;
+        let lab = ab.hypot();
+        if lab < 1e-12 {
+            return false;
+        }
+        let mid = a.midpoint(b);
+        let key = ((mid.x / self.cell).floor() as i64, (mid.y / self.cell).floor() as i64);
+        let Some(near) = self.grid.get(&key) else {
+            return false;
+        };
+        near.iter().any(|k| {
+            let l = &self.lines[*k as usize];
+            let v = l.p1 - l.p0;
+            let lv = v.hypot();
+            // Parallel, either way round.
+            if (v.cross(ab) / (lv * lab)).abs() > 0.01 {
+                return false;
+            }
+            let off = (mid - l.p0).cross(v) / lv;
+            let t = (mid - l.p0).dot(v) / (lv * lv);
+            (off.abs() - self.d).abs() <= tol && t > -0.01 && t < 1.01
+        })
+    }
 }
 
 /// The finest tolerance a contour step is fitted with, mm.
@@ -1583,9 +1710,15 @@ pub fn open_offset_band(path: &BezPath, d: f64, join: Join) -> BezPath {
     if !d.is_finite() || d < 1e-9 {
         return BezPath::new();
     }
-    let lines: Vec<Vec<[f64; 2]>> = polylines(path, (d / 50.0).clamp(1e-4, 0.02))
+    let tol = (d / 50.0).clamp(1e-4, 0.02);
+    // A line of very many nodes thinned first, as a closed outline is
+    // before its offset (D#5257).
+    let lines: Vec<Vec<[f64; 2]>> = polylines(path, tol)
         .into_iter()
-        .map(|(pts, _)| pts.iter().map(|p| [p.x, p.y]).collect())
+        .map(|(pts, _)| {
+            let pts = if pts.len() > DENSE_RING { crate::geometry::simplify(&pts, tol) } else { pts };
+            pts.iter().map(|p| [p.x, p.y]).collect()
+        })
         .collect();
     if lines.is_empty() {
         return BezPath::new();
@@ -1718,19 +1851,53 @@ fn offset_polygon_within(path: &BezPath, d: f64, join: Join, fill: FillRule, tol
     if !d.is_finite() {
         return BezPath::new();
     }
-    let subj = contours_within(path, tol);
+    let subj = thin_dense_rings(contours_within(path, tol), tol / 2.0);
     // Simplify guarantees orientation (outer CCW, holes CW) and no self-intersections.
-    let clean = subj.simplify_shape(match fill {
+    let mut clean = subj.simplify_shape(match fill {
         FillRule::EvenOdd => IFill::EvenOdd,
         FillRule::NonZero => IFill::NonZero,
     });
-    let style = OutlineStyle::new(d).line_join(match join {
+    let join_of = |join: Join| match join {
         Join::Miter => LineJoin::Miter(MITER_MIN),
         Join::Round => LineJoin::Round(0.05),
         Join::Bevel => LineJoin::Bevel,
-    });
+    };
+    // An outline of very many short pieces, offset far: each piece's
+    // band overlaps those of all the pieces within the distance, and the
+    // overlay's work grows with the square of their number (half a
+    // minute and gigabytes for one step of a 40,000-node curve, which
+    // froze the computer, D#5257). Offset it in growing stages instead:
+    // a short first stage reaches only a few neighbours and fills the
+    // fine notches, the outline it gives thins to far fewer points, and
+    // so on. Round and mitred sides offset in stages land where one
+    // offset puts them; the stages' round corners are drawn with as few
+    // pieces as keep within a quarter of the tolerance. Bevelled corners
+    // would be cut differently, so a bevelled offset only takes the first
+    // short stages, where the difference stays under the tolerance.
+    let points = |sh: &Vec<Vec<Vec<[f64; 2]>>>| sh.iter().flatten().map(|c| c.len()).sum::<usize>();
+    let mut left = d.abs();
+    if points(&clean) > HEAVY_OUTLINE {
+        let sign = d.signum();
+        let mut stage = tol.max(left / 256.0);
+        let stage_max = if join == Join::Bevel { 2.0 * tol } else { f64::INFINITY };
+        while left > stage * 1.5 && stage <= stage_max && points(&clean) > HEAVY_OUTLINE {
+            let stage_join = match join {
+                Join::Miter => LineJoin::Miter(MITER_MIN),
+                _ => LineJoin::Round((2.0 * tol / stage).sqrt().clamp(0.05, 1.0)),
+            };
+            let grown = clean.outline(&OutlineStyle::new(sign * stage).line_join(stage_join));
+            let rings: Vec<Vec<[f64; 2]>> = grown.into_iter().flatten().collect();
+            clean = thin_dense_rings(rings, tol / 4.0).simplify_shape(IFill::NonZero);
+            left -= stage;
+            stage *= 2.0;
+        }
+    }
+    let style = OutlineStyle::new(d.signum() * left).line_join(join_of(join));
     from_shapes(clean.outline(&style))
 }
+
+/// The points of an outline over which an offset goes in stages.
+const HEAVY_OUTLINE: usize = 4000;
 
 /// How far the curves an offset is fitted with may stray from it, mm:
 /// well under what shows or prints.
@@ -1755,20 +1922,41 @@ const TANGENT_TURN_RATIO: f64 = 1.5;
 /// between them fitted with as few curves as keep within `accuracy` mm
 /// (#821). A contour of fewer than four points stays as it is.
 pub fn fit_polygon_curves(path: &BezPath, accuracy: f64) -> BezPath {
+    fit_polygon_curves_with_sides(path, accuracy, &MovedSides::none())
+}
+
+/// [`fit_polygon_curves`] for an offset of an outline whose straight
+/// sides are `sides`: the pieces of the offset along them stay lines with
+/// their ends where they are. A short side between round parts (the
+/// straight stretches of a rounded letter such as C or O in a collegiate
+/// font) is not many times longer than the pieces round it, and was
+/// thinned and fitted into the curves, bending every step of a contour
+/// where the letter runs straight, the more so the farther out (#5534).
+fn fit_polygon_curves_with_sides(path: &BezPath, accuracy: f64, sides: &MovedSides) -> BezPath {
     let mut out = BezPath::new();
     for mut pts in polygons(path) {
         while pts.len() > 1 && (pts[0] - pts[pts.len() - 1]).hypot() < 1e-9 {
             pts.pop();
         }
+        // The ends of the pieces along a side of the outline.
+        let mut side_end = vec![false; pts.len()];
+        if !sides.lines.is_empty() && pts.len() > 2 {
+            let n = pts.len();
+            for j in 0..n {
+                let (a, b) = (pts[j], pts[(j + 1) % n]);
+                if (b - a).hypot() > 2.0 * accuracy && sides.along(a, b, accuracy) {
+                    side_end[j] = true;
+                    side_end[(j + 1) % n] = true;
+                }
+            }
+        }
         // The points that matter within the tolerance: the overlay's
         // tiny joins between pieces would read as corners and sides.
         if pts.len() > 4 {
-            let mut ring = pts.clone();
-            ring.push(pts[0]);
-            let mut few = crate::geometry::simplify(&ring, accuracy * 0.5);
-            few.pop();
+            let (few, kept) = simplify_ring_keeping(&pts, &side_end, accuracy * 0.5);
             if few.len() >= 3 {
                 pts = few;
+                side_end = kept;
             }
         }
         let n = pts.len();
@@ -1798,7 +1986,7 @@ pub fn fit_polygon_curves(path: &BezPath, accuracy: f64) -> BezPath {
             // Where a long straight side meets short pieces (a curve), the
             // side stays a line.
             let side = la > STRAIGHT_RATIO * lb || lb > STRAIGHT_RATIO * la;
-            la < 1e-12 || lb < 1e-12 || side || turn(i) > limit
+            la < 1e-12 || lb < 1e-12 || side || turn(i) > limit || side_end[i]
         };
         // A corner the polygon hardly turns at, kept only because a
         // straight side meets a curve there, and turning no more than
@@ -1859,6 +2047,40 @@ pub fn fit_polygon_curves(path: &BezPath, accuracy: f64) -> BezPath {
         out.close_path();
     }
     out
+}
+
+/// A closed ring of points thinned to those that matter within `tol`,
+/// the points marked in `keep` kept where they are, each stretch between
+/// them thinned on its own; with the marks of the points left.
+fn simplify_ring_keeping(pts: &[Point], keep: &[bool], tol: f64) -> (Vec<Point>, Vec<bool>) {
+    let n = pts.len();
+    let Some(first) = keep.iter().position(|k| *k) else {
+        let mut ring = pts.to_vec();
+        ring.push(pts[0]);
+        let mut few = crate::geometry::simplify(&ring, tol);
+        few.pop();
+        let marks = vec![false; few.len()];
+        return (few, marks);
+    };
+    let mut out = vec![pts[first]];
+    let mut marks = vec![true];
+    let mut run = vec![pts[first]];
+    for k in 1..=n {
+        let i = (first + k) % n;
+        run.push(pts[i]);
+        if keep[i] {
+            let thin = crate::geometry::simplify(&run, tol);
+            for (m, p) in thin.iter().enumerate().skip(1) {
+                out.push(*p);
+                marks.push(m == thin.len() - 1);
+            }
+            run = vec![pts[i]];
+        }
+    }
+    // The walk ends back at the first point.
+    out.pop();
+    marks.pop();
+    (out, marks)
 }
 
 /// The points of each subpath of a path of straight pieces.
@@ -2115,8 +2337,11 @@ pub fn calligraphic_band_capped(
     let ang = nib_angle_deg.to_radians();
     let e1 = [ang.cos(), ang.sin()];
     let e2 = [-ang.sin(), ang.cos()];
-    // Polylines of every subpath, closed ones with the first point repeated.
-    let lines = polylines(path, 0.05);
+    // Polylines of every subpath, closed ones with the first point
+    // repeated: within 0.05 mm, finer on a small path. A ring 10 mm
+    // across came out a polygon of two dozen sides when zoomed in
+    // (#6057).
+    let lines = polylines(path, band_tolerance(path));
     let ellipse = |c: Point| -> Vec<[f64; 2]> {
         (0..48)
             .map(|i| {
@@ -2198,6 +2423,19 @@ pub fn calligraphic_band_capped(
     }
     let empty: Vec<Vec<[f64; 2]>> = Vec::new();
     from_shapes(polys.overlay(&empty, OverlayRule::Subject, IFill::NonZero))
+}
+
+/// How closely [`calligraphic_band`] follows `path`: 0.05 mm, or one
+/// five-thousandth of the path's size when that is finer (down to
+/// 0.0005 mm).
+fn band_tolerance(path: &BezPath) -> f64 {
+    use kurbo::Shape as _;
+    let b = path.bounding_box();
+    let size = b.width().max(b.height());
+    if !size.is_finite() {
+        return 0.05;
+    }
+    (size / 5000.0).clamp(0.0005, 0.05)
 }
 
 /// The polylines of every subpath (flattened to `tol`), closed ones with
@@ -2793,6 +3031,40 @@ pub fn variable_band_joined(
             match join {
                 crate::style::LineJoin::Miter if half > 1e-9 && ml > 1e-12 => {
                     let ratio = 1.0 / half;
+                    // Where the reach changes towards the corner the outer
+                    // edges run slanted: the point is where the two edges,
+                    // run on, meet. Along the halfway normal it stood off
+                    // them and each edge bent at the corner (#5065).
+                    let side = |s: f64| {
+                        // Round the seam of a closed subpath.
+                        let span = run - run_start;
+                        let s = if *closed && s > run {
+                            s - span
+                        } else if *closed && s < run_start {
+                            s + span
+                        } else {
+                            s.clamp(run_start, run)
+                        };
+                        let (l, r) = reach(s);
+                        if sign < 0.0 {
+                            r
+                        } else {
+                            l
+                        }
+                    };
+                    let h = (step / 8.0).max(1e-6);
+                    let slopes = ((len - side(sc - h)) / h, (side(sc + h) - len) / h);
+                    match slanted_mitre(c, a, b, sign, len, slopes, miter_ratio) {
+                        Some(Some(tip)) => {
+                            polys.push(vec![[c.x, c.y], from, tip, to]);
+                            continue;
+                        }
+                        Some(None) => {
+                            polys.push(vec![[c.x, c.y], from, to]);
+                            continue;
+                        }
+                        None => {}
+                    }
                     if ratio <= miter_ratio {
                         let k = sign * len * ratio / ml;
                         let tip = [c.x + mid[0] * k, c.y + mid[1] * k];
@@ -2913,6 +3185,37 @@ pub fn variable_band_joined(
         });
     }
     from_shapes(shapes)
+}
+
+/// The point of a mitred corner at `c` between the segments of left
+/// normals `a` and `b`, on the side `sign` (1 left, -1 right) that the
+/// band reaches `len` out to at the corner, its reach changing by
+/// `slopes` (per unit of length, before the corner and after it): where
+/// the two outer edges, run on past their ends at the corner, meet.
+/// `Some(None)` when that lies past `miter_ratio` times the reach (a
+/// bevel), `None` when the edges do not meet ahead of their ends.
+fn slanted_mitre(
+    c: Point,
+    a: [f64; 2],
+    b: [f64; 2],
+    sign: f64,
+    len: f64,
+    slopes: (f64, f64),
+    miter_ratio: f64,
+) -> Option<Option<[f64; 2]>> {
+    if !(slopes.0.is_finite() && slopes.1.is_finite()) {
+        return None;
+    }
+    // A left normal [-dy, dx] belongs to the direction [ny, -nx].
+    let (ta, tb) = ([a[1], -a[0]], [b[1], -b[0]]);
+    let from = Point::new(c.x + sign * a[0] * len, c.y + sign * a[1] * len);
+    let to = Point::new(c.x + sign * b[0] * len, c.y + sign * b[1] * len);
+    let ea = [ta[0] + sign * a[0] * slopes.0, ta[1] + sign * a[1] * slopes.0];
+    let eb = [-(tb[0] + sign * b[0] * slopes.1), -(tb[1] + sign * b[1] * slopes.1)];
+    let (t, _) = rays_meet(from, ea, to, eb)?;
+    let tip = [from.x + ea[0] * t, from.y + ea[1] * t];
+    let far = (tip[0] - c.x).hypot(tip[1] - c.y);
+    Some((far <= miter_ratio * len).then_some(tip))
 }
 
 /// Where the rays from `p` along `dp` and from `q` along `dq` meet: how
@@ -3113,6 +3416,12 @@ fn band_key(path: &BezPath, stroke: &crate::style::Stroke, scale: f64) -> u64 {
     h.finish()
 }
 
+/// How finely a variable outline's path is flattened for drawing, mm.
+const VARIABLE_BAND_TOL: f64 = 0.005;
+
+/// The most elements a path flattened at [`VARIABLE_BAND_TOL`] has.
+const VARIABLE_BAND_FINE_UP_TO: usize = 2_000;
+
 /// [`outline_band`], worked out.
 fn outline_band_uncached(
     path: &BezPath,
@@ -3130,11 +3439,20 @@ fn outline_band_uncached(
                 right: n.right * scale,
             })
             .collect();
+        // Flattened finely: at 0.05 mm the edge round a tight curve
+        // showed as straight pieces a millimetre or two long when zoomed
+        // in (#5065, an ellipse at 2000 %). A path of very many pieces
+        // keeps the coarser flattening, which costs a third as many.
+        let tol = if path.elements().len() <= VARIABLE_BAND_FINE_UP_TO {
+            VARIABLE_BAND_TOL
+        } else {
+            0.05
+        };
         return Some(variable_band_joined(
             path,
             stroke.width * scale,
             &nodes,
-            0.05,
+            tol,
             stroke.cap,
             stroke.join,
             stroke.miter_ratio(),
@@ -3142,6 +3460,23 @@ fn outline_band_uncached(
     }
     let hair = stroke.width <= Stroke::HAIRLINE + 1e-9;
     if stroke.stretch < 0.999 && !hair {
+        // A dashed outline drawn with a nib: the nib runs along each dash
+        // on its own. The band was laid along the whole line, so a
+        // dashed seam whose nib was a hair off round (99 %) came out
+        // solid (#2463).
+        let width = stroke.width * scale;
+        let dashes: Vec<f64> = stroke.dash.iter().map(|d| (d * width).max(0.0)).collect();
+        let dashed;
+        let path = if has_dashes(&dashes) {
+            dashed = if stroke.align_dashes {
+                aligned_dashes(path, &dashes)
+            } else {
+                kurbo::dash(path.iter(), 0.0, &dashes).collect::<BezPath>()
+            };
+            &dashed
+        } else {
+            path
+        };
         return Some(calligraphic_band_capped(
             path,
             stroke.width * scale,
@@ -3775,14 +4110,14 @@ fn crosses_itself(contour: &BezPath) -> bool {
     false
 }
 
-/// The subpaths of a curve put together as islands. The parts nest:
-/// each closed part lies in the smallest one around it. A nest two
-/// levels deep at most (a letter and its counter) stays one island; in a
-/// deeper one the outer part stands alone and each part inside it is
-/// taken the same way: the letters cut out of a rectangle come apart
-/// from the rectangle, each keeping its counter, as the word alone
-/// does. Open parts stay on their own. The order of the islands follows
-/// the parts (#3700).
+/// The subpaths of a curve put together as islands, as the curve looks:
+/// each closed part that lies inside an odd number of others is a hole
+/// and joins the smallest part around it, so a letter keeps its counter
+/// and a shape keeps every hole it shows; parts inside a hole are
+/// islands again. Open parts stay on their own. The order of the islands
+/// follows their outer parts (#3700). A nest three levels deep (a ring
+/// around a disc, letters cut out of a rectangle) keeps its holes: the
+/// outer part stood alone, its holes filled (#5933).
 pub fn islands_with_holes(parts: Vec<BezPath>) -> Vec<BezPath> {
     use kurbo::Shape as _;
     let closed: Vec<bool> = parts
@@ -3797,48 +4132,40 @@ pub fn islands_with_holes(parts: Vec<BezPath>) -> Vec<BezPath> {
         .map(|p| p.segments().next().map(|seg| seg.eval(0.5)))
         .collect();
     let n = parts.len();
-    // The smallest closed part around each closed part.
-    let parent: Vec<Option<usize>> = (0..n)
+    // The parts around each part, the smallest first.
+    let around: Vec<Vec<usize>> = (0..n)
         .map(|i| {
-            let pt = probe[i].filter(|_| closed[i])?;
-            (0..n)
+            let Some(pt) = probe[i] else {
+                return Vec::new();
+            };
+            let mut outer: Vec<usize> = (0..n)
                 .filter(|&j| j != i && closed[j] && areas[j] > areas[i] && parts[j].winding(pt) != 0)
-                .min_by(|a, b| areas[*a].partial_cmp(&areas[*b]).unwrap_or(std::cmp::Ordering::Equal))
+                .collect();
+            outer.sort_by(|a, b| areas[*a].partial_cmp(&areas[*b]).unwrap_or(std::cmp::Ordering::Equal));
+            outer
         })
         .collect();
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, p) in parent.iter().enumerate() {
-        if let Some(j) = p {
-            children[*j].push(i);
-        }
-    }
-    // How many levels lie inside each part.
-    fn height(i: usize, children: &[Vec<usize>], memo: &mut [Option<usize>]) -> usize {
-        if let Some(h) = memo[i] {
-            return h;
-        }
-        let h = children[i]
-            .iter()
-            .map(|&c| 1 + height(c, children, memo))
-            .max()
-            .unwrap_or(0);
-        memo[i] = Some(h);
-        h
-    }
-    let mut memo = vec![None; n];
-    let mut out = Vec::new();
-    let mut stack: Vec<usize> = (0..n).filter(|&i| parent[i].is_none()).rev().collect();
-    while let Some(i) = stack.pop() {
-        if height(i, &children, &mut memo) <= 1 {
-            let mut path = parts[i].clone();
-            for &c in &children[i] {
-                path.extend(parts[c].elements().iter().copied());
+    let hole = |i: usize| closed[i] && around[i].len() % 2 == 1;
+    let mut owner: Vec<usize> = (0..n).collect();
+    for i in 0..n {
+        if hole(i) {
+            if let Some(&j) = around[i].first() {
+                owner[i] = j;
             }
-            out.push(path);
-        } else {
-            out.push(parts[i].clone());
-            stack.extend(children[i].iter().rev().copied());
         }
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        if owner[i] != i {
+            continue;
+        }
+        let mut path = parts[i].clone();
+        for (k, part) in parts.iter().enumerate() {
+            if k != i && owner[k] == i {
+                path.extend(part.elements().iter().copied());
+            }
+        }
+        out.push(path);
     }
     out
 }
@@ -3874,13 +4201,15 @@ mod tests {
                 .filter(|e| matches!(e, PathEl::MoveTo(_)))
                 .count()
         };
-        // Three levels: the frame alone, the inner square with the dot.
-        assert_eq!(subpaths(&out[0]), 1, "the frame");
-        assert_eq!(subpaths(&out[1]), 2, "the inner square and its hole");
+        // Three levels: the frame keeps its hole, the dot in the hole is
+        // an island of its own (#5933: the frame came out filled).
+        assert_eq!(subpaths(&out[0]), 2, "the frame and its hole");
+        assert_eq!(subpaths(&out[1]), 1, "the dot inside the hole");
         assert_eq!(subpaths(&out[2]), 1, "the part beside");
-        // A word cut out of a rectangle: the rectangle alone, the letters
-        // apart from it, an A and an O each keeping its counter, as the
-        // word alone breaks (the user's sample on #3700).
+        // A word cut out of a rectangle: the rectangle keeps the letters
+        // it shows as holes, and the counters inside them are islands, so
+        // the pieces look as the curve did (#5933: the rectangle came out
+        // without its holes, the letters filled over it).
         let parts = vec![
             sq(0.0, 0.0, 100.0, 40.0),
             sq(10.0, 10.0, 20.0, 30.0),
@@ -3891,7 +4220,7 @@ mod tests {
         ];
         let out = super::islands_with_holes(parts);
         let counts: Vec<usize> = out.iter().map(subpaths).collect();
-        assert_eq!(counts, vec![1, 2, 1, 2], "{counts:?}");
+        assert_eq!(counts, vec![4, 1, 1], "{counts:?}");
         // The word alone: each letter with its counter.
         let parts = vec![
             sq(10.0, 10.0, 20.0, 30.0),
@@ -4686,6 +5015,40 @@ mod tests {
     /// outline, no slivers or spikes into it (#627).
     /// A variable outline keeps the line's round or square caps: the
     /// band ended square whatever the cap (#2390).
+    /// #2463: a dashed outline whose nib is not round (99 % here, as the
+    /// seams of a file had it) is dashed, the nib running along each
+    /// dash; it was one solid band.
+    #[test]
+    fn a_dashed_outline_drawn_with_a_nib_keeps_its_gaps() {
+        use super::outline_band;
+        use crate::style::Stroke;
+        use kurbo::Shape as _;
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((50.0, 0.0));
+        let mut st = Stroke::new(crate::Color::BLACK, 1.0);
+        st.stretch = 0.99;
+        st.dash = vec![2.0, 3.0];
+        let band = outline_band(&line, &st, 1.0).expect("band");
+        // 2 on, 3 off, in widths: ink at 1 and 6, none at 3.5 and 8.5.
+        for (x, ink) in [(1.0, true), (3.5, false), (6.0, true), (8.5, false)] {
+            assert_eq!(band.winding(Point::new(x, 0.0)) != 0, ink, "at {x}");
+        }
+        // Aligned to the corners and ends, it is still dashed.
+        st.align_dashes = true;
+        let band = outline_band(&line, &st, 1.0).expect("band");
+        let pieces = band
+            .elements()
+            .iter()
+            .filter(|e| matches!(e, PathEl::MoveTo(_)))
+            .count();
+        assert!(pieces >= 9, "{pieces} pieces");
+        // Without dashes the band is whole, as before.
+        st.dash.clear();
+        let band = outline_band(&line, &st, 1.0).expect("band");
+        assert!(band.winding(Point::new(3.5, 0.0)) != 0);
+    }
+
     #[test]
     fn a_variable_outline_keeps_the_line_caps() {
         use super::outline_band;
@@ -4841,6 +5204,30 @@ mod tests {
         // Coming back up the left side, 10 before the node: 5 - 4 / 6.
         assert!(band.contains(Point::new(-4.27, 10.0)));
         assert!(!band.contains(Point::new(-4.40, 10.0)));
+    }
+
+    /// #5065 once more: a mitred corner on a width node whose reach falls
+    /// away along both sides comes to the point where the two slanted
+    /// outer edges meet; it stood along the halfway normal, off both
+    /// edges, so each edge bent at the corner.
+    #[test]
+    fn a_mitred_corner_meets_the_slanted_edges() {
+        use crate::style::{LineCap, LineJoin, WidthNode};
+        let mut r = BezPath::new();
+        r.move_to((0.0, 0.0));
+        r.line_to((40.0, 0.0));
+        r.line_to((40.0, 20.0));
+        r.line_to((0.0, 20.0));
+        r.close_path();
+        let nodes = [WidthNode::symmetric(0.0, 10.0)];
+        let band = variable_band_joined(&r, 2.0, &nodes, 0.005, LineCap::Butt, LineJoin::Miter, 4.0);
+        // The bottom edge, y = -5 + x / 15, run on to the left side's
+        // edge, x = -5 + y / 15: they meet at -5.357 on both axes.
+        assert!(band.contains(Point::new(-5.3, -5.3)));
+        assert!(!band.contains(Point::new(-5.42, -5.42)));
+        // On the bottom edge run on past the corner (-5.133 at x = -2).
+        assert!(band.contains(Point::new(-2.0, -5.1)));
+        assert!(!band.contains(Point::new(-2.0, -5.17)));
     }
 
     /// #5065: width nodes partway along the sides of a rectangle, the
@@ -5504,6 +5891,35 @@ mod tests {
         ring.close_path();
         let closed = calligraphic_band_capped(&ring, 2.0, 0.5, 0.0, LineCap::Butt).bounding_box();
         assert!((closed.x0 + 1.0).abs() < 0.01, "{closed:?}");
+    }
+
+    /// #6057: a calligraphic outline round a small circle (10 mm across)
+    /// is round when zoomed in: its outer edge keeps within a few
+    /// thousandths of a millimetre of the circle it follows, where it was
+    /// a polygon of about two dozen sides, sagging 0.05 mm between them.
+    #[test]
+    fn calligraphic_band_round_a_small_circle_stays_round() {
+        use super::calligraphic_band;
+        use crate::geometry::{Circle, PathEl, Point, Shape as _};
+        let ring = Circle::new(Point::new(0.0, 0.0), 4.0).to_path(1e-6);
+        // Nearly round nib, 1.7 mm: the outer edge at about 4.85 mm.
+        let band = calligraphic_band(&ring, 1.7, 0.99, 0.0);
+        let mut corners = Vec::new();
+        for el in band.elements() {
+            match *el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => corners.push(p),
+                _ => {}
+            }
+        }
+        let outer: Vec<Point> = corners.iter().copied().filter(|p| p.to_vec2().hypot() > 4.5).collect();
+        assert!(outer.len() > 40, "{}", outer.len());
+        let least = outer
+            .iter()
+            .zip(outer.iter().skip(1))
+            .filter(|(p, q)| (**p - **q).hypot() < 3.0)
+            .map(|(p, q)| p.midpoint(*q).to_vec2().hypot())
+            .fold(f64::MAX, f64::min);
+        assert!(least > 4.835, "an edge sags to {least}");
     }
 
     #[test]
@@ -6383,5 +6799,95 @@ mod contour_step_tests {
         assert!(circle < 0.01, "circle steps off by {circle} mm");
         let ellipse = worst_step_error(6.45, 1.5, 0.02, 70);
         assert!(ellipse < 0.004, "ellipse steps off by {ellipse} mm");
+    }
+    /// A rounded box with short straight sides, as the C and O of a
+    /// collegiate font: its outer contour keeps every side straight, near
+    /// or far out, instead of bending them into the round corners (#5534).
+    #[test]
+    fn a_contour_keeps_the_short_straight_sides_of_a_rounded_letter() {
+        let (w, h, r) = (4.0, 6.0, 1.5);
+        let k = 0.5523 * r;
+        let mut box_ = BezPath::new();
+        box_.move_to((r, 0.0));
+        box_.line_to((w - r, 0.0));
+        box_.curve_to((w - r + k, 0.0), (w, r - k), (w, r));
+        box_.line_to((w, h - r));
+        box_.curve_to((w, h - r + k), (w - r + k, h), (w - r, h));
+        box_.line_to((r, h));
+        box_.curve_to((r - k, h), (0.0, h - r + k), (0.0, h - r));
+        box_.line_to((0.0, r));
+        box_.curve_to((0.0, r - k), (r - k, 0.0), (r, 0.0));
+        box_.close_path();
+        for d in [0.5, 2.0, 5.0] {
+            let out = offset_filled(&box_, d, Join::Round, FillRule::NonZero);
+            let lines: Vec<kurbo::Line> = out
+                .segments()
+                .filter_map(|s| match s {
+                    kurbo::PathSeg::Line(l) => Some(l),
+                    _ => None,
+                })
+                .collect();
+            // Each side of the box, moved out by d, is one of the lines.
+            let sides = [
+                ((r, -d), (w - r, -d)),
+                ((w + d, r), (w + d, h - r)),
+                ((w - r, h + d), (r, h + d)),
+                ((-d, h - r), (-d, r)),
+            ];
+            for (a, b) in sides {
+                let mid = Point::new((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                let along = lines.iter().any(|l| {
+                    let t = kurbo::ParamCurveNearest::nearest(l, mid, 1e-9);
+                    t.distance_sq.sqrt() < 0.01 && l.length() > 0.8 * (w - 2.0 * r).min(h - 2.0 * r)
+                });
+                assert!(along, "d {d}: the side through {mid:?} is not a line: {lines:?}");
+            }
+        }
+    }
+
+    /// An outline of very many nodes, offset in stages, lands where one
+    /// offset puts it: a closed curve of twenty thousand nodes keeps its
+    /// distance in every step, out or in, and a sheet of over a thousand
+    /// squares (as a long text) keeps their mitred corners (D#5257).
+    #[test]
+    fn a_contour_of_an_outline_of_many_nodes_keeps_its_distance() {
+        let n = 20_000;
+        let mut ring = BezPath::new();
+        for i in 0..n {
+            let a = i as f64 / n as f64 * std::f64::consts::TAU;
+            let r = 50.0 + if i % 2 == 0 { 0.05 } else { -0.05 };
+            let p = (r * a.cos(), r * a.sin());
+            if i == 0 {
+                ring.move_to(p)
+            } else {
+                ring.line_to(p)
+            }
+        }
+        ring.close_path();
+        for d in [2.0, -2.0] {
+            let out = offset_step(&ring, d, 2.0, Join::Round, FillRule::NonZero);
+            assert!(!out.elements().is_empty(), "{d}");
+            for seg in out.segments() {
+                for k in 0..4 {
+                    let r = seg.eval(k as f64 / 4.0).to_vec2().hypot();
+                    assert!((r - (50.0 + d)).abs() < 0.12, "{d}: a point {r} from the centre");
+                }
+            }
+        }
+        let mut sheet = BezPath::new();
+        for i in 0..1100 {
+            let (x, y) = ((i % 40) as f64 * 10.0, (i / 40) as f64 * 10.0);
+            sheet.move_to((x, y));
+            sheet.line_to((x + 3.0, y));
+            sheet.line_to((x + 3.0, y + 3.0));
+            sheet.line_to((x, y + 3.0));
+            sheet.close_path();
+        }
+        for (d, side) in [(2.0, 7.0), (-1.0, 1.0)] {
+            let out = offset_step(&sheet, d, d.abs(), Join::Miter, FillRule::NonZero);
+            let area = filled_area(&out, FillRule::NonZero);
+            let want = 1100.0 * side * side;
+            assert!((area - want).abs() < want * 1e-3, "{d}: area {area}, not {want}");
+        }
     }
 }

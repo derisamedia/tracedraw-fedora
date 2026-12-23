@@ -361,6 +361,50 @@ impl App {
         Some(i)
     }
 
+    /// The outlines, in page space, of the objects on the guides layers
+    /// shown on the current page (#5810): drawn as guidelines and snapped
+    /// to with them. None while guidelines are hidden.
+    pub fn guide_object_paths(&self) -> Vec<tracedraw_core::geometry::BezPath> {
+        if !self.show_guides || self.symbol_edit_index().is_some() {
+            return Vec::new();
+        }
+        self.page_layers()
+            .into_iter()
+            .filter(|l| l.guides && l.visible)
+            .flat_map(|l| &l.shapes)
+            .filter(|s| s.visible)
+            .map(|s| s.page_path())
+            .collect()
+    }
+
+    /// Put the objects `ids` on the guides layer of `page` (the master
+    /// page's, shown on every page, with `None`), made when there is
+    /// none (#5810): they then behave as guidelines. One undo step.
+    pub fn move_to_guides_layer(&mut self, ids: &[tracedraw_core::ShapeId], page: Option<tracedraw_core::PageId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let find = |app: &App| {
+            let doc = app.doc();
+            match page {
+                Some(p) => doc.page(p).ok().and_then(|p| p.layers.iter().find(|l| l.guides)).map(|l| l.id),
+                None => doc.master.iter().find(|l| l.guides).map(|l| l.id),
+            }
+        };
+        let mark = self.engine.begin_group();
+        if find(self).is_none() {
+            self.run(tracedraw_core::Command::AddGuidesLayer {
+                page,
+                name: crate::i18n::tr("docker.guides"),
+            });
+        }
+        if let Some(layer) = find(self) {
+            crate::ui::objects_docker::move_to_layer(self, ids, layer);
+        }
+        self.engine.end_group(mark, "Move to Guides Layer");
+        self.raster.borrow_mut().invalidate();
+    }
+
     /// The colour a guideline is drawn with: its own, or the document's
     /// default guideline colour.
     pub fn guide_color(&self, g: &Guide) -> Color {
@@ -663,6 +707,7 @@ impl App {
             system: Default::default(),
             guides: copied,
             page_center: None,
+            from: None,
         });
         self.mark_system_clipboard(None);
         self.status = crate::i18n::trf("status.guides_copied", &[("n", &n.to_string())]);
@@ -804,6 +849,52 @@ impl App {
         let total = guides.len();
         self.set_guides(guides, label);
         self.selected_guides = (total - k..total).collect();
+        true
+    }
+
+    /// Put the selected guidelines that are not locked on the middle of
+    /// the page, as the align keys do for objects (#5594): `CenterV` moves
+    /// them across to the page's vertical middle line (the `x` of a
+    /// vertical or slanted one), `CenterH` along to its horizontal middle
+    /// line (the `y` of a horizontal or slanted one), `CenterPage` both.
+    /// A guideline already there, and the other sides, stay. One undo step
+    /// "Centre Guidelines"; false when none moved.
+    pub fn center_selected_guides(&mut self, how: crate::ops::Align) -> bool {
+        use crate::ops::Align;
+        let (to_x, to_y) = match how {
+            Align::CenterV => (true, false),
+            Align::CenterH => (false, true),
+            Align::CenterPage => (true, true),
+            _ => return false,
+        };
+        let mid = self.page_rect().center();
+        let mut guides = self.page_guides();
+        let before = guides.clone();
+        for &i in &self.selected_guides {
+            let Some(g) = guides.get_mut(i).filter(|g| !g.locked) else {
+                continue;
+            };
+            g.line = match g.line {
+                GuideLine::Horizontal { y } => GuideLine::Horizontal {
+                    y: if to_y { mid.y } else { y },
+                },
+                GuideLine::Vertical { x } => GuideLine::Vertical {
+                    x: if to_x { mid.x } else { x },
+                },
+                GuideLine::Angled { x, y, angle } => GuideLine::Angled {
+                    x: if to_x { mid.x } else { x },
+                    y: if to_y { mid.y } else { y },
+                    angle,
+                },
+            };
+        }
+        if guides == before {
+            if self.selected_guides.iter().any(|&i| before.get(i).is_some_and(|g| g.locked)) {
+                self.status = crate::i18n::tr("status.guideline_locked");
+            }
+            return false;
+        }
+        self.set_guides(guides, "Centre Guidelines");
         true
     }
 
@@ -1092,6 +1183,45 @@ impl App {
         self.guide_rotate = None;
     }
 
+    /// Turn the guideline of a rotation drag to the pointer at `p`: in
+    /// whole degrees, or with `whole_degrees` off (Shift held, #5847) at
+    /// the pointer's own angle.
+    pub fn rotate_guide_to(&mut self, p: Point, whole_degrees: bool) {
+        let Drag::RotateGuide {
+            index,
+            pivot,
+            start,
+            grab,
+            ..
+        } = self.drag.clone()
+        else {
+            return;
+        };
+        let v: Vec2 = p - pivot;
+        if v.hypot() <= 1e-9 {
+            return;
+        }
+        // The pointer's angle is the line's; the line turns about the
+        // pivot by as much, so one off the pivot keeps its distance from
+        // it (#1850).
+        let mut a = v.y.atan2(v.x).to_degrees();
+        if whole_degrees {
+            a = a.round();
+        }
+        let turn = (a - grab).to_radians();
+        let (o, d) = start.line.point_and_direction();
+        let foot = o + d * (pivot - o).dot(d);
+        let at = Affine::rotate_about(turn, pivot) * foot;
+        let angle = start.line.angle() + (a - grab);
+        self.drag = Drag::RotateGuide {
+            index,
+            pivot,
+            guide: start.with_line(start.line.rotated_to(angle, at)),
+            start,
+            grab,
+        };
+    }
+
     /// Follow the pointer while a guideline is dragged: a moved guideline
     /// keeps its offset from the pointer and snaps to the grid, the page
     /// and objects; a rotated one turns about its pivot in whole degrees.
@@ -1144,33 +1274,7 @@ impl App {
                     delta,
                 };
             }
-            Drag::RotateGuide {
-                index,
-                pivot,
-                start,
-                grab,
-                ..
-            } => {
-                let v: Vec2 = p - pivot;
-                if v.hypot() > 1e-9 {
-                    // The pointer's angle in whole degrees is the line's;
-                    // the line turns about the pivot by as much, so one
-                    // off the pivot keeps its distance from it (#1850).
-                    let a = v.y.atan2(v.x).to_degrees().round();
-                    let turn = (a - grab).to_radians();
-                    let (o, d) = start.line.point_and_direction();
-                    let foot = o + d * (pivot - o).dot(d);
-                    let at = Affine::rotate_about(turn, pivot) * foot;
-                    let angle = start.line.angle() + (a - grab);
-                    self.drag = Drag::RotateGuide {
-                        index,
-                        pivot,
-                        guide: start.with_line(start.line.rotated_to(angle, at)),
-                        start,
-                        grab,
-                    };
-                }
-            }
+            Drag::RotateGuide { .. } => self.rotate_guide_to(p, true),
             Drag::GuidePivot => {
                 // Snaps as a drawing tool's point does: to objects and
                 // their nodes, the page, the grid and guidelines.
@@ -1286,6 +1390,7 @@ impl App {
     pub fn finish_guide_drag(&mut self) {
         if let Drag::NewGuide { horizontal, pos } = self.drag.clone() {
             if self.canvas_rect.contains(self.view.to_screen(pos)) {
+                let pos = self.facing_guide_page(pos);
                 let guide = if horizontal {
                     Guide::horizontal(pos.y)
                 } else {
@@ -1296,6 +1401,42 @@ impl App {
             }
             self.drag = Drag::None;
         }
+    }
+
+    /// With facing pages, a guideline dragged out of a ruler belongs to
+    /// the page of the spread it is released over, as that page's own
+    /// (#5848): the master page's guidelines show on every page, so one
+    /// placed on the left page came back at the same place on the right
+    /// page, and one released over the facing page went to the current
+    /// page. That page becomes current and its own guidelines are
+    /// edited; `pos` (current page's coordinates) comes back in that
+    /// page's coordinates. Without facing pages nothing changes.
+    fn facing_guide_page(&mut self, pos: Point) -> Point {
+        if self.doc().facing().is_none() || !self.shows_other_pages() {
+            return pos;
+        }
+        let shown = self.shown_pages();
+        let Some(target) = crate::multipage::page_at(&shown, pos) else {
+            return pos;
+        };
+        let mut local = pos;
+        if target != self.page {
+            let here = shown
+                .iter()
+                .find(|(id, _)| *id == self.page)
+                .map(|(_, r)| *r);
+            let there = shown.iter().find(|(id, _)| *id == target).map(|(_, r)| *r);
+            let (Some(here), Some(there)) = (here, there) else {
+                return pos;
+            };
+            self.multipage_activate(target);
+            if self.page != target {
+                return pos;
+            }
+            local = Point::new(pos.x - (there.x0 - here.x0), pos.y - (there.y0 - here.y0));
+        }
+        self.choose_master_guides(false);
+        local
     }
 
     /// Screen positions of the rotation handles of the guideline in rotate
@@ -1720,6 +1861,64 @@ mod tests {
         assert_eq!((own(&app, 0), own(&app, 1), own(&app, 2)), (1, 0, 1));
     }
 
+    /// #5810: objects let go on a Guides row go to that page's guides
+    /// layer (made then, in the same undo step): they stay as they are,
+    /// are left out of the drawing, its prints and exports, and the
+    /// pointer snaps to their outlines as to guidelines, with Snap to
+    /// Objects off.
+    #[test]
+    fn objects_on_the_guides_layer_behave_as_guidelines() {
+        use tracedraw_core::geometry::{Point, Rect};
+        use tracedraw_core::ShapeKind;
+        let mut app = app();
+        app.view.zoom = 4.0;
+        let ring = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(20.0, 20.0, 60.0, 60.0),
+                arc: None,
+            })
+            .expect("a circle");
+        let page = app.page;
+        let layers_before = app.doc().page(page).unwrap().layers.len();
+        let drawn = |app: &App| {
+            app.doc()
+                .layers_drawn_for_page(page)
+                .unwrap()
+                .iter()
+                .any(|l| l.shapes.iter().any(|s| s.id == ring))
+        };
+        assert!(drawn(&app));
+        app.move_to_guides_layer(&[ring], Some(page));
+        let layers = &app.doc().page(page).unwrap().layers;
+        assert_eq!(layers.len(), layers_before + 1);
+        let guides = layers.iter().find(|l| l.guides).expect("a guides layer");
+        assert!(!guides.printable);
+        assert_eq!(guides.shapes.iter().map(|s| s.id).collect::<Vec<_>>(), vec![ring]);
+        assert!(!drawn(&app), "not drawn, printed or exported with the drawing");
+        assert_eq!(app.guide_object_paths().len(), 1);
+        // Saved and opened again, it is still a guides layer.
+        let json = app.doc().to_json().expect("save");
+        let back = tracedraw_core::Document::from_json(&json).expect("open");
+        assert!(back.pages[0].layers.iter().any(|l| l.guides && l.shapes.len() == 1));
+        // Snapped to as a guideline: the circle's right quadrant.
+        app.snap.objects = false;
+        app.snap.grid = false;
+        app.snap.guides = true;
+        let p = app.snap_point(Point::new(60.4, 40.3));
+        assert!((p.x - 60.0).abs() < 1e-6 && (p.y - 40.0).abs() < 1e-6, "{p:?}");
+        app.snap.guides = false;
+        let p = app.snap_point(Point::new(60.4, 40.3));
+        assert_eq!(p, Point::new(60.4, 40.3));
+        // Hidden guidelines hide them too.
+        app.show_guides = false;
+        assert!(app.guide_object_paths().is_empty());
+        app.show_guides = true;
+        // One Undo takes back a whole drop, the new layer with it.
+        app.undo();
+        assert_eq!(app.doc().page(page).unwrap().layers.len(), layers_before);
+        assert!(drawn(&app));
+    }
+
     /// #3574: a guideline takes a name (trimmed), saved with the drawing
     /// and undone; an empty name takes it away.
     #[test]
@@ -1795,6 +1994,57 @@ mod tests {
         app.set_guides_shown(None, false);
         app.set_guides_shown(None, true);
         assert!(app.show_guides && app.doc().guides_shown(None));
+    }
+
+    /// #5848: with facing pages, a guideline dragged out of a ruler goes
+    /// to the page of the spread it is released over, as that page's
+    /// own, so the facing page does not show it too.
+    #[test]
+    fn a_ruler_guideline_on_a_spread_belongs_to_the_page_it_lands_on() {
+        let mut app = app();
+        app.add_page();
+        app.add_page();
+        app.set_facing_pages(true, tracedraw_core::spreads::PageSide::Right);
+        let pages: Vec<_> = app.doc().pages.iter().map(|p| p.id).collect();
+        app.goto_page(1);
+        let spread = app.fit_rect();
+        let window = app.canvas_rect;
+        app.view.fit(spread, window);
+        assert!(app.edit_master_guides, "new drawings edit the master's");
+        let shown = app.shown_pages();
+        assert_eq!(shown.len(), 2, "the spread of pages 2 and 3");
+        let right = shown.iter().find(|(id, _)| *id == pages[2]).unwrap().1;
+        let left = shown.iter().find(|(id, _)| *id == pages[1]).unwrap().1;
+        // On the left page.
+        app.drag = Drag::NewGuide {
+            horizontal: false,
+            pos: Point::new(left.x0 + 30.0, left.y0 + 50.0),
+        };
+        app.finish_guide_drag();
+        assert!(app.doc().master_guides.is_empty());
+        assert_eq!(app.page, pages[1]);
+        assert_eq!(
+            app.doc().page(pages[1]).unwrap().guides[0].line,
+            GuideLine::Vertical { x: 30.0 }
+        );
+        assert!(app.doc().page(pages[2]).unwrap().guides.is_empty());
+        assert!(
+            app.other_page_guides().is_empty(),
+            "the right page shows none"
+        );
+        // On the right page: it goes there, in that page's own place.
+        app.drag = Drag::NewGuide {
+            horizontal: false,
+            pos: Point::new(right.x0 + 40.0, right.y0 + 50.0),
+        };
+        app.finish_guide_drag();
+        assert_eq!(app.page, pages[2]);
+        assert_eq!(app.doc().page(pages[1]).unwrap().guides.len(), 1);
+        assert_eq!(
+            app.doc().page(pages[2]).unwrap().guides[0].line,
+            GuideLine::Vertical { x: 40.0 }
+        );
+        assert_eq!(app.selected_guides, vec![0]);
     }
 
     /// #1928: with the master page's guidelines chosen (the Objects
@@ -2043,6 +2293,7 @@ mod tests {
     #[test]
     fn a_click_on_a_guideline_over_an_object_selects_the_guideline() {
         let mut app = app();
+        app.settings.treat_all_filled = true;
         let id = app
             .new_shape(tracedraw_core::ShapeKind::Rect {
                 rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 90.0, 90.0),
